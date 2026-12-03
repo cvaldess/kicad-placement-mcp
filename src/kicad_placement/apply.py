@@ -1,0 +1,342 @@
+"""Apply in KiCad, through the IPC API (kipy), the positions and rotations proposed by `place` and `orient`.
+
+Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: saving is the user's decision.
+1. Before touching anything, the open board has to be the one in the file the tool measured: every footprint where it
+   was. Otherwise nothing is applied (unless `force`): the proposal was computed for another situation. Those that get
+   a new position (`place`) do not count: the placer places them from scratch, so where they are changes nothing (a new
+   placement can be applied on top of another). Those that are only rotated (`orient`) do: the rotation was computed
+   where they are.
+   Nothing is applied either (unless `force`) if a part that changes has tracks connected: they would be left
+   unconnected (BY1515, already routed: the placer moved 47 parts with no warning at all).
+2. The footprints are moved and rotated in a single commit. Locked ones are not touched, nor those that would need a
+   rotation that is not a multiple of 90°: kipy 0.9.2 then turns the footprint's rectangles (courtyard, Fab) into
+   polygons, KiCad accepts them and loses them on saving (tested with 10.99, 30-11-2026; the read-back check does not
+   see it).
+3. Read-back check: the pads of the moved footprints are read again through the API and compared with the model
+   (`Footprint.move_to`), which is what confirms that position and rotation are interpreted the same on both sides; and
+   each footprint has to keep its graphics, layer by layer, and its 3D models.
+4. 3D models (F17): the setter of `FootprintInstance.orientation` in kipy 0.9.2 rebuilds `definition.items` only with
+   fields, pads, texts, zones and graphics, so it drops the 3D models (and anything else it cannot rotate), even if the
+   angle does not change; KiCad receives the footprint without them and saves it that way (a private board, 01-12: 196 → 192; on
+   03-11, with a script of our own, 196 → 1). It happens with any KiCad (tested on 10.99). It is fixed on kipy's main
+   branch (ca8af42f, 18-09-2026), but not on stable, where 0.9.2 comes from. Hence: the rotation is only touched if it
+   changes; if models are missing after rotating, they are put back (they are relative to the footprint; with a fixed
+   kipy this is not needed and they are not duplicated); and if kipy loses anything else when rotating, the footprint
+   is not touched (`warnings`). If a model is missing after the commit: `lost_models` and `ok: false` (fix in KiCad:
+   Update Footprints from Library, only "Reset 3D models").
+5. Exact rotation (F27): the same setter rotates each point with `Vector2.rotate`, which computes int(y·sin + x·cos)
+   in floating point: at 90°, cos = 6e-17 and int truncates, so some point ends up 1 nm short and KiCad considers the
+   footprint different from the library (`lib_footprint_mismatch` in the DRC; a private board, 03-12: R204 and R88). KiCad
+   rotates multiples of 90° without floating point (RotatePoint); here, while kipy rotates, the same. And in the
+   read-back check, each footprint seen from the part itself (graphics and pads) has to stay identical, nm by nm: if
+   not, `changed_footprints` and `ok: false`.
+
+kipy is only imported in here: the rest of the package does not depend on KiCad.
+"""
+from __future__ import annotations
+
+import math
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .barriers import _on_layer
+from .model import Footprint, Board
+
+TOL_MM = 0.001          # 1 µm
+TOL_DEG = 0.01
+ONLY_90 = True          # see point 2 of the docstring
+
+
+@dataclass
+class Move:
+    ref: str
+    angle: float
+    x: float | None = None          # None = only rotated (what `orient` gives)
+    y: float | None = None
+
+
+@dataclass
+class Report:
+    applied: list[str] = field(default_factory=list)
+    unchanged: list[str] = field(default_factory=list)
+    not_found: list[str] = field(default_factory=list)
+    locked_refs: list[str] = field(default_factory=list)
+    rotation_not_90: list[str] = field(default_factory=list)    # not applied: see the docstring
+    duplicated: list[str] = field(default_factory=list)         # reference repeated in KiCad or in the file
+    mismatched: list[str] = field(default_factory=list)         # the open board does not match the file
+    routed: list[str] = field(default_factory=list)             # parts that change and have tracks connected
+    lost_models: list[str] = field(default_factory=list)        # without their 3D models after the commit (F17)
+    changed_footprints: list[str] = field(default_factory=list)  # the footprint, seen from the part, is not the same (F27)
+    warnings: list[str] = field(default_factory=list)
+    commit: str = ""
+    max_deviation_um: float = 0.0                               # read-back check, pad by pad
+    failures: list[str] = field(default_factory=list)           # pads that did not end up where the model says
+
+    @property
+    def ok(self) -> bool:
+        return (not self.failures and not self.lost_models and not self.changed_footprints
+                and not ((self.mismatched or self.routed) and not self.commit))
+
+    def to_dict(self) -> dict:
+        d = {k: v for k, v in self.__dict__.items()}
+        d["ok"] = self.ok
+        return d
+
+
+def read_moves(data: dict) -> list[Move]:
+    """Moves from the JSON of `place --json` ("placed") or of `orient --json` ("rotations")."""
+    if "placed" not in data and "rotations" not in data:
+        raise ValueError("the JSON has neither \"placed\" (place) nor \"rotations\" (orient)")
+    moves = [Move(c["ref"], float(c["angle"]), float(c["x"]), float(c["y"])) for c in data.get("placed", [])]
+    moves += [Move(g["ref"], float(g["angle_after"])) for g in data.get("rotations", [])]
+    rep = [r for r, n in Counter(m.ref for m in moves).items() if n > 1]
+    if rep:
+        raise ValueError(f"repeated references in the JSON: {', '.join(sorted(rep))}")
+    return moves
+
+
+def connect(socket: str | None = None, timeout_ms: int = 30000):
+    """KiCad open (GUI with the IPC server enabled, or `kicad-cli api-server`). Without a socket: KiCad's default one."""
+    from kipy import KiCad
+    k = KiCad(socket_path=socket, timeout_ms=timeout_ms)
+    k.ping()
+    return k
+
+
+def _ref(fp) -> str:
+    return fp.reference_field.text.value
+
+
+def _mm(v) -> tuple[float, float]:
+    return v.x / 1e6, v.y / 1e6
+
+
+def _graphics(fp) -> Counter:
+    return Counter(s.layer for s in fp.definition.shapes)
+
+
+def _set_rotation(fp, angle: float) -> int:
+    """Rotates with kipy (F17) and returns how many items of the footprint are lost (0 = none). The 3D models that the
+    kipy 0.9.2 setter drops are put back (they need no rotating: they are relative to the footprint); the rest, no."""
+    from kipy.board_types import Footprint3DModel
+    from kipy.geometry import Angle
+    models = [Footprint3DModel(proto=m.proto) for m in fp.definition.models]
+    n = len(fp.definition.items)
+    with _exact_rotation():
+        fp.orientation = Angle.from_degrees(angle)
+    if len(fp.definition.models) < len(models):
+        fp.definition.items = [i for i in fp.definition.items if not isinstance(i, Footprint3DModel)] + models
+    return n - len(fp.definition.items)
+
+
+def _quarters(degrees: float) -> int | None:
+    """Rotation in quarter turns (0-3), or None if it is not a multiple of 90°."""
+    q = degrees / 90
+    return round(q) % 4 if abs(q - round(q)) < 1e-9 else None
+
+
+def _rotate(dx: int, dy: int, k: int) -> tuple[int, int]:
+    """(dx, dy) rotated k quarter turns, like KiCad's RotatePoint (and kipy's `Vector2.rotate`): no floating point."""
+    return ((dx, dy), (dy, -dx), (-dx, -dy), (-dy, dx))[k]
+
+
+@contextmanager
+def _exact_rotation():
+    """F27: while it lasts, kipy's `Vector2.rotate` rotates multiples of 90° exactly (see point 5 of the docstring)."""
+    from kipy.geometry import Vector2
+    original = Vector2.rotate
+
+    def rotate(v, angle, centre):
+        if (k := _quarters(angle.degrees)) is None:
+            return original(v, angle, centre)
+        v.x, v.y = (a + b for a, b in zip((centre.x, centre.y), _rotate(v.x - centre.x, v.y - centre.y, k)))
+        return v
+
+    Vector2.rotate = rotate
+    try:
+        yield
+    finally:
+        Vector2.rotate = original
+
+
+def _shape(fp) -> Counter | None:
+    """F27: graphics and pads of the footprint seen from the part itself (without its position or rotation), in nm: what
+    KiCad compares with the library. None if the footprint is not at a multiple of 90°: then KiCad also rotates in
+    floating point. Rectangles, as a box: KiCad may save them rotated with the other diagonal, and does not mind."""
+    from kipy.board_types import (BoardArc, BoardBezier, BoardCircle, BoardPolygon, BoardRectangle, BoardSegment,
+                                  to_concrete_board_shape)
+    if (k := _quarters(fp.orientation.degrees)) is None:
+        return None
+    o, k = fp.position, (4 - k) % 4
+
+    def local(v) -> tuple[int, int]:
+        return _rotate(v.x - o.x, v.y - o.y, k)
+
+    shape = Counter()
+    for s in fp.definition.shapes:
+        s = to_concrete_board_shape(s)
+        if isinstance(s, BoardSegment):
+            pts = tuple(sorted((local(s.start), local(s.end))))
+        elif isinstance(s, BoardArc):        # not the mid point: KiCad recomputes it in floating point on receiving it
+            pts = tuple(sorted((local(s.start), local(s.end))))
+        elif isinstance(s, BoardCircle):
+            c, r = local(s.center), local(s.radius_point)
+            pts = (c, (r[0] - c[0]) ** 2 + (r[1] - c[1]) ** 2)
+        elif isinstance(s, BoardRectangle):
+            (x0, y0), (x1, y1) = local(s.top_left), local(s.bottom_right)
+            pts = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        elif isinstance(s, BoardPolygon):
+            pts = tuple(sorted(q for p in s.polygons for n in p.outline.nodes
+                               for q in ([local(n.point)] if n.has_point else
+                                         [local(n.arc.start), local(n.arc.mid), local(n.arc.end)])))
+        elif isinstance(s, BoardBezier):
+            pts = tuple(local(v) for v in (s.start, s.control1, s.control2, s.end))
+        else:
+            pts = (type(s).__name__,)
+        shape[(s.layer, type(s).__name__, pts)] += 1
+    for p in fp.definition.pads:
+        shape[("pad", p.number, local(p.position))] += 1
+    return shape
+
+
+def _shape_changes(before: Counter, after: Counter) -> str:
+    """What changes, for the report: layers (or pads) with different items."""
+    from kipy.board_types import BoardLayer
+    extra, missing = after - before, before - after
+    layers = sorted({c[0] if isinstance(c[0], str) else BoardLayer.Name(c[0]).removeprefix("BL_") for c in extra | missing})
+    return f"{max(sum(missing.values()), sum(extra.values()))} different items ({', '.join(layers)})"
+
+
+def _angle_diff(a: float, b: float) -> float:
+    d = (a - b) % 360
+    return min(d, 360 - d)
+
+
+def _mismatch(fp, h: Footprint) -> str | None:
+    x, y = _mm(fp.position)
+    ang = fp.orientation.degrees
+    if math.dist((x, y), (h.x, h.y)) <= TOL_MM and _angle_diff(ang, h.angle) <= TOL_DEG:
+        return None
+    return f"{h.ref}: in KiCad ({x:.3f}, {y:.3f}) {ang:g}°, in the file ({h.x:.3f}, {h.y:.3f}) {h.angle:g}°"
+
+
+def connected_tracks(board: Board, h: Footprint) -> int:
+    """Track segments with an end on a pad of `h` (same net and layer)."""
+    from shapely.geometry import Point
+    pads = [(p, p.polygon().bounds) for p in h.pads if p.copper]
+    n = 0
+    for t in board.tracks:
+        for x, y in ((t.x0, t.y0), (t.x1, t.y1)):
+            if any(b[0] - t.width <= x <= b[2] + t.width and b[1] - t.width <= y <= b[3] + t.width
+                   and (not p.net or t.net == p.net) and _on_layer(p, t.layer)
+                   and p.polygon().distance(Point(x, y)) <= t.width / 2 + 1e-6 for p, b in pads):
+                n += 1
+                break
+    return n
+
+
+def apply(board: Board, moves: list[Move], kboard, force: bool = False,
+          message: str | None = None) -> Report:
+    """Applies `moves` to the board open in KiCad (`kboard`, from kipy) in one commit. `board`: the model of the file."""
+    from kipy.geometry import Vector2
+
+    rep = Report()
+    if Path(kboard.name).name != Path(board.path).name:
+        rep.warnings.append(f"KiCad has '{kboard.name}' open and '{Path(board.path).name}' was measured")
+    fps = kboard.get_footprints()
+    in_kicad, in_file = Counter(_ref(f) for f in fps), Counter(h.ref for h in board.footprints)
+    rep.duplicated = sorted({r for r, n in in_kicad.items() if n > 1} | {r for r, n in in_file.items() if n > 1})
+    kicad = {_ref(f): f for f in fps if _ref(f) not in rep.duplicated}
+    model = {h.ref: h for h in board.footprints if h.ref not in rep.duplicated}
+
+    # 1) the open board has to be the one in the file (except those that get a new position)
+    replaced = {m.ref for m in moves if m.x is not None}
+    for ref in sorted((set(kicad) | set(model)) - replaced):
+        f, h = kicad.get(ref), model.get(ref)
+        if f is None or h is None:
+            rep.mismatched.append(f"{ref}: only in {'the file' if f is None else 'KiCad'}")
+        elif (d := _mismatch(f, h)) is not None:
+            rep.mismatched.append(d)
+    # 1b) routed board: whatever changes position or rotation leaves its tracks unconnected
+    for m in moves:
+        h = model.get(m.ref)
+        if h is None:
+            continue
+        x, y = (h.x, h.y) if m.x is None else (m.x, m.y)
+        if math.dist((x, y), (h.x, h.y)) <= TOL_MM and _angle_diff(m.angle, h.angle) <= TOL_DEG:
+            continue
+        if ONLY_90 and TOL_DEG < (m.angle - h.angle) % 90 < 90 - TOL_DEG:
+            continue                                         # will not be applied (rotation_not_90)
+        if n := connected_tracks(board, h):
+            rep.routed.append(f"{m.ref}: {n} track segments")
+    if (rep.mismatched or rep.routed) and not force:
+        return rep
+
+    # 2) move and rotate, in one commit
+    changed, expected, graphics, models, shapes = [], {}, {}, {}, {}
+    for m in moves:
+        f, h = kicad.get(m.ref), model.get(m.ref)
+        if m.ref in rep.duplicated:
+            continue
+        if f is None or h is None:
+            rep.not_found.append(m.ref)
+            continue
+        if f.locked:
+            rep.locked_refs.append(m.ref)
+            continue
+        x, y = (h.x, h.y) if m.x is None else (m.x, m.y)
+        new = h.move_to(x, y, m.angle)
+        if _mismatch(f, new) is None:
+            rep.unchanged.append(m.ref)
+            continue
+        if ONLY_90 and TOL_DEG < (m.angle - f.orientation.degrees) % 90 < 90 - TOL_DEG:
+            rep.rotation_not_90.append(m.ref)
+            continue
+        graphics[m.ref] = _graphics(f)
+        models[m.ref] = len(f.definition.models)
+        shapes[m.ref] = _shape(f)
+        f.position = Vector2.from_xy(round(x * 1e6), round(y * 1e6))     # position first: the rotation is about it
+        if _angle_diff(m.angle, f.orientation.degrees) > TOL_DEG and (n := _set_rotation(f, m.angle)):
+            rep.warnings.append(f"{m.ref}: not touched, kipy loses {n} items of the footprint when rotating it")
+            continue                                         # only the local copy was changed: it is not sent
+        changed.append(f)
+        expected[m.ref] = new
+    if not changed:
+        return rep
+    c = kboard.begin_commit()
+    try:
+        kboard.update_items(changed)
+    except Exception:
+        kboard.drop_commit(c)
+        raise
+    rep.commit = message or f"placement: {len(changed)} parts"
+    kboard.push_commit(c, rep.commit)
+    rep.applied = sorted(expected)
+
+    # 3) read-back check: pads read again against the model
+    after = {_ref(f): f for f in kboard.get_footprints() if _ref(f) in expected}
+    for ref, h in expected.items():
+        f = after.get(ref)
+        if f is None:
+            rep.failures.append(f"{ref}: disappears after the commit")
+            continue
+        if (d := _mismatch(f, h)) is not None:
+            rep.failures.append(d)
+        if (g := _graphics(f)) != graphics[ref]:
+            rep.failures.append(f"{ref}: graphics per layer {dict(graphics[ref])} → {dict(g)}")
+        if (n := len(f.definition.models)) < models[ref]:
+            rep.lost_models.append(f"{ref}: {models[ref]} → {n}")
+        if shapes[ref] is not None and (fo := _shape(f)) is not None and fo != shapes[ref]:
+            rep.changed_footprints.append(f"{ref}: {_shape_changes(shapes[ref], fo)}")
+        pads = [(p.number, *_mm(p.position)) for p in f.definition.pads]
+        for p in h.pads:
+            d = min((math.dist((p.x, p.y), (x, y)) for n, x, y in pads if n == p.number), default=math.inf)
+            if not math.isfinite(d):
+                rep.failures.append(f"{ref}:{p.number}: KiCad does not have that pad")
+                continue
+            rep.max_deviation_um = max(rep.max_deviation_um, round(d * 1000, 3))
+            if d > TOL_MM:
+                rep.failures.append(f"{ref}:{p.number} {d * 1000:.1f} µm from where the model says")
+    return rep

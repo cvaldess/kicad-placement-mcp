@@ -1,0 +1,56 @@
+name: Placement failure
+description: The tool placed, rotated or measured a part where you would not.
+labels: ["placement-failure"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you: each failure with its board becomes a regression test. If you use an assistant (Claude…), you can
+        ask it to fill this in from the JSON it produced.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`pip show kicad-placement-mcp` and your KiCad version"
+      placeholder: "kicad-placement-mcp 0.1.0a1, KiCad 10.0.8"
+    validations:
+      required: true
+  - type: textarea
+    id: call
+    attributes:
+      label: What you ran
+      description: Tool and options (measure / place / orient / apply; movable, conservative, rules…), or the command line.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: wrong
+    attributes:
+      label: What is wrong
+      description: Which parts, and what is wrong with them (overlap, blocks a route, wrong pin, too far, wrong rotation…).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Where you would put them, and why
+      description: Position or neighbour, and the reason (datasheet section, layout guideline, your notes).
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Files
+      description: |
+        Drag in the `placement/<board>.<action>.json` and `.png`, and your `rules.json`. If you can share the board, a
+        .zip with the `.kicad_pcb`, `.kicad_pro`, `.kicad_dru` and `.kicad_sch` (or a link to its repository and
+        commit). If it is private, a minimal board that shows the same failure is just as good.
+    validations:
+      required: false
+  - type: checkboxes
+    id: share
+    attributes:
+      label: Board
+      options:
+        - label: The attached board files may be added to the test suite under their licence (stated above).
+          required: false

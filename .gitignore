@@ -1,0 +1,20 @@
+# Claude Code copies approved commands (with any secrets in them) into this file: never commit it
+.claude/settings.local.json
+
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Private tests and data (boards that are not public)
+local/
+
+# Tool outputs and KiCad leftovers
+placement/
+!tests/data/*/placement/
+*.lck
+*-backups/
+fp-info-cache

@@ -1,0 +1,264 @@
+# Design of kicad-placement-mcp
+
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F27 (and
+improvements M1–M4) in the order they were found; each one is pinned by a test in
+[tests/test_field_failures.py](tests/test_field_failures.py) or in private tests on the boards where it appeared.
+Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
+cases come from private boards and are described without them.
+
+## Goal
+
+An assistant (Claude) places the components of a KiCad board well. The assistant, with the user's approval, decides the
+structure: zones, anchors, constraints. The tool measures, checks, places and orients deterministically.
+
+## Why this split
+
+- An earlier board was placed by a net-driven algorithm from scratch: almost every part had to be moved by hand.
+- BY1515 was done differently: first the zones (a sketch the user approved), then the anchors by hand, aligned with the
+  connector, and an algorithm only for the passives around them. It came out almost right: 10 parts touched up.
+
+So **the tool does not place anchors**. It automates what was done for BY1515 with one-off scripts and fixes what
+usually goes wrong: the orientation of the passives and the decoupling.
+
+| Who | What |
+|---|---|
+| Assistant + user | zones, anchors, constraints (rules) |
+| Tool | read, verify and measure, place passives, orient, preview, apply |
+| User | reviews the placement before routing |
+
+## Technology
+
+- **Python ≥ 3.12.** The core (model and algorithms) does not depend on KiCad and is tested with synthetic boards and
+  real board files.
+- **No `import pcbnew`.** KiCad 11 (expected around February 2027) removes the SWIG bindings.
+- **Reading**: its own parser of `.kicad_pcb` (and `.kicad_pro`, `.kicad_dru`, `.kicad_sch`), read-only, ignoring what
+  it does not know. Checked against the IPC API (positions, angles, sides, pads with nets, courtyards) on real boards,
+  front and back.
+- **Writing**: only through the IPC API (`kicad-python` / `kipy`), in one commit (one Ctrl+Z in KiCad). **The
+  `.kicad_pcb` is never edited by hand**: pad and text angles are absolute, and KiCad 11 adds a per-footprint scale
+  (`(transform (translate x y) (rotate a) (scale sx sy))` instead of `(at x y a)`; the parser reads it and refuses a
+  scale ≠ 1).
+- **Preview**: its own PNG render from the model (courtyards, ratsnest, problems marked).
+- **KiCad 11 tests**: a Docker image with the nightly from the official PPA ([docker/](docker/)). The PPA keeps only the
+  latest build, so the built image is the pinned version. KiCad 10 cannot open a board saved by 10.99; `kicad-cli pcb
+  downgrade` converts it.
+
+### IPC API, what was learned
+
+- `kipy` 0.9.2 (built against 10.0.x) works with 10.99 without `check_version()`. Reading 210 footprints takes 0.2 s.
+- Move and rotate: `begin_commit` → `fp.position` / `fp.orientation` → `update_items` → `push_commit`.
+- The IPC server needs the **PCB editor** open; with only the project manager there is no `GetOpenDocuments`.
+- `kicad-cli api-server --socket` wants a path (`/tmp/api.sock`); the client, `ipc:///tmp/api.sock`.
+- Rotations that are not a multiple of 90°: kipy turns footprint rectangles into polygons, KiCad accepts them and
+  **loses them when saving**. The tool only rotates in 90° steps, and `apply` refuses other angles.
+- **F17**: kipy 0.9.2's `orientation` setter rebuilds the footprint items without the 3D models, even when the angle
+  does not change. Fixed in kipy's main branch, not in the 0.9.2 release. `apply` only sets the rotation when it
+  changes, puts the models back if they are missing, and counts them afterwards (`lost_models`, `ok: false`).
+- **F27**: the same setter rotates each point in floating point and truncates (`int(y·sin + x·cos)`, with cos 90° =
+  6e-17): some points end 1 nm short, and KiCad's DRC reports `lib_footprint_mismatch`. While kipy rotates, `apply`
+  makes multiples of 90° exact with integers, as KiCad does, and compares every footprint's graphics and pads, seen
+  from the footprint, before and after (`changed_footprints`, `ok: false`).
+
+## Model
+
+- **Board**: outline (Edge.Cuts, endpoints closer than 0.01 mm joined as KiCad does), footprints, nets, net classes
+  (with their clearances from the `.kicad_pro`), copper zones, keepout areas, vias and tracks.
+- **Footprint**: reference, value, library footprint, position, angle, side, courtyard, pads, sheet (from the
+  schematic), locked.
+- **Pad**: number, net, pin function and type, absolute position, shape (rect, roundrect, oval, chamfered; trapezoid and
+  custom as their box), layers.
+
+## Metrics (`measure`)
+
+- Overlaps of courtyard ∪ pads. A through-hole part on the other side takes only its pads (like KiCad's DRC, which
+  compares courtyards side by side: F2). Pads of the same net of two parts touching is not an overlap (F11).
+- Copper closer than 0.5 mm to the edge; passives with their courtyard inside the board (F9). Connectors overhang on
+  purpose (`edge_exempt`).
+- Pads on vias or tracks of other nets, at the net-class clearance (F3, F25). A part's own routing does not count:
+  what leaves its pads along tracks of its net up to the first branch or another part's pad, with the vias on the way.
+- Parts in keepout areas drawn in KiCad (F18): `footprints` forbids the courtyard on its side, `pads` the copper.
+- Decoupling: each capacitor's pin, the local route from the pin to the capacitor, whether the capacitor's own pad
+  blocks it, and whether the assignment is ambiguous. IC power pins without a capacitor within 6 mm.
+- Constraints and by how much they are missed; isolation barriers.
+- HPWL by net class (signal, power), and a weighted score.
+
+## Orientation (`orient`)
+
+What first looked right ("power pad as close as possible, in a straight line, to the pin") chose for C8 of BY1515 a
+rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it at a glance; the rule did not.
+
+- **What counts is the local route, not the straight-line distance**: a short wavefront route (numpy, 0.05 mm grid,
+  ~25 ms per rotation) from the pin to the capacitor's power pad and from there to the next pad of the rail, and
+  whether the part itself blocks the way.
+- **The capacitor goes on the path of the supply** (rail → capacitor pad → pin tip): the deviation from that line is
+  measured too.
+- **The ground pad does not look for a via or a ground pin**: the ground pour collects it and stitching vias are added
+  at the end, where the pour does not reach. It only has to not block other nets and let the pour reach it.
+- **Rail** (F12): with a zone of its net, none (it comes through the plane). Otherwise the source (power output,
+  regulator, a connector that is not a test point, a capacitor of a regulator pin) or the chain with another capacitor
+  of the same pin. Never pull-ups, dividers, series resistors, diodes, test points or another IC's pins (F7).
+- Fine pitch (F7): the local route inflates each pad at most half the gap to its neighbour on the same footprint (at
+  least 0.15 mm).
+- Feedback pins (F8: FB/VFB/ADJ/SENSE, or a net named *FB*), reset pins (F22: NRST, RESET, RST, MCLR, CHIP_PU, on the
+  IC that receives it) and transistor control pins (F24: G/GATE/B/BASE, for a resistor to ground, supply or source)
+  are targets with extra weight, like a decoupling pin.
+- Vision (the assistant looking at the render) is only a second opinion for doubtful cases: it missed C8 too.
+
+## Placement (`place`)
+
+Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
+
+1. **Order**: decoupling first, smallest value first; then parts tied to an anchor by a rule, strictest tolerance first;
+   then the rest, each time the one with most connections to what is already placed.
+2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
+   swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
+   all pins of a source (a regulator, or a converter without pin types that touches two power nets). Large capacitors
+   (≥ 1 µF) prefer regulators and converters. A buck converter is recognised by a pin to an inductor whose other pad is
+   a supply; the inductor's output pad is a target for bulk capacitors (F19). The rules can fix any assignment.
+3. **Owner from the schematic** (F19, bulk capacitors only): the part of its sheet, with a pin on the net, drawn nearest
+   to it (IC, connector, buzzer or output inductor). If the second is almost as close (< 1.5×), it is not decided and
+   the placer warns. Small capacitors ignore the schematic: they are usually drawn in blocks far from their IC.
+4. **Where each part goes**: a fast numpy filter (fine grid near, coarse far, × 4 rotations) drops what overlaps, leaves
+   the board, steps on foreign copper or a keepout, or breaks a `zone`/`outside`/`barrier`. Stepping on another pin's
+   exit (1 mm in front of its tip) and missing a `near` are penalised (100 per mm: rules beat lengths). The best 10 are
+   measured with the local route.
+5. **Improvement**: each part is lifted and placed again with all the others in place (fixes chains the greedy pass
+   leaves wrong). Then an orientation pass, and blocked decoupling is measured again and re-placed (F21).
+6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
+   and says so. `no_room` always says why.
+
+On BY1515 (all 47 passives removed and placed again):
+
+| | by hand | tool |
+|---|---|---|
+| Blocked decoupling | 1 | 0 |
+| Mean route pin → capacitor | 1.91 mm | 0.84 mm |
+| Signal tree length | 476 | 481–487 (+1–2 %) |
+| Power HPWL | 240 | 229–236 |
+
+Design intent that the nets do not show is said with rules: D3 and C19 next to J7 (input protection), R11 next to Q4
+(gate resistor). With `near`, all three comply.
+
+### Conservative mode (M1)
+
+For placements done by hand: it starts from the current one.
+
+- What complies where it is stays (fits, edge, zone, outside, barrier, foreign copper, decoupling not blocked). What
+  does not is placed again.
+- In the improvement, what complied only moves if it gains more than `threshold` (3 mm of cost) plus 0.5 per mm it moves
+  away, and never more than 5 mm unless a rule demands it (F10; without it a diode went 59 mm away "because it gains").
+- What only misses a `near` is reviewed one by one, measuring again, least-tied first (F4). If there is no better site,
+  it stays.
+- The sites of parts not yet placed are reserved, so nothing ends on top of a part that "stays" (F15). `place` warns if
+  the proposal creates overlaps that were not there.
+- A pad on foreign copper first tries the smallest nudge (0.05 mm grid up to 0.5 mm, same rotation); a short circuit
+  never stays (F26).
+- A feedback-pin resistor that complied does not move away from its pin (F8).
+
+On BY1515, conservative mode changes 4 parts out of 47 (constraints missed 2 → 0, blocked decoupling 1 → 0).
+
+## Isolation barriers
+
+After applying a placement on BY1515, the user saw R14, C4, C3 and R13 on the isolation strip. That strip is not drawn:
+it is the `barrera_tc` rule of the `.kicad_dru` (3.6 mm between the thermocouple side and the rest), which the placer
+did not know.
+
+- Constraint `barrier`: `{"type": "barrier", "dru": "barrera_tc", "min": 3.6, "nets": […], "footprints": […],
+  "classes": […]}`. The assistant translates it from the `.kicad_dru` condition (the syntax varies too much for a
+  general interpreter to pay off).
+- The domain's region is the outline of its copper zones. Pads of a domain part go inside it; pads of a foreign part at
+  ≥ `min` from it; copper at ≥ `min` from the other domain's pads. Measured with pads, not courtyards. Bridges (parts
+  with pads on both sides: isolators, isolated converters) do not count.
+- With both planes drawn and a moat between them (F23): a foreign part next to the barrier has each pad centre inside
+  its plane; a domain part has its centres inside its plane and its pads at ≥ `min` from the foreign one. Without any
+  zone (a board placed from scratch), new sites keep `min + margin` (1 mm by default) from the other side's copper.
+- `measure` warns, and `place` refuses unless forced (M2), if the `.kicad_dru` has a clearance ≥ 1 mm that no `barrier`
+  covers.
+
+## Apply
+
+`apply` takes the JSON of `place` (`placed`) or `orient` (`rotations`) to the open board, in one commit, without saving:
+
+1. **Before**: the open board must match the measured file footprint by footprint (1 µm, 0.01°); otherwise nothing is
+   applied. Parts that get a new position do not count (a proposal can be applied on top of another); parts only
+   rotated do.
+2. Locked parts, repeated or missing references: not touched, reported.
+3. Parts with connected tracks: refused unless forced (`routed`).
+4. **After**: the pads of the moved parts are read back and compared with the model (1 µm); each footprint keeps its
+   graphics, pads and 3D models (F17, F27).
+
+Tested in Docker against KiCad 10.99 headless (`tests/test_apply.py`: 0°, 90°, 270°, rotation only, a part on the back
+side; deviation 1 nm; the saved file read back matches pad by pad; applying twice is refused) and in the KiCad 10 GUI
+(the 47-part placement of BY1515 in one commit, undone by one Ctrl+Z).
+
+## MCP server
+
+- Official `mcp` SDK 2.x (`MCPServer`, stdio). Tools `measure`, `orient`, `place` (they propose) and `apply` (marked
+  destructive). They return a summary, one line per problem (always naming the parts: F1), warnings and paths; the
+  image is not returned.
+- Outputs next to the board, in `placement/<board>.<action>.{json,png}`; rules in `placement/<board>.rules.json`.
+- Expected errors (file, format, rules, KiCad not connected or without the PCB editor) become `ToolError` so their
+  message reaches the assistant (the SDK hides any other exception's message).
+- Claude Code does not time out MCP tools for ~27 h by default, so a placement of a few minutes fits.
+- The CLI and the server share [actions.py](src/kicad_placement/actions.py).
+
+## Performance
+
+Measured with cProfile before each change, and results checked identical afterwards.
+
+- Geometry cache: each pad's polygon and each footprint's box are computed once (moving a part creates new objects, so
+  the cache never goes stale).
+- `Raster`: the copper of the whole side (inflated by clearance + half a track, round corners like the DRC) painted
+  once on a label grid (free, net N, several nets). Lifting or placing a part repaints only its area; each routing
+  window is a slice of it.
+- Wavefront limited to its box; the fast filter uses `argpartition` and integer keys on a global grid.
+- Foreign copper: a tree of enlarged boxes (one query per part), then a bounded distance in numpy between each pad's box
+  and its "cross" (the box without corners), with vias and straight tracks as segments; shapely only between the two
+  bounds and for arcs.
+
+BY1515: full placement ~15–25 s, orientation ~4 s. A 145-part board: ~2.5–3 min for a full placement.
+
+## Known limitations
+
+- The decoupling "rail" is calibrated on few cases; the weight of the "on the path" term on one (C8).
+- Test points move only by rule; they need their own criterion (pairs, "pad on the track").
+- Rules that depend on a track ("next to the RMII track") and routing notes are not modelled.
+- Input RC filters have no criterion of their own, only the `decoupling` rule. An automatic one ("to the only IC pin
+  that receives the net") would take crystal capacitors next to the microcontroller instead of the crystal.
+- One side; anchors are not placed; flipping through IPC is untested.
+
+## Out of scope (for now)
+
+Placing anchors (annealing, several candidates with their score); double-sided placement; RF.
+
+## Field failures
+
+| | What failed | What changed |
+|---|---|---|
+| F1 | problems without part names | every problem names its parts (`actions.who`) |
+| F2 | a THT part on the other side counted as an overlap | the other side takes only its pads, like the DRC |
+| F3 | pads on vias | vias and tracks are read; pads keep the clearance |
+| F4 | conservative moved both parts of a missed `near` | reviewed one by one, least-tied first |
+| F5 | outline not closed by tiny gaps | endpoints < 0.01 mm joined; "doubtful outline" warning |
+| F6 | roundrect and oval pads measured as boxes | real pad shapes |
+| F7 | fine pitch: pads merged in the local route; a capacitor as another's rail | inflation capped by the gap; own-pin rule |
+| F8 | feedback resistors placed far from FB | FB pin as a weighted target; never moved away from it |
+| F9 | edge rule differed between measure and place | copper ≥ 0.5 mm and passive courtyard inside, in both |
+| F10 | conservative sent parts far "because it gains" | 5 mm radius unless a rule demands it |
+| F11 | touching pads of the same net as overlap | not an overlap |
+| F12 | pull-ups and dividers taken as the rail | rail = source, plane or same-pin chain |
+| F13 | capacitors assigned to the wrong IC; ICs without decoupling unseen | maximum matching; "IC without decoupling" |
+| F14 | cost shown differed from the placer's | same function and assignment |
+| F15 | a part placed on the site of one that later stayed | sites of pending parts reserved |
+| F16 | measure after placing used another assignment | the placer's assignment |
+| F17 | apply lost 3D models (kipy) | rotation only when it changes; models checked |
+| F18 | keepout areas ignored | read and enforced everywhere |
+| F19 | bulk capacitors of a buck converter sent to another IC | buck detection, sheet and schematic owner |
+| F20 | decoupling without room left off the board | reserve, as close as possible |
+| F21 | a later capacitor blocked an earlier one | blocked decoupling re-placed at the end |
+| F22 | the reset capacitor placed next to the driver | reset pin of the receiving IC as target |
+| F23 | parts in the moat between isolation planes | plane-aware barrier; margin without zones |
+| F24 | gate pull-down far from the gate | control pin as target |
+| F25 | pads placed on tracks of other nets | tracks at the class clearance; own routing excluded |
+| F26 | conservative: a short lost its site or stayed | minimal nudge first; a short never stays |
+| F27 | applied rotations differed from the library by 1 nm (kipy) | exact 90° rotations; footprint shape checked |

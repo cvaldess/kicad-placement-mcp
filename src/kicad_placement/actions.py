@@ -1,0 +1,155 @@
+"""The tool's actions, shared by the CLI and the MCP server: they read the board from the file, compute and, if given a
+path, write the JSON and the PNG. None of them touches the board except `apply`, which goes to KiCad through the IPC API.
+"""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict
+from pathlib import Path
+
+from .kicad_pcb import read_board
+from .verify import Report, verify
+
+
+def read_rules(path: str | Path | None) -> dict | None:
+    return json.loads(Path(path).read_text(encoding="utf-8")) if path else None
+
+
+def _write(res: dict, path: str | Path | None) -> None:
+    if path:
+        Path(path).write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def _before_after(before: dict, after: dict) -> dict:
+    return {k: {"before": before[k], "after": v} for k, v in after.items()}
+
+
+def measure(board_path, rules: dict | None = None, json_path=None, png_path=None) -> Report:
+    board = read_board(board_path)
+    rep = verify(board, rules)
+    _write(rep.to_dict(), json_path)
+    if png_path:
+        from .render import draw
+        draw(board, png_path, rep)
+    return rep
+
+
+def place(board_path, rules: dict | None = None, movable: set[str] | None = None,
+          json_path=None, png_path=None, conservative: bool = False, threshold: float | None = None,
+          force: bool = False) -> tuple[dict, Report]:
+    """Proposal from `place` (what `apply` reads) and the report of the board with it in place.
+
+    It refuses (unless `force`) if the .kicad_dru has an isolation clearance the rules do not cover: the proposal would
+    not be safe (BY1515: R14, C4, C3 and R13 in the strip of `barrera_tc`). Each placed part carries where it comes from
+    and how much it moves; `changed` and `unchanged` sum it up.
+    """
+    from .place import place as _place
+    from .verify import dru_warnings
+    board = read_board(board_path)
+    if not force and (missing := dru_warnings(board, rules)):
+        raise ValueError("not placing: " + "; ".join(missing) + " (or force)")
+    asg: dict = {}
+    extra: dict = {}
+    new, placed, no_room = _place(board, rules, movable, conservative=conservative, threshold=threshold, assignment=asg,
+                                  report=extra)
+    rep0 = verify(board, rules)
+    after = verify(new, {**(rules or {}), "decoupling": asg})            # F16: with the placer's assignment
+    after.warnings += extra.get("warnings", [])                           # F19: doubtful owners in the schematic
+    before = rep0.summary()
+    pairs0 = {frozenset((x["a"], x["b"])) for x in rep0.overlaps}
+    fresh = [f"{x['a']}–{x['b']}" for x in after.overlaps if frozenset((x["a"], x["b"])) not in pairs0]
+    if fresh:                                                             # F15: should never happen
+        after.warnings.append(f"the proposal creates overlaps that were not there: {', '.join(fresh)}; do not apply it")
+    previous = board.by_ref()
+    rows = []
+    for c in placed:
+        h = previous[c.ref]
+        rot = abs((c.angle - h.angle + 180) % 360 - 180)
+        d = math.dist((c.x, c.y), (h.x, h.y))
+        rows.append({**c.__dict__, "from": [round(h.x, 3), round(h.y, 3), h.angle],
+                     "d_mm": round(d, 3) if d >= 1e-3 else 0.0, "d_deg": round(rot, 1) if rot >= 0.01 else 0.0})
+    still = [f["ref"] for f in rows if f["d_mm"] == 0.0 and f["d_deg"] == 0.0]
+    res = {"placed": rows, "no_room": no_room, "no_room_why": extra.get("no_room", {}),
+           "conservative": conservative,
+           "changed": len(rows) - len(still), "unchanged": still,
+           "summary": {**_before_after(before, after.summary()),
+                       "local_cost": {k: round(sum(c.cost[k] for c in placed if c.cost), 1)
+                                      for k in ("before", "after")}}}
+    _write(res, json_path)
+    if png_path:
+        from .render import draw
+        draw(new, png_path, after, highlight=set(no_room))
+    return res, after
+
+
+def orient(board_path, rules: dict | None = None, only: set[str] | None = None,
+           json_path=None, png_path=None) -> tuple[dict, Report]:
+    from .orient import orient as _orient
+    board = read_board(board_path)
+    new, changes = _orient(board, rules, only=only)
+    before, after = verify(board, rules).summary(), verify(new, rules)
+    res = {"rotations": [asdict(c) for c in changes], "summary": _before_after(before, after.summary())}
+    _write(res, json_path)
+    if png_path:
+        from .render import draw
+        draw(new, png_path, after, highlight={c.ref for c in changes})
+    return res, after
+
+
+def apply(board_path, proposal_path, socket: str | None = None, force: bool = False,
+          save_as: str | None = None):
+    """Takes the proposal (JSON from `place` or `orient`) to the board open in KiCad, in one commit."""
+    from .apply import apply as _apply, connect, read_moves
+    moves = read_moves(json.loads(Path(proposal_path).read_text(encoding="utf-8")))
+    board = read_board(board_path)
+    kboard = connect(socket).get_board()
+    rep = _apply(board, moves, kboard, force=force)
+    if save_as and rep.commit:
+        kboard.save_as(save_as, overwrite=True, include_project=False)
+    return rep
+
+
+def _list(v) -> str:
+    v = [v] if isinstance(v, str) else list(v)
+    return ",".join(v[:6]) + ("…" if len(v) > 6 else "")
+
+
+def who(r: dict) -> str:
+    """Which parts a constraint refers to, to name it in one line (never empty)."""
+    if "a" in r and "b" in r:                                  # near, separate
+        return f"{_list(r['a'])}–{_list(r['b'])}"
+    if r["type"] == "outside":
+        return f"of {r['footprint']}" if "footprint" in r else f"of the rectangle {r.get('rect')}"
+    if r["type"] == "barrier":
+        return _list(r["dru"]) if r.get("dru") else f"{r.get('min')} mm"
+    if "ref" in r:                                             # edge, side
+        return f"{r['ref']} ({r['edge']})" if "edge" in r else r["ref"]
+    if "refs" in r:                                            # zone
+        return _list(r["refs"])
+    return "(no parts)"
+
+
+def problems(rep: Report, maximum: int = 40) -> list[str]:
+    """What the placement breaks, one line per problem (the detail is in the JSON)."""
+    out = [f"overlap {s['a']}–{s['b']} {s['mm2']} mm²" for s in rep.overlaps]
+    out += [f"edge {c['ref']} pad {c['pad']} at {c['mm']} mm" for c in rep.edge]
+    out += [f"via {v['via_net'] or 'no net'} at ({v['x']:.2f}, {v['y']:.2f}) "
+            + (f"on {v['ref']}:{v['pad']}" if v["net"] and v["net"] == v["via_net"]
+               else f"{v['mm']} mm from {v['ref']}:{v['pad']} ({v['net'] or 'no net'})") for v in rep.vias]
+    out += [f"track {t['track_net'] or 'no net'} ({t['layer']}) " + (f"under {t['ref']}:{t['pad']}" if t["mm"] <= 0
+            else f"{t['mm']} mm from {t['ref']}:{t['pad']}") + f" ({t['net'] or 'no net'}) at ({t['x']:.2f}, {t['y']:.2f})"
+            for t in rep.tracks]
+    out += [f"{a['ref']} in the keepout area {a['keepout']} ({a['by']}, {a['mm2']} mm²)" for a in rep.keepouts]
+    out += [f"decoupling {d['ref']} ({d['ic']}:{d['pin']}) blocked" for d in rep.decoupling if d["blocked"]]
+    out += [f"IC without decoupling: {d['ic']}:{d['pin']} ({d['net']})" for d in rep.no_decoupling]
+    for r in rep.constraints:
+        if r["excess"] > 0:
+            line = f"{r['type']} {who(r)}: measured {r['measured']}, excess {r['excess']}"
+            if r.get("inside"):
+                pq = r.get("why", {})
+                line += f" ({', '.join(f'{x} {pq[x]}' if x in pq else x for x in r['inside'])})"
+            out.append(line)
+    if len(out) > maximum:
+        out = out[:maximum] + [f"… and {len(out) - maximum} more (see the JSON)"]
+    return out

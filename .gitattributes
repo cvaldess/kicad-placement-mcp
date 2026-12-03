@@ -1,0 +1,3 @@
+* text=auto
+# board files byte for byte
+tests/data/** -text

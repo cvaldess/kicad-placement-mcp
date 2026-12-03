@@ -1,0 +1,738 @@
+"""Checks and metrics of a placement (on the model; nothing from KiCad)."""
+from __future__ import annotations
+
+import fnmatch
+import math
+import re
+from dataclasses import asdict, dataclass, field
+
+from shapely.geometry import box
+from shapely.strtree import STRtree
+
+from .model import Footprint, Pad, Board, is_power, is_ground
+
+EDGE_MM = 0.5
+PASSIVE_PREFIXES = ("R", "C", "L", "D", "LED", "F", "FB")    # what the placer may move
+DECOUPLING_RADIUS = 6.0    # farther from its pin = reserve capacitor: its orientation is not judged
+WEIGHTS = {"overlap": 100, "overlap_mm2": 10, "edge": 20, "blocked": 50, "excess_mm": 10, "hpwl_signal": 0.1, "via": 100,
+           "no_decoupling": 50, "keepout": 100}
+
+
+@dataclass
+class Report:
+    overlaps: list[dict] = field(default_factory=list)
+    edge: list[dict] = field(default_factory=list)
+    decoupling: list[dict] = field(default_factory=list)
+    hpwl: dict = field(default_factory=dict)
+    constraints: list[dict] = field(default_factory=list)
+    vias: list[dict] = field(default_factory=list)          # pads on a via (see copper.py)
+    tracks: list[dict] = field(default_factory=list)        # pads on a track of another net or within its clearance (F25)
+    no_decoupling: list[dict] = field(default_factory=list) # power pins without a capacitor within the radius
+    keepouts: list[dict] = field(default_factory=list)      # parts inside a KiCad keepout area (F18)
+    warnings: list[str] = field(default_factory=list)
+
+    def summary(self) -> dict:
+        routes = [d["pin_route"] for d in self.decoupling if d["pin_route"] is not None]
+        excess = sum(r["excess"] for r in self.constraints)
+        r = {
+            "overlaps": len(self.overlaps),
+            "overlap_mm2": round(sum(s["mm2"] for s in self.overlaps), 2),
+            "edge": len(self.edge),
+            "pads_on_via": len(self.vias),
+            "pads_on_track": len(self.tracks),
+            "in_keepout": len(self.keepouts),
+            "decoupling_blocked": sum(1 for d in self.decoupling if d["blocked"]),
+            "decoupling_ambiguous": sum(1 for d in self.decoupling if d["ambiguous"]),
+            "pins_without_decoupling": len(self.no_decoupling),
+            "decoupling_route_mean": round(sum(routes) / max(1, len(routes)), 2),
+            "constraints_broken": sum(1 for x in self.constraints if x["excess"] > 0),
+            "constraints_excess_mm": round(excess, 2),
+            "hpwl_signal": round(self.hpwl.get("signal", 0), 1),
+            "mst_signal": round(self.hpwl.get("mst_signal", 0), 1),
+            "hpwl_power": round(self.hpwl.get("power", 0), 1),
+        }
+        r["score"] = round(WEIGHTS["overlap"] * r["overlaps"] + WEIGHTS["overlap_mm2"] * r["overlap_mm2"]
+                           + WEIGHTS["edge"] * r["edge"] + WEIGHTS["blocked"] * r["decoupling_blocked"]
+                           + WEIGHTS["via"] * (r["pads_on_via"] + r["pads_on_track"]) + WEIGHTS["no_decoupling"] * r["pins_without_decoupling"]
+                           + WEIGHTS["keepout"] * r["in_keepout"]
+                           + WEIGHTS["excess_mm"] * excess + WEIGHTS["hpwl_signal"] * r["hpwl_signal"], 1)
+        return r
+
+    def to_dict(self) -> dict:
+        return {"summary": self.summary(), **asdict(self)}
+
+
+def verify(board: Board, rules: dict | None = None) -> Report:
+    rules = rules or {}
+    exempt = _expand(board, rules.get("edge_exempt", []))
+    rep = Report()
+    loose, pairs = overlap_exempt(rules)
+    rep.overlaps = overlaps(board, exempt=_expand(board, loose), pairs=pairs)
+    rep.edge = edge(board, rules.get("edge_mm", EDGE_MM), exempt)
+    rep.decoupling = decoupling(board, rules.get("decoupling"))
+    rep.no_decoupling = pins_without_decoupling(board, rules.get("decoupling_exempt", ()))
+    rep.hpwl = hpwl(board)
+    rep.constraints = [_constraint(board, r) for r in rules.get("constraints", [])]
+    from .copper import foreign_copper
+    rep.vias, rep.tracks = foreign_copper(board, [h for h in board.footprints if _counts(h)])
+    rep.keepouts = in_keepouts(board)
+    from .kicad_pcb import outline_warning          # the reader's speaks of the board as read: measure the current one
+    rep.warnings = [a for a in board.warnings if not a.startswith("doubtful outline")] + outline_warning(board) \
+        + dru_warnings(board, rules) + routed_warning(board) + decoupling_warnings(board, rules)
+    return rep
+
+
+def in_keepouts(board: Board) -> list[dict]:
+    """Parts that break a keepout area of the board (F18): courtyard or pads inside, like KiCad's DRC."""
+    out = []
+    for a in board.keepouts:
+        for h in board.footprints:
+            if _counts(h) and (d := a.inside(h)) is not None:
+                out.append({"ref": h.ref, "keepout": a.name or "(unnamed)", "by": d[0], "mm2": round(d[1], 3)})
+    return out
+
+
+def routed_warning(board: Board) -> list[str]:
+    if not board.tracks:
+        return []
+    loose = sum(v.loose for v in board.vias)
+    return [f"routed board: {len(board.tracks)} track pieces and {len(board.vias)} vias ({loose} loose): moving a part "
+            "leaves its tracks unconnected (apply refuses unless forced); the placer puts no pads on vias or on "
+            "tracks of other nets"]
+
+
+def dru_warnings(board: Board, rules: dict | None) -> list[str]:
+    """Large clearance rules of the .kicad_dru (isolation) that no constraint covers with `"dru"`."""
+    rules = rules or {}
+    covered: set[str] = set()
+    for r in rules.get("constraints", []):
+        d = r.get("dru")
+        covered |= {d} if isinstance(d, str) else set(d or [])
+    return [f"the .kicad_dru has \"{n}\" (clearance {v:g} mm) and the rules do not cover it: it has to be translated "
+            f"into a \"barrier\" with \"dru\": \"{n}\"" for n, v in board.dru_clearances.items() if n not in covered]
+
+
+# ------------------------------------------------------------------ overlaps
+
+def _sides(h: Footprint) -> set[str]:
+    return {"F", "B"} if any(p.kind in ("thru_hole", "np_thru_hole") for p in h.pads) else {h.side}
+
+
+def _counts(h: Footprint) -> bool:
+    return bool(h.pads) and "NetTie" not in h.library
+
+
+def overlap_exempt(rules: dict) -> tuple[list[str], set[frozenset]]:
+    """`overlap_exempt`: parts ("J7", patterns) or pairs ("J2–J3" or ["J2", "J3"]: only that crossing, M3)."""
+    loose, pairs = [], set()
+    for x in rules.get("overlap_exempt", []):
+        if isinstance(x, (list, tuple)):
+            pairs.add(frozenset(x))
+        elif "–" in x:
+            pairs.add(frozenset(p.strip() for p in x.split("–")))
+        else:
+            loose.append(x)
+    return loose, pairs
+
+
+def overlap_area(a: Footprint, ga, b: Footprint, gb) -> float:
+    """mm² where `ga` (of `a`) and `gb` (of `b`) overlap, not counting contact between pads of the same net (F11: KiCad
+    does not count it either; two switches whose GND pads touch have a clean DRC)."""
+    inter = ga.intersection(gb)
+    if inter.area < 1e-9:
+        return 0.0
+    from shapely.ops import unary_union
+    same = [pa.polygon().buffer(0.1, join_style="mitre").intersection(pb.polygon().buffer(0.1, join_style="mitre"))
+            for pa in a.pads if pa.net and pa.copper for pb in b.pads
+            if pb.net == pa.net and pb.copper and pa.polygon().distance(pb.polygon()) < 0.2]
+    return inter.difference(unary_union(same)).area if same else inter.area
+
+
+def overlaps(board: Board, min_mm2: float = 0.001, exempt: set[str] = frozenset(),
+             pairs: set[frozenset] = frozenset()) -> list[dict]:
+    """Pairs that overlap on some side: on their own, courtyard ∪ pads(+0.1); on the other, a THT part only with its pads
+    (`Footprint.occupancy`, like KiCad's DRC). `exempt`: parts that sit above the rest (modules); `pairs`: accepted
+    crossings (staggered pin headers)."""
+    hs = [h for h in board.footprints if _counts(h) and h.ref not in exempt]
+    boxes = [h.body() for h in hs]                  # contains what it takes up on both sides
+    occ = [dict(h.occupancy()) for h in hs]
+    tree = STRtree(boxes)
+    out = []
+    for i, j in zip(*tree.query(boxes, predicate="intersects")):
+        common = occ[i].keys() & occ[j].keys()
+        if i >= j or not common or frozenset((hs[i].ref, hs[j].ref)) in pairs:
+            continue
+        a = max(overlap_area(hs[i], occ[i][c], hs[j], occ[j][c]) for c in common)
+        if a > min_mm2:
+            out.append({"a": hs[i].ref, "b": hs[j].ref, "mm2": round(a, 3)})
+    return sorted(out, key=lambda s: -s["mm2"])
+
+
+# ------------------------------------------------------------------ edge
+
+def is_passive(h: Footprint) -> bool:
+    import re
+    pre = re.match(r"[A-Za-z]+", h.ref)
+    return len(h.pads) == 2 and pre is not None and pre.group(0) in PASSIVE_PREFIXES
+
+
+def edge(board: Board, minimum: float, exempt: set[str]) -> list[dict]:
+    """Copper closer than `minimum` to the edge (like KiCad's "copper to edge"); for passives, also a courtyard outside
+    the board: the same criterion the placer uses (F9). Connectors stick out on purpose."""
+    if board.outline is None:
+        return []
+    border = board.outline.boundary
+    out = []
+    for h in board.footprints:
+        if h.ref in exempt:
+            continue
+        if is_passive(h) and h.courtyard is not None and not board.outline.buffer(1e-3).contains(h.courtyard):
+            out.append({"ref": h.ref, "pad": "courtyard", "mm": -round(h.courtyard.difference(board.outline).area, 3)})
+            continue
+        worst = None
+        for p in h.pads:
+            if not p.copper or not any(c.endswith(".Cu") for c in p.layers):
+                continue
+            g = p.polygon()
+            d = border.distance(g) if board.outline.contains(g) else -g.difference(board.outline).area
+            if d < minimum and (worst is None or d < worst[1]):
+                worst = (p.number, d)
+        if worst:
+            out.append({"ref": h.ref, "pad": worst[0], "mm": round(worst[1], 3)})
+    return out
+
+
+# ------------------------------------------------------------------ decoupling
+
+def _is_capacitor(h: Footprint) -> bool:
+    return h.ref[:1] == "C" and h.ref[1:2].isdigit() and len(h.pads) == 2
+
+
+def decoupling(board: Board, assigned: dict | None = None, raster=None) -> list[dict]:
+    """Each decoupling capacitor (≤ DECOUPLING_RADIUS from its pin): route pin → capacitor → rail and whether the part
+    itself blocks that path. Same criterion as the orientation step (orient.py). `raster`: one already painted with
+    `board` as it is (the placer's: painting another costs ~1 s)."""
+    from .orient import _evaluate, _targets, _window
+    from .local_routing import Raster
+    assigned = assign_decoupling(board, assigned)
+    nets = board.nets()
+    out = []
+    for h in board.footprints:
+        if not _is_capacitor(h):
+            continue
+        objs, reason = _targets(board, h, nets, assigned.get(h.ref), assigned)
+        pin = next((o for o in objs if o.exit is not None), None)
+        if pin is None:
+            continue
+        if raster is None:
+            raster = Raster(board)
+        raster.lift(h)
+        _, text, meas = _evaluate(_window(board, h, objs, raster), h, objs)
+        raster.put(h)
+        ic, n = pin.name.split(" ", 1)[1].split(":")
+        out.append({"ref": h.ref, "ic": ic, "pin": n, "pin_route": meas["routes"].get(pin.name),
+                    "blocked": meas["blocked"], "ambiguous": "AMBIGUOUS" in reason, "detail": text})
+    return out
+
+
+def _pins_and_caps(board: Board):
+    """Per power net (or reset net, F22): its IC pins and its decoupling capacitors."""
+    nets = board.nets()
+    caps: dict[str, list[Footprint]] = {}
+    for h in board.footprints:
+        if _is_capacitor(h):
+            pv = next(p for p in h.pads if not is_ground(p.net))
+            if pv.net and decoupling_net(pv.net, nets):
+                caps.setdefault(pv.net, []).append(h)
+    pins = {net: decoupling_pins(net, nets, None) for net in caps}
+    return nets, pins, caps
+
+
+def assign_decoupling(board: Board, fixed: dict | None = None) -> dict[str, str]:
+    """Capacitor → "IC:pin", as a matching (F13): first every power pin gets one (the nearest free one), then the rest
+    go to their nearest pin. It used to be "the nearest", capacitor by capacitor, and some pins got 3 or 4 and others
+    none (a capacitor left the only pin it served). Those in `fixed` rule."""
+    _, pins, caps = _pins_and_caps(board)
+    out = dict(fixed or {})
+    pairs = []
+    for net, hs in caps.items():
+        for h in hs:
+            if h.ref in out:
+                continue
+            for ic, p in pins[net]:
+                d = math.dist((p.x, p.y), (h.x, h.y))
+                if d <= DECOUPLING_RADIUS:
+                    pairs.append((d, h.ref, f"{ic.ref}:{p.number}"))
+    pairs.sort()
+    # 1) maximum matching pin ↔ capacitor (augmenting paths, trying the nearest first): the greedy version left a pin
+    #    without any because its capacitor went to a pin that already had two
+    served = set(out.values())
+    adj: dict[str, list[tuple[float, str]]] = {}
+    for d, c, k in pairs:
+        if k not in served:
+            adj.setdefault(k, []).append((d, c))
+    cap_of: dict[str, str] = {}
+
+    def augment(k: str, seen: set) -> bool:
+        for _, c in adj[k]:
+            if c in seen:
+                continue
+            seen.add(c)
+            if c not in cap_of or augment(cap_of[c], seen):
+                cap_of[c] = k
+                return True
+        return False
+
+    for k in sorted(adj, key=lambda k: adj[k][0][0]):
+        augment(k, set())
+    dist = {(c, k): d for d, c, k in pairs}
+    changed = True
+    while changed:                      # swaps that shorten without leaving any pin without its own
+        changed = False
+        caps_list = list(cap_of)
+        for i, a in enumerate(caps_list):
+            for b in caps_list[i + 1:]:
+                ka, kb = cap_of[a], cap_of[b]
+                if (a, kb) in dist and (b, ka) in dist and dist[a, kb] + dist[b, ka] < dist[a, ka] + dist[b, kb] - 1e-9:
+                    cap_of[a], cap_of[b] = kb, ka
+                    changed = True
+    out.update(cap_of)
+    # 2) the rest, to their nearest pin
+    for _, c, k in pairs:
+        out.setdefault(c, k)
+    return out
+
+
+def pins_without_decoupling(board: Board, exempt=()) -> list[dict]:
+    """Power pins (power_in or power_out in the schematic) of an IC without any capacitor of their net within
+    DECOUPLING_RADIUS (F13). Only typed pins: a regulator's EN tied to VIN or a BAT54S do not ask for a capacitor.
+    `exempt` ("U10:5", from `decoupling_exempt` in the rules): pins that do not need one according to their datasheet
+    (OUT of a TPS2596 eFuse: its COUT is the module's load, at the connector).
+    F22: also the reset pin whose capacitor is far away (38 mm away, next to the buffer driving it)."""
+    nets, pins, caps = _pins_and_caps(board)
+    exempt = set(exempt)
+    out = []
+    for net, lst in pins.items():
+        reset = reset_pin(net, nets) is not None
+        for ic, p in lst:
+            if f"{ic.ref}:{p.number}" in exempt:
+                continue
+            if (reset or p.pin_type in ("power_in", "power_out")) and \
+                    not any(math.dist((p.x, p.y), (c.x, c.y)) <= DECOUPLING_RADIUS for c in caps[net]):
+                out.append({"ic": ic.ref, "pin": p.number, "net": net})
+    return out
+
+
+# ------------------------------------------------------------------ whom each capacitor belongs to (F19)
+
+BULK_THRESHOLD = 1e-6      # F: from here on a capacitor is bulk (regulator input/output, reservoir)
+SCHEMATIC_MARGIN = 1.5     # the schematic's owner holds if the next candidate is at least this much farther away
+
+
+def farads(v: str) -> float:
+    m = re.match(r"\s*([\d.]+)\s*([pnuµm]?)", v.replace(",", "."))
+    if not m:
+        return math.inf
+    return float(m.group(1)) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0}[m.group(2)]
+
+
+def is_bulk(h: Footprint) -> bool:
+    return farads(h.value) >= BULK_THRESHOLD
+
+
+def _is_inductor(h: Footprint) -> bool:
+    return h.ref[:1] == "L" and h.ref[1:2].isdigit() and len(h.pads) == 2
+
+
+def _switch_node(net: str, nets) -> bool:
+    """A net that is neither power nor ground and joins an inductor with an IC pin: a converter's SW."""
+    return bool(net) and not is_ground(net) and not _is_power_net(net, nets) and \
+        any(len(hh.pads) >= 3 and not is_connector(hh) for hh, _ in nets.get(net, []))
+
+
+def switched_outputs(net: str, nets) -> list[tuple[Footprint, Pad]]:
+    """Inductor pads on `net` whose other pad is an IC's switch node: a buck's output (F19: the inductor behind the
+    buck's SW). That is where its output capacitors go, even though it is not an IC pin."""
+    out = []
+    for hh, p in nets.get(net, []):
+        if _is_inductor(hh):
+            other = hh.pads[1] if hh.pads[0] is p else hh.pads[0]
+            if other.net != net and _switch_node(other.net, nets):
+                out.append((hh, p))
+    return out
+
+
+def is_switcher(h: Footprint, nets) -> bool:
+    """Switching converter: one of its pins goes to an inductor whose other pad is a power net (a TPS563201: VIN is
+    power_in and SW output, so `is_source` does not see it)."""
+    if len(h.pads) < 3 or is_connector(h):
+        return False
+    for p in h.pads:
+        if _switch_node(p.net, nets):
+            for hh, q in nets.get(p.net, []):
+                if _is_inductor(hh):
+                    other = hh.pads[1] if hh.pads[0] is q else hh.pads[0]
+                    if other.net and _is_power_net(other.net, nets):
+                        return True
+    return False
+
+
+def schematic_owner(board: Board, h: Footprint, net: str, nets) -> tuple[str | None, str]:
+    """Hint from the schematic for a capacitor on `net`: the part on its same sheet with a pin on the net whose pin is
+    drawn closest to its own (IC, connector, buzzer or a buck's output inductor; not passives or TPs).
+    → (ref, "") if clear; (None, warning) if the second candidate is almost as close; (None, "") without a schematic.
+    In some schematics the capacitors are drawn in blocks, 30-100 mm from their IC: for 100 nF ones it is useless (they
+    came out as belonging to an inductor); for bulk ones it works (buck input → the buck, output → its inductor)."""
+    from . import schematic
+    mine = schematic.pins(board, h)
+    if not mine:
+        return None, ""
+    own = [mine[p.number] for p in h.pads if p.net == net and p.number in mine]
+    if not own:
+        return None, ""
+    outputs = {id(p) for _, p in switched_outputs(net, nets)}
+    dist: dict[str, float] = {}
+    for hh, p in nets.get(net, []):
+        if hh is h or hh.sheet != h.sheet or hh.sheet_file != h.sheet_file or hh.ref.startswith("TP"):
+            continue
+        if _is_capacitor(hh) or (is_passive(hh) and id(p) not in outputs):
+            continue
+        theirs = schematic.pins(board, hh)
+        if theirs and p.number in theirs:
+            d = min(math.dist(a, theirs[p.number]) for a in own)
+            dist[hh.ref] = min(d, dist.get(hh.ref, math.inf))
+    if not dist:
+        return None, ""
+    order = sorted(dist, key=dist.get)
+    if len(order) > 1 and dist[order[1]] < SCHEMATIC_MARGIN * dist[order[0]]:
+        return None, (f"{h.ref} ({h.value}): doubtful owner in the schematic ({order[0]} at {dist[order[0]]:.0f} mm, "
+                      f"{order[1]} at {dist[order[1]]:.0f} mm): tie it with \"decoupling\" in the rules")
+    return order[0], ""
+
+
+def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tuple[Footprint, Pad]], list[tuple[Footprint, Pad]]]:
+    """Which pads capacitor `h` on `net` may go to when the placer places it (F19) → (preferred, allowed).
+    Only for placing: `measure` stays physical (what the designer put next to a pin is its decoupling, whatever the
+    schematic says), and the placer passes it its assignment (F16).
+    - Allowed: the IC power pins of the net and, if it is bulk, the output of the bucks (the inductor); only those of
+      its schematic sheet, if there is any (a buck's input capacitor went to an IC on another sheet).
+    - Bulk with a clear owner in the schematic: only its owner's pads.
+    - Preferred: bulk ones, to the sources (regulators, converters, bucks and their inductor); small ones, to the
+      consuming ICs. If there is none of that kind, any of the allowed ones."""
+    if (r := reset_pin(net, nets)) is not None:         # F22: the reset one, to the pin that receives it
+        return ([r], [r]) if r[0] is not h else ([], [])
+    thick = is_bulk(h)
+    every = _power_pins(net, nets, h)
+    if thick:
+        every = every + switched_outputs(net, nets)
+    if not every:       # without an IC or buck on the net it is not decoupling: a normal passive, even if the schematic
+        return [], []   # draws it next to a connector (BY1515: C19, an input one, goes with its "near" to D3, not 5 mm from J6:1)
+    if h.sheet:
+        every = [x for x in every if x[0].sheet == h.sheet] or every
+    if thick:
+        owner, _ = schematic_owner(board, h, net, nets)
+        if owner:
+            theirs = [x for x in every if x[0].ref == owner] or [(hh, p) for hh, p in nets.get(net, []) if hh.ref == owner]
+            return theirs, theirs
+    source = {id(p) for hh, p in every if _is_inductor(hh) or is_source(hh) or is_switcher(hh, nets)}
+    akin = [x for x in every if (id(x[1]) in source) == thick]
+    return akin or every, every
+
+
+def _is_power_net(net: str, nets) -> bool:
+    return is_power(net) or any(p.pin_type in ("power_in", "power_out") for _, p in nets.get(net, []))
+
+
+# ------------------------------------------------------------------ the reset capacitor (F22)
+
+_RESET = re.compile(r"(^|_)N?(RST|RESET|MCLR)(_?N)?(\d|_|$)|^CHIP_PU(\d|_|$)", re.I)
+DRIVERS = ("output", "open_collector", "open_emitter", "power_out", "power_in", "tri_state")
+
+
+def _reset_name(s: str) -> bool:
+    return bool(s) and bool(_RESET.search(s.rsplit("/", 1)[-1].replace("~{", "").replace("}", "")))
+
+
+def reset_pins(net: str, nets) -> list[tuple[Footprint, Pad]]:
+    """The pins that receive a reset net (NRST, RESET, RST, MCLR, CHIP_PU, by the name of the net or of the pin): the IC
+    pins that do not drive it. E.g. NRST reaching an STM32 pin (bidirectional), the open-collector buffer driving it
+    and a connector: it is the STM32's. The STM32G474's pin may be named "PG10" in the symbol: the net name rules.
+    If several pins have a reset name, only those."""
+    if not net or is_ground(net) or _is_power_net(net, nets):
+        return []
+    ics = [(hh, q) for hh, q in nets.get(net, []) if len(hh.pads) >= 3 and not is_connector(hh)]
+    if not (_reset_name(net) or any(_reset_name(q.function) for _, q in ics)):
+        return []
+    receivers = [(hh, q) for hh, q in ics if q.pin_type not in DRIVERS]
+    return [x for x in receivers if _reset_name(x[1].function)] or receivers
+
+
+def reset_pin(net: str, nets) -> tuple[Footprint, Pad] | None:
+    """The reset pin the net's capacitor goes to (F22: ST asks for it right at NRST, it filters what comes in along the
+    track). If there are several (a reset shared by two ICs), none: it has to be tied with "decoupling" in the rules."""
+    ps = reset_pins(net, nets)
+    return ps[0] if len(ps) == 1 else None
+
+
+def decoupling_net(net: str, nets) -> bool:
+    """A net whose capacitors to ground decouple a pin: power, or reset with a single pin (F22)."""
+    return bool(net) and (_is_power_net(net, nets) or reset_pin(net, nets) is not None)
+
+
+def decoupling_pins(net: str, nets, own: Footprint | None) -> list[tuple[Footprint, Pad]]:
+    """The IC pins a capacitor on `net` can decouple: the reset one if it is a reset net; otherwise the power ones."""
+    r = reset_pin(net, nets)
+    if r is not None:
+        return [r] if r[0] is not own else []
+    return _power_pins(net, nets, own)
+
+
+def decoupling_warnings(board: Board, rules: dict | None) -> list[str]:
+    """"decoupling" rules that cannot be met (they used to be ignored silently: a capacitor tied to a pin on a signal
+    net) and reset capacitors with several possible pins (F22)."""
+    rules = rules or {}
+    hs, nets = board.by_ref(), board.nets()
+    fixed = rules.get("decoupling", {})
+    out = []
+    for c, dest in fixed.items():
+        h = hs.get(c)
+        ic, _, n = str(dest).partition(":")
+        pin = next((q for q in hs[ic].pads if q.number == n), None) if ic in hs else None
+        if h is None:
+            why_not = f"{c} is not on the board; not applied"
+        elif pin is None:
+            why_not = f"{dest} is not a pin on the board; not applied"
+        elif len(h.pads) != 2 or is_ground(h.pads[0].net) == is_ground(h.pads[1].net):
+            why_not = f"{c} does not go from a net to ground; not applied"
+        elif pin.net not in {q.net for q in h.pads}:
+            why_not = f"{c} is not on the net of {dest} ({pin.net or 'no net'}); check it"
+        else:
+            continue
+        out.append(f"\"decoupling\" rule {c} → {dest}: {why_not}")
+    seen = set()
+    for h in board.footprints:
+        if not _is_capacitor(h) or h.ref in fixed or is_ground(h.pads[0].net) == is_ground(h.pads[1].net):
+            continue
+        pv = next(p for p in h.pads if not is_ground(p.net))
+        ps = reset_pins(pv.net, nets)
+        if len(ps) > 1 and pv.net not in seen:
+            seen.add(pv.net)
+            out.append(f"{h.ref} ({h.value}): the reset net {pv.net.rsplit('/', 1)[-1]} reaches several pins "
+                       f"({', '.join(f'{a.ref}:{q.number}' for a, q in ps)}): tie it with \"decoupling\" in the rules")
+    return out
+
+
+_FB = re.compile(r"^(V?FB|ADJ|V?SENSE|FBK)\d*(_\d+)?$", re.I)
+
+
+def fb_pin(net: str, nets) -> tuple[Footprint, Pad] | None:
+    """The feedback pin of an IC on `net` (FB, VFB, ADJ, SENSE by name, or the net is called *FB*): a high-impedance
+    node that has to be short (F8: the placer moved the feedback resistors of two regulators away from their FB)."""
+    pins = [(hh, q) for hh, q in nets.get(net, []) if len(hh.pads) >= 3]
+    for hh, q in pins:
+        if q.function and _FB.match(q.function):
+            return hh, q
+    name = net.rsplit("/", 1)[-1].upper()
+    if pins and re.search(r"(^|_)V?FB(\d|_|$)", name):
+        return pins[0]
+    return None
+
+
+# ------------------------------------------------------------------ the gate resistor (F24)
+
+_CONTROL = re.compile(r"^(G|GATE|B|BASE)(_\d+)?$", re.I)
+_REFERENCE = re.compile(r"^(S|SOURCE|E|EMITTER)(_\d+)?$", re.I)
+OPEN_OUTPUTS = ("open_collector", "open_emitter")
+
+
+def _gates(h: Footprint, p: Pad, nets) -> list[tuple[Footprint, Pad]]:
+    """Control pins (gate or base, by their name in the symbol) of transistors on the net of `p`, if `h` is a resistor
+    from that net to ground, to a power net or to the transistor's source/emitter. None if the net has an open-drain/
+    collector output: then it is its pull-up (e.g. the pull-up of a fan controller's open-drain output)."""
+    if not h.ref.startswith("R") or len(h.pads) != 2 or not p.net or is_ground(p.net) or _is_power_net(p.net, nets):
+        return []
+    other = next(q for q in h.pads if q is not p)
+    if not other.net or other.net == p.net:
+        return []
+    members = nets.get(p.net, [])
+    if any(q.pin_type in OPEN_OUTPUTS for _, q in members):
+        return []
+    ctl = [(t, g) for t, g in members if t.ref.startswith("Q") and g.function and _CONTROL.match(g.function)]
+    to_reference = is_ground(other.net) or _is_power_net(other.net, nets) or any(
+        other.net == q.net for t, _ in ctl for q in t.pads if q.function and _REFERENCE.match(q.function))
+    return ctl if to_reference else []
+
+
+def gate_pin(h: Footprint, p: Pad, nets) -> tuple[Footprint, Pad] | None:
+    """The gate (or base) of which `h` is the resistor to ground, to a power net or to the source: it goes next to it,
+    as designers place them (2-5 mm: R10, R7 and R12 of BY1515, R20 of PRUEBA_INA). F24: a pull-down was left next to
+    the series resistor, 13 mm from the gate: for track length, any point between the two was the same. If the net
+    reaches several gates, none: a warning is given (`gate_warning`)."""
+    ctl = _gates(h, p, nets)
+    return ctl[0] if len(ctl) == 1 else None
+
+
+def gate_warning(h: Footprint, nets) -> str | None:
+    for p in h.pads:
+        if len(ctl := _gates(h, p, nets)) > 1:
+            return (f"{h.ref} ({h.value}): the net {p.net.rsplit('/', 1)[-1]} reaches several gates "
+                    f"({', '.join(f'{t.ref}:{g.number}' for t, g in ctl)}): placed by track length; if it goes "
+                    f"next to one, tie it with a \"near\"")
+    return None
+
+
+def is_connector(h: Footprint) -> bool:
+    return h.ref[:1] == "J" or h.ref[:2] in ("CN", "TP")
+
+
+def is_source(h: Footprint) -> bool:
+    """Regulator or converter: it has a power_out pin, or (without pin types) it touches two or more power nets."""
+    if any(p.pin_type == "power_out" for p in h.pads):
+        return True
+    kinds = {p.pin_type for p in h.pads if p.net}
+    power = {p.net for p in h.pads if p.net and is_power(p.net)}
+    return kinds <= {"unspecified", ""} and len(power) >= 2
+
+
+def _power_pins(net: str, nets, own: Footprint) -> list[tuple[Footprint, Pad]]:
+    """IC pins (not connectors) of a power net: power_in/power_out, or all those of a source."""
+    cand = [(h, p) for h, p in nets.get(net, []) if h is not own and len(h.pads) >= 3 and not is_connector(h)]
+    pw = [(h, p) for h, p in cand if p.pin_type in ("power_in", "power_out") or is_source(h)]
+    return pw or cand
+
+
+# ------------------------------------------------------------------ net length
+
+def hpwl(board: Board) -> dict:
+    out = {"signal": 0.0, "power": 0.0, "ground": 0.0, "mst_signal": 0.0, "by_class": {}}
+    nets = board.nets()
+    for net, pads in nets.items():
+        pts = [(p.x, p.y) for _, p in pads]
+        if len(pts) < 2:
+            continue
+        xs, ys = [x for x, _ in pts], [y for _, y in pts]
+        v = (max(xs) - min(xs)) + (max(ys) - min(ys))
+        cat = "ground" if is_ground(net) else "power" if _is_power_net(net, nets) else "signal"
+        out[cat] += v
+        if cat == "signal":
+            out["mst_signal"] += _mst(pts)
+        c = board.net_class.get(net, "Default")
+        out["by_class"][c] = round(out["by_class"].get(c, 0) + v, 2)
+    return out
+
+
+def _mst(pts: list[tuple[float, float]]) -> float:
+    if len(pts) > 60:
+        return 0.0
+    inside, total = {0}, 0.0
+    best = {i: math.dist(pts[0], pts[i]) for i in range(1, len(pts))}
+    while best:
+        i = min(best, key=best.get)
+        total += best.pop(i)
+        inside.add(i)
+        for j in best:
+            best[j] = min(best[j], math.dist(pts[i], pts[j]))
+    return total
+
+
+# ------------------------------------------------------------------ constraints
+
+def _expand(board: Board, pats) -> set[str]:
+    pats = [pats] if isinstance(pats, str) else pats
+    refs = [h.ref for h in board.footprints]
+    return {r for p in pats for r in refs if fnmatch.fnmatchcase(r, p)}
+
+
+def _geom(board: Board, ref: str):
+    hs = board.by_ref()
+    if ":" in ref:
+        r, n = ref.split(":", 1)
+        return next(p.polygon() for p in hs[r].pads if p.number == n)
+    return hs[ref].body(0)
+
+
+def _copper(board: Board, specs, exclude: set[str] = frozenset()):
+    """Copper of a list of "REF", "REF:PAD" or patterns ("U*"), without the footprints in `exclude`."""
+    from shapely.ops import unary_union
+    hs = board.by_ref()
+    specs = [specs] if isinstance(specs, str) else specs
+    g = []
+    for sp in specs:
+        if ":" in sp:
+            r, n = sp.split(":", 1)
+            g += [p.polygon() for p in hs[r].pads if p.number == n and p.copper]
+        else:
+            g += [p.polygon() for x in _expand(board, sp) if x not in exclude for p in hs[x].pads if p.copper]
+    return unary_union(g)
+
+
+def outside_zone(board: Board, r: dict):
+    """Geometry of an "outside" constraint: `rect` or the courtyard of `footprint`, grown by `margin` mm."""
+    if "footprint" in r:
+        h = board.by_ref()[r["footprint"]]
+        z = h.courtyard if h.courtyard is not None else h.body(0)
+    else:
+        z = box(*r["rect"])
+    return z.buffer(r.get("margin", 0.0), join_style="mitre") if r.get("margin") else z
+
+
+def refs_of(board: Board, r: dict) -> set[str]:
+    """References a constraint with `refs` (patterns) and `except` applies to."""
+    return _expand(board, r.get("refs", ["*"])) - _expand(board, r.get("except", [])) - {r.get("footprint")}
+
+
+def _constraint(board: Board, r: dict) -> dict:
+    t = r["type"]
+    detail = why = None
+    if t == "near":
+        d = _geom(board, r["a"]).distance(_geom(board, r["b"]))
+        ex = max(0.0, d - r["max"])
+    elif t == "separate":
+        own = {sp.split(":")[0] for sp in ([r["a"]] if isinstance(r["a"], str) else r["a"])}
+        ga, gb = _copper(board, r["a"]), _copper(board, r["b"], exclude=own)
+        d = ga.distance(gb) if not ga.is_empty and not gb.is_empty else math.inf
+        ex = max(0.0, r["min"] - d)
+    elif t == "outside":
+        z = outside_zone(board, r)
+        hs = board.by_ref()
+        inside = {x: hs[x].body(0).intersection(z).area for x in refs_of(board, r)
+                  if hs[x].pads and hs[x].body(0).intersects(z)}
+        inside = {x: a for x, a in inside.items() if a > 1e-3}
+        d = round(sum(inside.values()), 3)                 # mm² inside the zone
+        ex = math.sqrt(d)
+        detail = sorted(inside)
+    elif t == "barrier":
+        from .barriers import Barrier
+        b = Barrier(board, r)
+        inside = {h.ref: a for h in board.footprints if h.pads and (a := b.intrusion(h, board.footprints)) > 1e-4}
+        d = round(sum(inside.values()), 3)                 # mm² of pads in the forbidden area (or in the moat)
+        ex = math.sqrt(d)
+        detail = sorted(inside)
+        hs = board.by_ref()
+        why = {x: b.reason(hs[x], board.footprints) or "inside the strip" for x in detail}
+    elif t == "edge":
+        x0, y0, x1, y1 = board.outline.bounds
+        cx0, cy0, cx1, cy1 = board.by_ref()[r["ref"]].body(0).bounds
+        d = {"top": cy0 - y0, "bottom": y1 - cy1, "left": cx0 - x0, "right": x1 - cx1}[r["edge"]]
+        ex = max(0.0, d - r.get("max", 1.0))
+    elif t == "zone":
+        z = box(*r["rect"])
+        d = max((z.exterior.distance(_point(v)) for x in _expand(board, r["refs"])
+                 for v in board.by_ref()[x].body(0).exterior.coords if not z.contains(_point(v))), default=0.0)             if all(board.by_ref()[x].body(0).geom_type == "Polygon" for x in _expand(board, r["refs"])) else 0.0
+        ex = d
+    elif t == "side":
+        d = 0.0 if board.by_ref()[r["ref"]].side == r["side"] else 1.0
+        ex = d * 10
+    else:
+        raise ValueError(f"unknown constraint: {t}")
+    out = {**r, "measured": round(d, 3), "excess": round(ex, 3)}
+    if detail is not None:
+        out["inside"] = detail
+    if why:
+        out["why"] = why
+    return out
+
+
+def _point(v):
+    from shapely.geometry import Point
+    return Point(v)

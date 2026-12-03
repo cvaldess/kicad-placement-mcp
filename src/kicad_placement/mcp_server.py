@@ -1,0 +1,180 @@
+"""MCP server (stdio) of the placement tool: measure, orient, place and apply.
+
+It wraps `actions` (the same as the CLI). The proposals are saved next to the board, in `placement/`:
+`<board>.measure.json/.png`, `<board>.orient.json/.png`, `<board>.place.json/.png` (each call overwrites the last one).
+The rules, if not given, are looked for in `placement/<board>.rules.json`.
+The tools return a summary and the paths; the image does not go in the answer (the PNG is read when asked for).
+Only `apply` touches anything: the board open in KiCad, in one commit and without saving. It is marked as destructive,
+so that MCP clients ask for permission every time.
+
+Start: `kicad-placement-mcp` (or `python -m kicad_placement.mcp_server`; after `pip install kicad-placement-mcp`).
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types import ToolAnnotations
+
+from . import actions
+
+INSTRUCTIONS = """\
+Component placement tool for KiCad boards (.kicad_pcb). Workflow:
+1. `measure`: metrics and problems of the current placement.
+2. `place` (places the 2-pad passives around the anchors) or `orient` (only rotates): they propose, they touch nothing.
+   Compare the before/after summary and explain to the user what changes and what is still wrong.
+3. `apply`: takes the proposal to the board open in KiCad (one commit = one Ctrl+Z; it does not save). Only when the
+   user asks for it; KiCad has to be open with the IPC API server enabled and the PCB editor open.
+Proposals and views are written to the placement/ folder next to the board. Do not look at the image (PNG) unless the
+user asks for it. The board's rules (anchors, decoupling, constraints, isolation barriers) go in
+placement/<board>.rules.json; if `warnings` says the .kicad_dru has a clearance the rules do not cover, add the
+"barrier" before trusting the placer. Any placement the user considers wrong is a failure of the tool or of the rules:
+help the user report it (https://github.com/cvaldess/kicad-placement-mcp/issues) instead of fixing it by hand on the
+board.
+"""
+
+server = MCPServer("kicad-placement", instructions=INSTRUCTIONS)
+
+_PROPOSES = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+
+
+@contextmanager
+def _clear_errors():
+    """Expected errors reach Claude with their message (the SDK hides the message of any other exception)."""
+    try:
+        yield
+    except ToolError:
+        raise
+    except (ValueError, KeyError, OSError, RuntimeError) as e:
+        raise ToolError(f"{type(e).__name__}: {e}") from e
+
+
+def _board(board: str) -> Path:
+    p = Path(board).expanduser()
+    if p.suffix == ".kicad_pro":
+        p = p.with_suffix(".kicad_pcb")
+    if p.suffix != ".kicad_pcb":
+        raise ValueError(f"expected the path of a .kicad_pcb, not '{board}'")
+    if not p.is_file():
+        raise FileNotFoundError(f"{p} does not exist")
+    return p.resolve()
+
+
+def _outputs(p: Path, action: str) -> tuple[Path, Path]:
+    d = p.parent / "placement"
+    d.mkdir(exist_ok=True)
+    return d / f"{p.stem}.{action}.json", d / f"{p.stem}.{action}.png"
+
+
+def _rules(p: Path, rules: str | None) -> tuple[dict | None, str | None]:
+    r = Path(rules).expanduser() if rules else p.parent / "placement" / f"{p.stem}.rules.json"
+    if rules and not r.is_file():
+        raise FileNotFoundError(f"the rules file {r} does not exist")
+    return (actions.read_rules(r), str(r)) if r.is_file() else (None, None)
+
+
+def _refs(text: str | None) -> set[str] | None:
+    return {x.strip() for x in text.split(",") if x.strip()} if text else None
+
+
+@server.tool(annotations=_PROPOSES)
+def measure(board: str, rules: str | None = None) -> dict:
+    """Measures the placement of a board: overlaps, edge, decoupling, the rules' constraints and route lengths.
+
+    board: path of the .kicad_pcb. rules: rules JSON (default: placement/<board>.rules.json if it exists).
+    Returns the summary, the problems (one line each), warnings and the paths of the JSON report and the PNG view.
+    """
+    with _clear_errors():
+        p = _board(board)
+        r, r_path = _rules(p, rules)
+        j, png = _outputs(p, "measure")
+        rep = actions.measure(p, r, j, png)
+        return {"board": str(p), "rules": r_path, "summary": rep.summary(), "problems": actions.problems(rep),
+                "warnings": rep.warnings, "json": str(j), "png": str(png)}
+
+
+@server.tool(annotations=_PROPOSES)
+def orient(board: str, rules: str | None = None, only: str | None = None) -> dict:
+    """Proposes rotations of the 2-pad passives, decided by local routing. Does not touch the board.
+
+    board: path of the .kicad_pcb. rules: as in `measure`. only: comma-separated references (the rest is not rotated).
+    Returns the rotations, the before/after summary, the problems left and the paths; the JSON is the proposal that
+    `apply` reads.
+    """
+    with _clear_errors():
+        p = _board(board)
+        r, r_path = _rules(p, rules)
+        j, png = _outputs(p, "orient")
+        res, after = actions.orient(p, r, _refs(only), j, png)
+        rotations = [f"{g['ref']} {g['angle_before']:g}° → {g['angle_after']:g}°: {g['reason']}" for g in res["rotations"]]
+        return {"board": str(p), "rules": r_path, "rotations": rotations, "summary": res["summary"],
+                "problems": actions.problems(after), "warnings": after.warnings,
+                "proposal": str(j), "png": str(png)}
+
+
+@server.tool(annotations=_PROPOSES)
+def place(board: str, rules: str | None = None, movable: str | None = None, conservative: bool = False,
+          threshold: float | None = None, force: bool = False) -> dict:
+    """Places the 2-pad passives around the anchors (nothing else moves). Does not touch the board.
+
+    board: path of the .kicad_pcb. rules: as in `measure`. movable: comma-separated references (default: every 2-pad
+    passive that is not an anchor). conservative: start from the current placement; what already complies stays and
+    only what breaks something or gains more than `threshold` mm of cost (default 3) moves: for hand placements.
+    force: place even if the .kicad_dru has an isolation clearance the rules do not cover (by default it refuses).
+    It may take a few minutes on large boards.
+    Returns the parts that change (with how much they move), those that stay, those with no room, the before/after
+    summary, the problems left and the paths; the JSON is the proposal that `apply` reads.
+    """
+    with _clear_errors():
+        p = _board(board)
+        r, r_path = _rules(p, rules)
+        j, png = _outputs(p, "place")
+        res, after = actions.place(p, r, _refs(movable), j, png, conservative, threshold, force)
+        changed = [f"{c['ref']} ({c['x']:.3f}, {c['y']:.3f}) {c['angle']:g}° ← {c['d_mm']:.2f} mm, "
+                   f"{c['d_deg']:g}°, cost {c['cost']['before']:g} → {c['cost']['after']:g}: {c['reason']}"
+                   for c in res["placed"] if c["ref"] not in res["unchanged"]]
+        return {"board": str(p), "rules": r_path, "changed": changed, "unchanged": res["unchanged"],
+                "no_room": [f"{r}: {res['no_room_why'].get(r) or 'no room'}" for r in res["no_room"]],
+                "summary": res["summary"], "problems": actions.problems(after), "warnings": after.warnings,
+                "proposal": str(j), "png": str(png)}
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False,
+                                         open_world_hint=False))
+def apply(board: str, proposal: str, force: bool = False) -> dict:
+    """Takes a proposal from `place` or `orient` to the board open in KiCad, in one commit (one Ctrl+Z undoes it).
+
+    It does not save: saving is the user's decision. Only when the user asks for it. Needs KiCad open with the IPC API
+    server enabled and the PCB editor open with that board. It refuses if the open board does not match the file
+    (`mismatched`) or if a part that changes has tracks connected (`routed`: they would be left unconnected).
+    board: the .kicad_pcb that was measured (the same one KiCad has open). proposal: the JSON returned by `place` or
+    `orient`. force: apply even if one of those two things happens (only if the user asks for it knowingly).
+    Returns the report: applied, mismatched (if it refused), locked_refs, rotation_not_90, read-back check pad by pad.
+    lost_models: parts left without their 3D models (ok: false; fix in KiCad: Update Footprints from Library, only
+    "Reset 3D models"). changed_footprints: parts whose footprint, seen from the part itself, did not stay identical
+    (ok: false; the DRC would flag them as different from the library; fix in KiCad: Update Footprints from Library
+    without ticking any "Reset").
+    """
+    with _clear_errors():
+        p = _board(board)
+        if not Path(proposal).expanduser().is_file():
+            raise FileNotFoundError(f"the proposal {proposal} does not exist")
+        from kipy.errors import ApiError, ConnectionError as NoConnection
+        try:
+            rep = actions.apply(p, Path(proposal).expanduser(), force=force)
+        except NoConnection as e:
+            raise RuntimeError(f"no connection with KiCad ({e}): is it open, with the API server enabled "
+                               "(Preferences > Plugins)?") from e
+        except ApiError as e:
+            raise RuntimeError(f"KiCad answers but does not give the board ({e}): is the PCB editor open?") from e
+        return {"board": str(p), **rep.to_dict()}
+
+
+def main() -> None:
+    server.run("stdio")
+
+
+if __name__ == "__main__":
+    main()

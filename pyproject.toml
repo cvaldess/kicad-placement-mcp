@@ -1,0 +1,50 @@
+[project]
+name = "kicad-placement-mcp"
+version = "0.1.0a1"
+description = "Component placement for KiCad PCBs as an MCP server and CLI: measure, place and orient passives, apply through KiCad's IPC API (no pcbnew)"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "CValdesS" }]
+requires-python = ">=3.12"
+dependencies = [
+    "shapely>=2.0",
+    "numpy>=1.26",
+    "pillow>=10",
+    "mcp>=2.3,<3",
+    "kicad-python>=0.9.2,<0.10",
+]
+keywords = ["kicad", "pcb", "placement", "mcp", "eda", "claude"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Manufacturing",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://github.com/cvaldess/kicad-placement-mcp"
+Issues = "https://github.com/cvaldess/kicad-placement-mcp/issues"
+
+[project.scripts]
+kicad-placement = "kicad_placement.cli:main"
+kicad-placement-mcp = "kicad_placement.mcp_server:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]

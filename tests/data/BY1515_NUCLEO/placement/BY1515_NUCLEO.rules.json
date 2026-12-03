@@ -1,0 +1,67 @@
+{
+ "constraints": [
+  {
+   "type": "near",
+   "a": "D3",
+   "b": "J7",
+   "max": 5.0
+  },
+  {
+   "type": "near",
+   "a": "C19",
+   "b": "D3",
+   "max": 1.5
+  },
+  {
+   "type": "near",
+   "a": "R11",
+   "b": "Q4",
+   "max": 1.5
+  },
+  {
+   "type": "barrier",
+   "dru": "barrera_tc",
+   "min": 3.6,
+   "nets": [
+    "/GND_TC",
+    "/+5V_TC",
+    "/+3V3_TC",
+    "/FB_TC",
+    "/TC1_P",
+    "/TC1_N",
+    "/TC1_PI",
+    "/TC1_NI",
+    "/TC2_P",
+    "/TC2_N",
+    "/TC2_PI",
+    "/TC2_NI",
+    "/CS1_TC",
+    "/CS2_TC",
+    "/SCK_TC",
+    "/SDI_TC",
+    "/SDO_TC",
+    "/E_TC",
+    "/DRDY1",
+    "/DRDY2",
+    "/FLT1",
+    "/FLT2"
+   ],
+   "footprints": [
+    "U2",
+    "U4",
+    "U5"
+   ],
+   "source": "BY1515_NUCLEO.kicad_dru, rule 1: isolated thermocouple side (TC) against the rest, 3.6 mm"
+  },
+  {
+   "type": "barrier",
+   "dru": "barrera_by",
+   "min": 3.6,
+   "nets": [
+    "/BY_MICRO",
+    "/BY_R12"
+   ],
+   "source": "BY1515_NUCLEO.kicad_dru, rule 2: BY1515 island (J3, pins 3-4 of U6), 3.6 mm"
+  }
+ ]
+}

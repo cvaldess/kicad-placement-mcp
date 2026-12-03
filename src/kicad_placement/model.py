@@ -1,0 +1,285 @@
+"""Abstract board model: what the checker and the algorithms see (nothing from KiCad here)."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+from shapely.geometry import Polygon, box
+from shapely.geometry.base import BaseGeometry
+from shapely import affinity
+
+DEFAULT_CLEARANCE = 0.2    # mm: clearance of KiCad's Default net class (when there is no .kicad_pro)
+POWER_PATTERNS = ("+", "-", "VCC", "VDD", "VBUS", "VIN", "VOUT", "V3V3", "3V3", "5V", "12V", "VBAT", "VREF")
+
+
+@dataclass
+class Pad:
+    number: str
+    net: str                     # "" = no net
+    x: float                     # absolute, mm
+    y: float
+    width: float
+    height: float
+    angle: float                 # absolute pad rotation (degrees, as in KiCad)
+    shape: str                   # rect, roundrect, circle, oval, custom, trapezoid, chamfered_rect
+    kind: str                    # smd, thru_hole, np_thru_hole, connect
+    layers: tuple[str, ...]
+    pin_type: str = ""           # schematic pintype: power_in, passive, input...
+    function: str = ""           # schematic pinfunction
+    rratio: float = 0.0          # roundrect: radius = rratio × shorter side
+    chamfer: float = 0.0         # chamfered_rect: chamfer = chamfer × shorter side, on the `corners`
+    corners: tuple[str, ...] = ()
+    # cache: pads are never modified in place (moving = new object via replace, which leaves it empty)
+    _poly: BaseGeometry | None = field(default=None, init=False, repr=False, compare=False)
+
+    def polygon(self) -> BaseGeometry:
+        if self._poly is None:
+            self._poly = self._compute_polygon()
+        return self._poly
+
+    def _compute_polygon(self) -> BaseGeometry:
+        """The real pad shape (F6: a roundrect taken as a sharp-cornered box gave vias "stepped on" that were not).
+        trapezoid and custom: their bounding box (erring on the large side)."""
+        from shapely.geometry import LineString, Point
+        x, y, w, h = self.x, self.y, self.width, self.height
+        if self.shape == "circle":
+            return Point(x, y).buffer(w / 2, quad_segs=8)
+        if self.shape == "oval" and abs(w - h) > 1e-9:            # stadium
+            d = abs(w - h) / 2
+            axis = LineString([(x - d, y), (x + d, y)] if w > h else [(x, y - d), (x, y + d)])
+            g = axis.buffer(min(w, h) / 2, quad_segs=8)
+        elif self.shape == "oval":
+            g = Point(x, y).buffer(w / 2, quad_segs=8)
+        elif self.shape == "roundrect" and self.rratio > 0:
+            r = min(self.rratio * min(w, h), min(w, h) / 2)
+            g = box(x - w / 2 + r, y - h / 2 + r, x + w / 2 - r, y + h / 2 - r).buffer(r, quad_segs=4)
+        elif self.shape == "chamfered_rect" and self.chamfer > 0 and self.corners:
+            c = self.chamfer * min(w, h)
+            x0, y0, x1, y1 = x - w / 2, y - h / 2, x + w / 2, y + h / 2
+            e = set(self.corners)                                  # on screen: y grows downwards
+            pts = []
+            pts += [(x0, y0 + c), (x0 + c, y0)] if "top_left" in e else [(x0, y0)]
+            pts += [(x1 - c, y0), (x1, y0 + c)] if "top_right" in e else [(x1, y0)]
+            pts += [(x1, y1 - c), (x1 - c, y1)] if "bottom_right" in e else [(x1, y1)]
+            pts += [(x0 + c, y1), (x0, y1 - c)] if "bottom_left" in e else [(x0, y1)]
+            g = Polygon(pts)
+        else:
+            g = box(x - w / 2, y - h / 2, x + w / 2, y + h / 2)
+        # KiCad: positive angle = counterclockwise on screen (y down) → clockwise in math coordinates
+        return affinity.rotate(g, -self.angle, origin=(x, y)) if self.angle % 360 else g
+
+    @property
+    def copper(self) -> bool:
+        return self.kind != "np_thru_hole"
+
+
+@dataclass
+class Footprint:
+    ref: str
+    value: str
+    library: str
+    x: float
+    y: float
+    angle: float
+    side: str                    # "F" | "B"
+    pads: list[Pad]
+    courtyard: BaseGeometry | None
+    attributes: frozenset[str] = frozenset()
+    locked: bool = False
+    no_courtyard: bool = False   # the courtyard was replaced by the box around the pads
+    sheet: str = ""              # schematic sheetname ("/power_1/"; on repeated sheets, one per instance)
+    sheet_file: str = ""         # sheetfile: the .kicad_sch holding its symbol (schematic.py)
+    _boxes: dict = field(default_factory=dict, init=False, repr=False, compare=False)   # cache per margin
+
+    @property
+    def nets(self) -> set[str]:
+        return {p.net for p in self.pads if p.net}
+
+    def move_to(self, x: float, y: float, angle: float | None = None) -> "Footprint":
+        """Copy of the footprint at (x, y) with `angle` (KiCad degrees); pads and courtyard follow (same side)."""
+        from dataclasses import replace
+        if angle is None:
+            angle = self.angle
+        d = angle - self.angle
+
+        def t(px, py):
+            lx, ly = px - self.x, py - self.y
+            return to_absolute(x, y, d, lx, ly)
+
+        pads = [replace(p, x=t(p.x, p.y)[0], y=t(p.x, p.y)[1], angle=(p.angle + d) % 360) for p in self.pads]
+        cy = self.courtyard
+        if cy is not None:
+            cy = affinity.translate(affinity.rotate(affinity.translate(cy, -self.x, -self.y), -d, origin=(0, 0)), x, y)
+        return replace(self, x=x, y=y, angle=angle % 360, pads=pads, courtyard=cy)
+
+    def body(self, margin: float = 0.1) -> BaseGeometry:
+        """Courtyard ∪ pads (+margin)."""
+        if margin not in self._boxes:
+            from shapely.ops import unary_union
+            parts = [p.polygon().buffer(margin, join_style="mitre") for p in self.pads]
+            if self.courtyard is not None:
+                parts.append(self.courtyard)
+            self._boxes[margin] = unary_union(parts) if parts else box(self.x, self.y, self.x, self.y)
+        return self._boxes[margin]
+
+    def occupancy(self, margin: float = 0.1) -> list[tuple[str, BaseGeometry]]:
+        """What it takes up on each side: on its own, `body`; on the other, only its through-hole pads (+margin).
+
+        Like KiCad's DRC, which compares courtyards side by side: an SMD part can sit on the front over a THT socket
+        mounted on the back as long as it does not touch its pins (BY1515: R6 and R1 over J2, 0.93 mm from its pads).
+        """
+        key = ("occupancy", margin)
+        if key not in self._boxes:
+            from shapely.ops import unary_union
+            out = [(self.side, self.body(margin))]
+            thru = [p.polygon().buffer(margin, join_style="mitre") for p in self.pads
+                    if p.kind in ("thru_hole", "np_thru_hole")]
+            if thru:
+                out.append(("B" if self.side == "F" else "F", unary_union(thru)))
+            self._boxes[key] = out
+        return self._boxes[key]
+
+
+@dataclass
+class Zone:
+    """Copper zone (fill): its outline, not the filled area, which changes when parts move."""
+    net: str
+    layers: tuple[str, ...]
+    polygon: BaseGeometry
+    name: str = ""
+
+    def on_layer(self, layer: str) -> bool:
+        return layer in self.layers or "*.Cu" in self.layers or (layer in ("F.Cu", "B.Cu") and "F&B.Cu" in self.layers)
+
+
+AREA_MIN_MM2 = 1e-3            # less than this inside a keepout area is touching its border, not entering it
+
+
+@dataclass
+class Keepout:
+    """KiCad rule area (`zone` with `keepout`) and what it forbids (F18: rails kept clear of parts on a dense board).
+    Placement cares about `footprints` (the courtyard of parts on its side) and `pads` (pad copper on its layers,
+    including through-hole pads of parts on the other side); tracks, vias and fills belong to routing."""
+    name: str
+    layers: tuple[str, ...]
+    polygon: BaseGeometry
+    forbids: frozenset[str] = frozenset()
+
+    def on_layer(self, layer: str) -> bool:
+        return layer in self.layers or "*.Cu" in self.layers or (layer in ("F.Cu", "B.Cu") and "F&B.Cu" in self.layers)
+
+    def _touches_pad(self, p: Pad) -> bool:
+        if not p.copper:
+            return False
+        if "*.Cu" in p.layers or "F&B.Cu" in p.layers:             # through-hole: copper on every layer
+            return any(c.endswith(".Cu") for c in self.layers)
+        return any(self.on_layer(c) for c in p.layers if c.endswith(".Cu"))
+
+    def parts(self, h: Footprint) -> list[tuple[str, BaseGeometry]]:
+        """What of `h` may not enter: ('courtyard', geometry) and/or ('pads', geometry)."""
+        out = []
+        if "footprints" in self.forbids and self.on_layer(f"{h.side}.Cu"):
+            out.append(("courtyard", h.courtyard if h.courtyard is not None else h.body(0)))
+        if "pads" in self.forbids and (pads := [p.polygon() for p in h.pads if self._touches_pad(p)]):
+            from shapely.ops import unary_union
+            out.append(("pads", unary_union(pads)))
+        return out
+
+    def inside(self, h: Footprint) -> tuple[str, float] | None:
+        """('courtyard' or 'pads', mm² inside) if `h` breaks the area; None otherwise."""
+        ax0, ay0, ax1, ay1 = self.polygon.bounds
+        hx0, hy0, hx1, hy1 = h.body(0).bounds                     # courtyard ∪ pads: if this does not reach, nothing does
+        if hx1 <= ax0 or hx0 >= ax1 or hy1 <= ay0 or hy0 >= ay1:
+            return None
+        for what, g in self.parts(h):
+            if g.intersects(self.polygon) and (a := g.intersection(self.polygon).area) > AREA_MIN_MM2:
+                return what, a
+        return None
+
+
+@dataclass
+class Via:
+    x: float
+    y: float
+    diameter: float
+    net: str
+    loose: bool = False          # no track reaches it (ground stitching): survives a new routing
+    owners: frozenset[str] = frozenset()    # parts whose own routing it is (redone when they move): see copper.mark_own_routing
+
+
+@dataclass
+class Track:
+    """Track segment or arc (the arc goes through `mid`)."""
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    width: float
+    layer: str
+    net: str
+    mid: tuple[float, float] | None = None
+    owners: frozenset[str] = frozenset()    # parts whose own routing it is (as in Via)
+
+    def line(self) -> BaseGeometry:
+        """Centre line of the track (an arc, as a polyline)."""
+        from shapely.geometry import LineString, Point
+        if self.mid is not None:
+            from .kicad_pcb import arc_points
+            return LineString(arc_points((self.x0, self.y0), self.mid, (self.x1, self.y1)))
+        if (self.x0, self.y0) == (self.x1, self.y1):
+            return Point(self.x0, self.y0)
+        return LineString([(self.x0, self.y0), (self.x1, self.y1)])
+
+
+@dataclass
+class Board:
+    path: str
+    version: str
+    footprints: list[Footprint]
+    outline: BaseGeometry | None               # Edge.Cuts: polygon with cutouts as holes
+    net_class: dict[str, str] = field(default_factory=dict)
+    zones: list[Zone] = field(default_factory=list)
+    keepouts: list[Keepout] = field(default_factory=list)          # rule areas with keepout (F18)
+    dru_clearances: dict[str, float] = field(default_factory=dict) # clearance rules ≥ 1 mm in the .kicad_dru (name → mm)
+    vias: list[Via] = field(default_factory=list)
+    tracks: list[Track] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)              # from the reader (e.g. doubtful outline)
+    clearances: dict[str, float] = field(default_factory=dict)     # net class → clearance (mm), from the .kicad_pro
+    routing_marked: bool = False                                    # Track.owners and Via.owners already computed
+
+    def clearance(self, net: str) -> float:
+        """Copper clearance of `net`'s class (Default if it has none; KiCad's default if there is no .kicad_pro)."""
+        default = self.clearances.get("Default", DEFAULT_CLEARANCE)
+        return self.clearances.get(self.net_class.get(net, "Default"), default)
+
+    def by_ref(self) -> dict[str, Footprint]:
+        return {h.ref: h for h in self.footprints}
+
+    def nets(self) -> dict[str, list[tuple[Footprint, Pad]]]:
+        out: dict[str, list[tuple[Footprint, Pad]]] = {}
+        for h in self.footprints:
+            for p in h.pads:
+                if p.net and not p.net.startswith("unconnected-"):
+                    out.setdefault(p.net, []).append((h, p))
+        return out
+
+
+def to_absolute(x0: float, y0: float, ang: float, lx: float, ly: float) -> tuple[float, float]:
+    """Local point of a footprint (at (x0, y0) rotated `ang` degrees the KiCad way) → board coordinates."""
+    t = math.radians(ang)
+    c, s = math.cos(t), math.sin(t)
+    return x0 + lx * c + ly * s, y0 - lx * s + ly * c
+
+
+def is_power(net: str) -> bool:
+    n = net.rsplit("/", 1)[-1].upper()
+    return any(n.startswith(p) or n == p for p in POWER_PATTERNS) and not is_ground(net)
+
+
+def is_ground(net: str) -> bool:
+    n = net.rsplit("/", 1)[-1].upper()
+    return n in {"GND", "GNDA", "GNDD", "AGND", "DGND", "PGND", "VSS", "0V"} or n.startswith("GND_")
+
+
+def to_polygon(points: list[tuple[float, float]]) -> Polygon:
+    return Polygon(points)

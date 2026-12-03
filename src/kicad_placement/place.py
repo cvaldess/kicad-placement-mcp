@@ -1,0 +1,948 @@
+"""Placer: places the 2-pad passives around the fixed anchors (ICs, connectors… already placed).
+
+Order: decoupling first (each capacitor to a power pin that does not have its own yet, from lowest to highest value),
+then the rest, always the one with the most connections to what is already placed.
+For each part:
+  1) quick filter in numpy: grid of positions × 4 rotations; out goes what overlaps (courtyard box ∪ pads), what does
+     not fit inside the edge and what steps on the exit of a pin of another net ("pin access"); cost = weighted
+     distances;
+  2) the best candidates are measured with local routing (the same "eyes" as the orientation) and the lowest cost wins;
+  3) exact overlap check with polygons before taking it as placed.
+The rules rule: "zone" and "outside" (rectangles or courtyards), "near" (penalises) and "barrier" (isolated domains: see
+barriers.py; its pads cannot fall in the forbidden area). The vias and tracks already there are obstacles for the pads
+(copper.py). A THT part on the other side only gets in the way with its pads (`Footprint.occupancy`, like KiCad's DRC).
+At the end, an orientation pass over what was placed.
+
+`conservative`: start from the current placement. Each part that already complies where it is (fits, inside the edge
+and its zone, not on vias, foreign tracks or barriers, with its "near" constraints and without a blocked decoupling
+route) stays; the others are placed; and in the improvement phase a part only moves if it gains more than `threshold`
+mm of cost and, if it complied, without moving away from its FB pin (F8). For use on hand placements.
+"""
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, replace
+
+import numpy as np
+import shapely
+from shapely.geometry import LineString
+from shapely.strtree import STRtree
+
+from .barriers import Barrier, barriers_of, free_centers, intrusion
+from .model import AREA_MIN_MM2, Footprint, Pad, Board, is_ground
+from .copper import AREA_MIN, BoardCopper
+from .orient import ANGLES, WEIGHT, _evaluate, _targets, _tip, _window, orient
+from .local_routing import Raster
+from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
+                     gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
+                     fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone)
+
+PREFIXES = PASSIVE_PREFIXES
+STEP = 0.25                # mm of the candidate grid
+FINE_STEP = 0.1            # mm of the grid next to what a "near" demands
+RADII = (4.0, 8.0, 16.0)   # widened if there is no room
+TOP_K = 10                 # candidates that go on to local routing
+EXIT_MM = 1.0              # stretch in front of the tip of each pin that must not be stepped on
+EXIT_PENALTY = 3.0         # cost per foreign pin exit stepped on
+CONSTRAINT_PENALTY = 100.0  # cost per mm a "near" is exceeded: the design rules rule over lengths
+
+
+@dataclass
+class Placed:
+    ref: str
+    x: float
+    y: float
+    angle: float
+    reason: str
+    detail: str
+    cost: dict | None = None          # {"before", "after"}: see `_costs`
+
+
+def _costs(board: Board, refs, assigned: dict, rules: dict, exempt: set) -> dict[str, float]:
+    """Cost of each part where it is, with the same function and the same assigned pin the placer decides with
+    (`_score`: local routing + foreign pin exits it steps on + "near"). F14: with another calculation, "gains 6.8 mm"
+    lived alongside a cost that went up."""
+    raster, nets, hs = Raster(board), board.nets(), board.by_ref()
+    ob = _Obstacles(board.footprints, exempt)
+    out = {}
+    for ref in refs:
+        h = hs[ref]
+        pin = tuple(assigned[ref].split(":", 1)) if ref in assigned else None
+        raster.lift(h)
+        out[ref] = round(_score(board, nets, h, ob, pin, _constraints_of(ref, rules), raster), 2)
+        raster.put(h)
+    return out
+
+
+def is_movable(h: Footprint, rules: dict) -> bool:
+    pre = re.match(r"[A-Za-z]+", h.ref)
+    return (len(h.pads) == 2 and pre is not None and pre.group(0) in PREFIXES and not h.locked
+            and h.ref not in set(rules.get("anchors", [])) and h.pads[0].net != h.pads[1].net)
+
+
+MIN_GAIN = 0.3             # mm of cost: a re-placement in the improvement phase has to gain at least this
+CONSERVATIVE_THRESHOLD = 3.0   # same with `conservative` (BY1515: with 1, 17 parts change; with 3 only 9, just as good)
+MOVE_PENALTY = 0.5         # `conservative`: what already complied must also gain this per mm it moves away from its site
+CONSERVATIVE_RADIUS = 5.0  # `conservative`: what complied or fails for a local reason does not leave this surrounding
+                           # (private boards: D1 went 59 mm away "because it gains"; C14, ambiguous decoupling, 49 mm to another
+                           # IC). Far away, only if a rule demands it (near, zone, outside, barrier: R88 and R92 of a private board
+                           # go 27 mm to their chip) (without it, on that board: R61, "next to the RMII track", went 55.8 mm away
+                           # for 10 mm of cost)
+FB_STRETCH = 0.05          # `conservative`: what complied does not move if it gets this much farther from its FB pin (F8:
+                           # R22 of a private board went from 2.43 to 3.40 mm from U7:2 "because it gains"; the site at 2.40 was a
+                           # short, F25)
+NUDGE_MAX = 0.5            # `conservative` (F26): a pad on foreign copper first tries to move the minimum, up to this,
+NUDGE_STEP = 0.05          # with this step and the same rotation (C34 of a private board, 0.155 from ETH_TXP: 0.05 was enough)
+
+
+def place(board: Board, rules: dict | None = None, movable: set[str] | None = None, improvements: int = 2,
+          orient_at_end: bool = True, conservative: bool = False, threshold: float | None = None,
+          assignment: dict | None = None, report: dict | None = None) -> tuple[Board, list[Placed], list[str]]:
+    """`assignment`: if a dict is given, it is filled with the pin each capacitor was worked with, to measure the result
+    with the same one (F16: otherwise, the measurement afterwards recomputes it and may share them out differently).
+    `report`: if a dict is given, it is filled with `no_room` (ref → why) and `warnings` (doubtful owners in the
+    schematic)."""
+    rules = rules or {}
+    threshold = (CONSERVATIVE_THRESHOLD if conservative else MIN_GAIN) if threshold is None else threshold
+    if movable is None:                    # by default the 2-pad passives, plus those the rules ask for
+        movable = {h.ref for h in board.footprints if is_movable(h, rules)} | set(rules.get("movable", []))
+    pend = {h.ref: h for h in board.footprints if h.ref in movable}
+    placed = [h for h in board.footprints if h.ref not in movable]
+    exempt = set(overlap_exempt(rules)[0])
+    assigned = dict(rules.get("decoupling", {}))
+    obst = _Obstacles(placed, exempt)
+    raster = Raster(board, exclude=movable, edge=EDGE_MM)   # copper of what is already placed (+ usable area without the edge)
+    interior = board.outline.buffer(-EDGE_MM) if board.outline is not None else None
+    served: set[tuple[str, str]] = set()
+    done: dict[str, Placed] = {}
+    barriers = barriers_of(board, rules, reserve=True)      # new sites: no planes yet, with the reserve (F23)
+    still_barriers = barriers_of(board, rules)              # what is already there, like `measure`
+    vias = BoardCopper(board)                               # vias and tracks already there (F25)
+    with_vias = [("via", vias)] if vias else []
+    with_keepouts = [("keepout", a) for a in board.keepouts if a.forbids & {"footprints", "pads"}]   # F18: KiCad's
+
+    def constraints(ref: str, h: Footprint, others: list[Footprint], still: bool = False) -> list[tuple]:
+        bs = still_barriers if still else barriers
+        return _constraints_of(ref, rules) + _forbidden(bs, h, others) + with_vias + with_keepouts
+
+    pending = _order(board, pend, placed, assigned, rules)
+    tied = set(assigned)                       # by the rules
+
+    # 0) conservative: what already complies where it is stays (with its decoupling assignment). What only breaks a
+    #    "near" also stays, for now: it is reviewed afterwards, one at a time (F4).
+    staying: set[str] = set()
+    why: dict[str, str] = {}                   # why it does not stay where it was (for the report)
+    soft: list[str] = []                       # left in place, but they break a "near"
+    own: dict[str, str] = {}                   # decoupling caps taken to a pin with none: their own, in case they do not fit
+    far: set[str] = set()                      # they break a rule that says where to be: they may go far
+    nudged: dict[str, str] = {}                # F26: moved the minimum to get off foreign copper (→ why)
+    shorted: set[str] = set()                  # F26: on foreign copper and no nudge: they never "stay"
+
+    def surroundings(ref: str) -> list[tuple]:
+        if not conservative or ref in far:
+            return []
+        h0 = pend[ref]
+        return [("zone", (h0.x - CONSERVATIVE_RADIUS, h0.y - CONSERVATIVE_RADIUS, h0.x + CONSERVATIVE_RADIUS,
+                          h0.y + CONSERVATIVE_RADIUS))]
+
+    if conservative:
+        dec = {d["ref"]: d for d in decoupling(board, rules.get("decoupling"))}
+        per_pin: dict[str, int] = {}
+        for d in dec.values():
+            per_pin[f"{d['ic']}:{d['pin']}"] = per_pin.get(f"{d['ic']}:{d['pin']}", 0) + 1
+        orphans = pins_without_decoupling(board, rules.get("decoupling_exempt", ()))
+        hs0 = board.by_ref()
+        for ref in pending:
+            h, d = pend[ref], dec.get(ref)
+            restr = constraints(ref, h, placed, still=True)
+            # a decoupling capacitor the rules tie to a distant pin does not comply (C13 of U11:1 on a private backplane, 33 mm
+            # away next to the connector): the automatic assignment is already limited to DECOUPLING_RADIUS, so this
+            # only happens through the rules
+            dpin = None
+            if d and ref in rules.get("decoupling", {}):
+                q = next((q for q in hs0[d["ic"]].pads if q.number == d["pin"]), None)
+                dpin = math.dist((q.x, q.y), (h.x, h.y)) if q else None
+            distant = dpin is not None and dpin > DECOUPLING_RADIUS
+            hard = (f"decoupling of {d['ic']}:{d['pin']} blocked" if d and d["blocked"] else None) \
+                or (f"decoupling of {d['ic']}:{d['pin']} at {dpin:.1f} mm (max {DECOUPLING_RADIUS:g})" if distant else None) \
+                or _failure(board, h, obst, interior, restr)
+            short = bool(hard) and _on_copper(h, restr)
+            if short and not distant and not (d and d["blocked"]) and _rules_failure(board, h, restr) is None:
+                # F26: rather than re-placing it (and another one taking its gap), the minimum that gets it off foreign copper
+                already = {x.ref for x in placed}
+                aj = _minimal_nudge(board, h, obst.plus([pend[x] for x in pend if x != ref and x not in already]),
+                                    interior, restr, vias)
+                if aj is not None:
+                    if d and not d["ambiguous"]:
+                        served.add((d["ic"], d["pin"]))
+                        assigned.setdefault(ref, f"{d['ic']}:{d['pin']}")
+                    placed.append(aj)
+                    obst.include(aj)
+                    raster.put(aj)
+                    nudged[ref] = hard
+                    done[ref] = Placed(ref, round(aj.x, 3), round(aj.y, 3), aj.angle,
+                                       f"moves {math.dist((aj.x, aj.y), (h.x, h.y)):.2f} mm: where it was, {hard}",
+                                       "")
+                    if _near_failure(board, aj, restr):
+                        soft.append(ref)
+                        far.add(ref)
+                    continue
+            if hard:
+                why[ref] = hard
+                if short:
+                    shorted.add(ref)
+                if distant or _rules_failure(board, h, restr) or short:
+                    far.add(ref)            # F25: a short does not stay even if there is no room nearby
+                if d and d["blocked"] and not d["ambiguous"]:     # F10: re-placed next to its same pin, not another one
+                    mine = f"{d['ic']}:{d['pin']}"
+                    # F13: to another IC only if its own keeps another one and the destination pin had none
+                    net = next(p.net for p in h.pads if not is_ground(p.net))
+                    near = sorted((math.dist((q.x, q.y), (h.x, h.y)), f"{o['ic']}:{o['pin']}") for o in orphans
+                                  if o["net"] == net for q in hs0[o["ic"]].pads if q.number == o["pin"])
+                    near = [k for dd, k in near if dd <= DECOUPLING_RADIUS + CONSERVATIVE_RADIUS]
+                    if per_pin.get(mine, 0) >= 2 and near and ref not in assigned:
+                        assigned[ref] = near[0]
+                        own[ref] = mine
+                        why[ref] += f"; {mine} has another one and {near[0]} none: taken to {near[0]}"
+                    assigned.setdefault(ref, mine)
+                continue
+            if d and not d["ambiguous"]:
+                served.add((d["ic"], d["pin"]))
+                assigned.setdefault(ref, f"{d['ic']}:{d['pin']}")
+            placed.append(h)
+            obst.include(h)
+            raster.put(h)
+            staying.add(ref)
+            done[ref] = Placed(ref, h.x, h.y, h.angle, "stays: already complies where it is", "")   # exact
+            if _near_failure(board, h, restr):
+                soft.append(ref)
+                far.add(ref)
+        order0 = {r: k for k, r in enumerate(pending)}
+        pending = [r for r in pending if r not in staying and r not in nudged]
+
+        # 0b) those that break a "near", one at a time and measuring again: first the least tied one (the one in the
+        #     fewest constraints), and the other of the pair only if moving one is not enough (C19–D3 of BY1515); on a
+        #     tie, in the order of `_order`, the one with the strictest "near" (F26: C34, max 1 from U2:31, before C35,
+        #     max 2)
+        soft.sort(key=lambda r: (len(_constraints_of(r, rules)), order0[r]))
+        for ref in soft:
+            i = next(k for k, h in enumerate(placed) if h.ref == ref)
+            h = placed[i]
+            others = placed[:i] + placed[i + 1:]
+            current = replace(board, footprints=others)
+            restr = constraints(ref, h, others)
+            fails = _near_failure(current, h, restr)
+            prev = done[ref].reason if ref in nudged else None
+            if not fails:
+                done[ref].reason = prev or "stays: already complies where it is, after moving its partner"
+                continue
+            nets = current.nets()
+            ob = _Obstacles(others, exempt)
+            pin = tuple(assigned[ref].split(":", 1)) if ref in assigned else None
+            raster.lift(h)
+            now = _score(current, nets, h, ob, pin, restr, raster)
+            r = _place_one(current, nets, h, ob, interior, assigned, served, restr, raster)
+            if r is None or r[4] >= now:
+                raster.put(h)
+                done[ref].reason = (f"{prev}; {fails}, but there is no better site" if prev
+                                    else f"stays: {fails}, but there is no better site")
+                continue
+            cand, reason, detail, _, _ = r
+            raster.put(cand)
+            placed[i] = cand
+            staying.discard(ref)
+            why[ref] = f"where it was: {nudged.pop(ref)}; {fails}" if ref in nudged else f"where it was: {fails}"
+            done[ref] = Placed(ref, round(cand.x, 3), round(cand.y, 3), cand.angle, f"{why[ref]} → {reason}",
+                               detail)
+        obst = _Obstacles(placed, exempt)
+    complied = {r for r in staying if done[r].reason.startswith("stays: already complies")}   # they pay MOVE_PENALTY
+    complied |= set(nudged)                    # F26: the same, from where they were
+
+    # 1) greedy; what finds no room is retried at the end, with everything else already placed
+    for _ in range(2):
+        rest = []
+        for ref in pending:
+            current = replace(board, footprints=placed)
+            restr = constraints(ref, pend[ref], placed) + surroundings(ref)
+            ob = obst
+            if conservative:                   # F15: the site of those not placed yet stays reserved
+                already = {h.ref for h in placed}
+                ob = obst.plus([pend[x] for x in pend if x != ref and x not in already])
+            r = _place_one(current, current.nets(), pend[ref], ob, interior, assigned, served, restr, raster)
+            if r is None and ref in own:       # does not fit next to the pin without decoupling: next to its own
+                assigned[ref] = own.pop(ref)
+                why[ref] = why[ref].split(";")[0] + f"; does not fit next to the other pin: stays with {assigned[ref]}"
+                r = _place_one(current, current.nets(), pend[ref], ob, interior, assigned, served, restr, raster)
+            if r is None:
+                rest.append(ref)
+                continue
+            cand, reason, detail, pin, _ = r
+            if pin:
+                served.add(pin)
+                assigned.setdefault(ref, f"{pin[0]}:{pin[1]}")
+            placed.append(cand)
+            obst.include(cand)
+            raster.put(cand)
+            if ref in why:
+                why[ref] = f"where it was: {why[ref]}"
+                reason = f"{why[ref]} → {reason}"
+            done[ref] = Placed(ref, round(cand.x, 3), round(cand.y, 3), cand.angle, reason, detail)
+        if not rest or len(rest) == len(pending):
+            pending = rest
+            break
+        pending = rest
+    # F20: a decoupling capacitor that does not fit within DECOUPLING_RADIUS - 1 of its pin (because it already has its
+    #      own and everything is taken): as close as possible, as a reserve, instead of staying off the board (a private board: C27,
+    #      C44 and C60 next to U10:2)
+    reasons: dict[str, str] = {}
+    for ref in list(pending):
+        current = replace(board, footprints=placed)
+        nets = current.nets()
+        h = pend[ref]
+        net = _decoupling_of(h, nets, assigned)
+        pins = _target_pins(current, nets, h, net, assigned, served) if net else []
+        restr = constraints(ref, h, placed) + surroundings(ref)
+        if not pins:
+            reasons[ref] = _why(current, nets, h, restr)
+            continue
+        where = ", ".join(f"{k[0]}:{k[1]}" for k, _ in pins)
+        if conservative and any(k not in served for k, _ in pins) and ref not in shorted:
+            continue        # the only one of its pin: better blocked but close than far (a private board: C55 went 5.8 mm from U8:47);
+                            # a short, no (F26): as a reserve, or no room
+        r = _place_one(current, nets, h, obst, interior, assigned, served, restr, raster, reserve=True)
+        if r is None:
+            reasons[ref] = (f"decoupling of {where}: does not fit at ≤ {DECOUPLING_RADIUS - 1:g} mm, nor as a reserve "
+                            f"at ≤ {RADII[-1]:g} mm")
+            continue
+        cand, _, detail, pin, _ = r
+        d = min(math.dist((cand.x, cand.y), t) for _, t in pins)          # like the filter: the centre, to the tip
+        reason = (f"decoupling of {where}: does not fit at ≤ {DECOUPLING_RADIUS - 1:g} mm (centre to pin tip); "
+                  f"as a reserve, {d:.1f} mm from {pin[0]}:{pin[1]}")
+        if ref in why:
+            reason = f"where it was: {why[ref]} → {reason}"
+        placed.append(cand)
+        obst.include(cand)
+        raster.put(cand)
+        done[ref] = Placed(ref, round(cand.x, 3), round(cand.y, 3), cand.angle, reason, detail)
+        pending.remove(ref)
+    no_room = pending
+    if conservative:                           # no site where it complies: it stays where it was and says why
+        shorts = [r for r in no_room if r in shorted]          # F26: a short does not "stay": no room, and it says so
+        reasons = {r: f"where it was: {why[r]}; {reasons.get(r) or 'no site where it complies'}" for r in shorts}
+        for ref in (r for r in no_room if r not in shorted):
+            h = pend[ref]
+            placed.append(h)
+            obst.include(h)
+            raster.put(h)
+            staying.add(ref)
+            where = f" next to {assigned[ref]}" if ref in assigned else ""
+            done[ref] = Placed(ref, h.x, h.y, h.angle,
+                               f"stays: {why.get(ref, 'fails')}, but there is no site{where} where it complies", "")
+        no_room = shorts
+
+    # 2) improvement: lift each part and re-place it with all the others already placed (fixes the greedy chains)
+    for _ in range(improvements):
+        changed = False
+        for ref in list(done):
+            i = next(k for k, h in enumerate(placed) if h.ref == ref)
+            h = placed[i]
+            others = placed[:i] + placed[i + 1:]
+            current = replace(board, footprints=others)
+            nets = current.nets()
+            ob = _Obstacles(others, exempt)
+            pin = tuple(assigned[ref].split(":", 1)) if ref in assigned else None
+            restr = constraints(ref, h, others) + surroundings(ref)
+            raster.lift(h)
+            now = _score(current, nets, h, ob, pin, restr, raster)
+            r = _place_one(current, nets, h, ob, interior, assigned, served, restr, raster)
+            required = threshold
+            if ref in complied:                                      # it complied where it was: moving it has a price
+                required += MOVE_PENALTY * math.dist((r[0].x, r[0].y), (pend[ref].x, pend[ref].y)) if r else 0.0
+            if r is None or r[4] > now - required or (ref in complied and _stretches_fb(nets, pend[ref], r[0])):
+                raster.put(h)
+                continue
+            cand, reason, detail, _, _ = r
+            if ref in complied and ref in staying:
+                why[ref] = f"complied, but gains {now - r[4]:.1f} mm of cost"
+            elif ref in nudged:
+                why[ref] = f"where it was: {nudged.pop(ref)}; nudged, but gains {now - r[4]:.1f} mm of cost"
+            elif ref in staying:
+                why[ref] = f"broke a \"near\" and now there is room: gains {now - r[4]:.1f} mm of cost"
+            if ref in why:
+                reason = f"{why[ref]} → {reason}"
+            raster.put(cand)
+            placed[i] = cand
+            done[ref] = Placed(ref, round(cand.x, 3), round(cand.y, 3), cand.angle, reason, detail)
+            staying.discard(ref)
+            changed = True
+        obst = _Obstacles(placed, exempt)
+        if not changed:
+            break
+
+    result = replace(board, footprints=placed + [pend[r] for r in no_room])
+    listing = list(done.values())
+    rotate = set(done) - staying - set(nudged)   # what stays (or is nudged) keeps its rotation
+    if orient_at_end and rotate:
+        result, _ = orient(result, {**rules, "decoupling": assigned}, only=rotate)
+        hs = result.by_ref()
+        for c in listing:
+            c.angle = hs[c.ref].angle
+    # F21: a decoupling capacitor left blocked with everything placed (its rail may be another capacitor placed later:
+    #      C49 of a private board was placed with rail U11 at 3 mm and then C47 ended up at 1.65 mm) is re-placed where it is not,
+    #      if there is such a site
+    blocked = []
+    if rotate:
+        previous = {h.ref: h for h in placed}
+        for h in result.footprints:             # the raster, up to date with the final rotations
+            if h.ref in rotate and h.angle != previous[h.ref].angle:
+                raster.lift(h)
+                raster.put(h)
+        blocked = [d["ref"] for d in decoupling(result, assigned, raster) if d["blocked"] and d["ref"] in rotate]
+    if blocked:
+        footprints = list(result.footprints)
+        for ref in blocked:
+            i = next(k for k, h in enumerate(footprints) if h.ref == ref)
+            h = footprints[i]
+            others = footprints[:i] + footprints[i + 1:]
+            current = replace(board, footprints=others)
+            raster.lift(h)
+            r = _place_one(current, current.nets(), h, _Obstacles(others, exempt), interior, assigned, served,
+                           constraints(ref, h, others) + surroundings(ref), raster, unblocked=True)
+            c = done[ref]
+            if r is None:
+                raster.put(h)
+                c.reason += "; stays blocked: there is no other site where it is not"
+                continue
+            cand, reason, detail, _, _ = r
+            raster.put(cand)
+            footprints[i] = cand
+            before = c.reason.split(" → ")[0] + " → " if " → " in c.reason else ""
+            c.x, c.y, c.angle, c.detail = round(cand.x, 3), round(cand.y, 3), cand.angle, detail
+            c.reason = f"{before}{reason} (blocked with everything placed: re-placed)"
+        result = replace(result, footprints=footprints)
+    if assignment is not None:
+        assignment.update(assigned)
+    warnings = []               # F19: bulk caps with a doubtful owner in the schematic, among those placed (no rule ties them)
+    nets0 = board.nets()        # F24: resistors of a net with several gates, without a "near"
+    for ref in sorted(set(done) - staying - tied, key=lambda r: (len(r), r)):
+        net = _decoupling_of(pend[ref], nets0)
+        if net and is_bulk(pend[ref]) and (a := schematic_owner(board, pend[ref], net, nets0)[1]):
+            warnings.append(a)
+        elif not any(r[0] == "near" for r in _constraints_of(ref, rules)) and (a := gate_warning(pend[ref], nets0)):
+            warnings.append(a)
+    if report is not None:
+        report["no_room"] = {r: reasons.get(r, "") for r in no_room}
+        report["warnings"] = warnings
+    if listing:
+        refs = [c.ref for c in listing]
+        before, after = _costs(board, refs, assigned, rules, exempt), _costs(result, refs, assigned, rules, exempt)
+        for c in listing:
+            c.cost = {"before": before[c.ref], "after": after[c.ref]}
+    return result, listing, no_room
+
+
+# ------------------------------------------------------------------ order
+
+_farads = farads
+
+
+def _why(board: Board, nets: dict, h: Footprint, restr) -> str:
+    """Why a part (not a decoupling capacitor) is left without a site (F20)."""
+    if not _destinations(nets, h, None) and not any(r[0] == "near" for r in restr):
+        return "nothing to get close to: its nets have nothing placed and no \"near\" ties it"
+    return f"no free room within {RADII[-1]:g} mm of its connections that complies with the rules"
+
+
+def _decoupling_of(h: Footprint, all_nets: dict, assigned: dict | None = None) -> str | None:
+    """The net of `h` if it is a decoupling capacitor: a capacitor between ground and a power net, a reset net (F22), or
+    any net if the rules tie it to a pin ("decoupling": before, on a signal net, it was ignored without a word)."""
+    if len(h.pads) != 2:
+        return None
+    a, b = h.pads
+    if h.ref[:1] != "C" or is_ground(a.net) == is_ground(b.net):
+        return None
+    pv = b if is_ground(a.net) else a
+    if not pv.net:
+        return None
+    return pv.net if (assigned and h.ref in assigned) or decoupling_net(pv.net, all_nets) else None
+
+
+def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, rules: dict) -> list[str]:
+    """1) The parts tied by a "near" to an anchor, from the strictest tolerance to the loosest (in a tight gap, what has
+    the least margin chooses first). 2) The rest of the decoupling with an IC pin, from lowest to highest value.
+    3) The rest: each time the one tied to something already placed and, if none, the one with the most connections to
+    what is already placed."""
+    nets = board.nets()
+    anchors = {h.ref for h in placed}
+
+    def tolerance(r):
+        ts = [x[3] for x in _constraints_of(r, rules) if x[0] == "near" and x[2].split(":")[0] in anchors]
+        return min(ts) if ts else None
+
+    tied = sorted((r for r in pend if tolerance(r) is not None),
+                  key=lambda r: (tolerance(r), _farads(pend[r].value), r))
+    dec = sorted((r for r, h in pend.items() if r not in tied and _decoupling_of(h, nets, assigned)
+                  and (r in assigned or decoupling_pads(board, h, _decoupling_of(h, nets, assigned), nets)[1])),
+                 key=lambda r: (_farads(pend[r].value), r))
+    order = tied + dec
+    rest = [r for r in pend if r not in order]
+    placed_refs = anchors | set(order)
+    placed_nets = {p.net for h in placed for p in h.pads if p.net}
+    placed_nets |= {p.net for r in order for p in pend[r].pads if p.net}
+    partners = {r: {x[2].split(":")[0] for x in _constraints_of(r, rules) if x[0] == "near"} for r in rest}
+    while rest:
+        def key(r):
+            is_tied = bool(partners[r] & placed_refs)
+            con = sum(1 for p in pend[r].pads if p.net and not is_ground(p.net) and p.net in placed_nets)
+            return (is_tied, con, -len(r), r)
+        r = max(rest, key=key)
+        order.append(r)
+        rest.remove(r)
+        placed_refs.add(r)
+        placed_nets |= {p.net for p in pend[r].pads if p.net}
+    return order
+
+
+# ------------------------------------------------------------------ obstacles (bodies and pin exits)
+
+class _Obstacles:
+    def __init__(self, placed: list[Footprint], exempt: set[str]):
+        self.bodies: list = []
+        self.sides: list[set] = []
+        self.refs: list[str] = []
+        self.footprints: list[Footprint] = []
+        self.exits: list[tuple[str, object]] = []        # (net, stretch) in front of each IC pin
+        self._tree = None
+        for h in placed:
+            self.include(h, is_exempt=h.ref in exempt)
+
+    def plus(self, extra: list[Footprint]) -> "_Obstacles":
+        """Copy with `extra` added (without recomputing what is already there)."""
+        o = _Obstacles([], set())
+        o.bodies, o.sides, o.refs, o.footprints = list(self.bodies), list(self.sides), list(self.refs), list(self.footprints)
+        o.exits = list(self.exits)
+        o._tree = None
+        for h in extra:
+            o.include(h)
+        return o
+
+    def include(self, h: Footprint, is_exempt: bool = False):
+        if _counts(h) and not is_exempt:
+            for side, g in h.occupancy():          # THT: on the other side, only its pads
+                self.bodies.append(g)
+                self.sides.append({side})
+                self.refs.append(h.ref)
+                self.footprints.append(h)
+        if len(h.pads) >= 3:
+            for p in h.pads:
+                if p.net and p.copper and abs(p.width - p.height) > 1e-6:
+                    tx, ty = _tip(p, h)
+                    ux, uy = tx - p.x, ty - p.y
+                    n = math.hypot(ux, uy) or 1.0
+                    seg = LineString([(tx, ty), (tx + ux / n * EXIT_MM, ty + uy / n * EXIT_MM)])
+                    self.exits.append((p.net, seg.buffer(0.1)))
+        self._tree = None
+
+    @property
+    def arrays(self):
+        if self._tree is None:
+            b = np.array([c.bounds for c in self.bodies]) if self.bodies else np.zeros((0, 4))
+            self._tree = (b, STRtree([g for _, g in self.exits]) if self.exits else None)
+        return self._tree
+
+
+# ------------------------------------------------------------------ placing one part
+
+def _score(board: Board, nets: dict, c: Footprint, obst: _Obstacles, pin: tuple | None, restr=(),
+           raster=None) -> float:
+    """Cost of a part where it is: local routing of its connections + foreign pin exits it steps on."""
+    objs, _ = _targets(board, c, nets, f"{pin[0]}:{pin[1]}" if pin else None)
+    cost = _evaluate(_window(board, c, objs, raster), c, objs)[0] if objs else 0.0
+    return cost + EXIT_PENALTY * _steps_on_exits(c, obst) + _exact_constraint_penalty(board, c, restr)
+
+
+def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interior, assigned: dict,
+               served: set, restr=(), raster=None, reserve: bool = False,
+               unblocked: bool = False) -> tuple[Footprint, str, str, tuple | None, float] | None:
+    """`reserve` (F20): a decoupling capacitor may end up farther from its pin than DECOUPLING_RADIUS - 1. `unblocked`
+    (F21): only a site where it is not blocked is valid, measured with everyone's assignment (the rail may be another
+    capacitor)."""
+    power_net = _decoupling_of(h, nets, assigned)
+    pins = _target_pins(board, nets, h, power_net, assigned, served) if power_net else []
+    if power_net and not pins:          # capacitor without an IC pin on its net (e.g. an input one): a normal passive
+        power_net = None
+    dests = _destinations(nets, h, power_net)
+    if not pins and not dests and not any(r[0] == "near" for r in restr):
+        return None
+    centres = [t for _, t in pins] or [q for lst in dests.values() for _, q in lst]
+    for r in restr:                     # the part a "near" binds to is also a place to search
+        if r[0] == "near":
+            other = _other_geom(board, r[2])
+            if other is not None:
+                c = other.centroid
+                centres.append((c.x, c.y))
+    if not centres:                     # only rules and its partner is not placed yet: later
+        return None
+    rel = {g: h.move_to(0.0, 0.0, g) for g in ANGLES}
+    # all radii at once (fine close by, coarse far away): room close by does not hide a better site farther away
+    parts = [_candidates(centres, radius) for radius in RADII]
+    for r in restr:                     # next to what a "near" demands, a fine grid: the gap is usually tight
+        if r[0] == "near":
+            other = _other_geom(board, r[2])
+            if other is not None:
+                parts.append(_fine_grid(other.bounds, margin=r[3] + 3.0, step=FINE_STEP))
+    all_cand = _dedup(np.concatenate(parts))
+    for cand in (all_cand,):
+        rows = []
+        for g, hr in rel.items():
+            rows.append(_filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board, restr, reserve))
+        every = [f for f in rows if f is not None]
+        if not every:
+            continue
+        xs = np.concatenate([f[0] for f in every])
+        ys = np.concatenate([f[1] for f in every])
+        gs = np.concatenate([f[2] for f in every])
+        cs = np.concatenate([f[3] for f in every])
+        ip = np.concatenate([f[4] for f in every])
+        if len(cs) == 0:
+            continue
+        top = TOP_K * 3 if unblocked else TOP_K
+        n = min(len(cs), top * 3)
+        best = np.argpartition(cs, n - 1)[:n]
+        best = best[np.argsort(cs[best])]
+        seen, finalists = set(), []
+        for i in best:                                  # drop near-duplicates
+            k = (round(xs[i] / 0.5), round(ys[i] / 0.5), int(gs[i]))
+            if k not in seen:
+                seen.add(k)
+                finalists.append(i)
+            if len(finalists) == top:
+                break
+        evaluated = []
+        for i in finalists:
+            c = h.move_to(float(xs[i]), float(ys[i]), float(gs[i]))
+            pin = pins[ip[i]][0] if pins else None
+            asg = f"{pin[0]}:{pin[1]}" if pin else None
+            objs, reason = _targets(board, c, nets, asg, assigned if unblocked else None)
+            cost, detail, meas = _evaluate(_window(board, c, objs, raster), c, objs) if objs else (0.0, "", None)
+            if unblocked and meas and meas["blocked"]:
+                continue
+            cost += EXIT_PENALTY * _steps_on_exits(c, obst) + _exact_constraint_penalty(board, c, restr)   # pin access, rules
+            evaluated.append((cost + cs[i] * 0.05, cost, i, c, reason, detail, pin))   # 0.05·quick = tie-break
+        for _, cost, i, c, reason, detail, pin in sorted(evaluated, key=lambda e: e[0]):
+            if _valid(board, c, obst, interior, restr):
+                return c, reason, detail, pin, cost
+    return None
+
+
+def _target_pins(board, nets, h, net, assigned, served) -> list[tuple[tuple[str, str], tuple[float, float]]]:
+    """Power pins this capacitor may go to: the assigned one, or those that do not have their own yet."""
+    if h.ref in assigned:
+        r, n = assigned[h.ref].split(":", 1)
+        ic = board.by_ref().get(r)
+        pin = next((p for p in ic.pads if p.number == n), None) if ic else None
+        return [((r, n), _tip(pin, ic))] if pin else []
+    # F19: those of its sheet; bulk ones, to their schematic owner or to the sources (bucks with their inductor
+    # included); small ones, to the ICs that consume. See verify.decoupling_pads
+    akin, pins = decoupling_pads(board, h, net, nets)
+    free = [(hh, p) for hh, p in akin if (hh.ref, p.number) not in served]
+    if not free:
+        free = [(hh, p) for hh, p in pins if (hh.ref, p.number) not in served]
+    return [((hh.ref, p.number), _tip(p, hh)) for hh, p in (free or akin)]
+
+
+def _stretches_fb(nets, before: Footprint, after: Footprint) -> bool:
+    """F8: in `conservative`, a change that takes a pad away from its FB pin does not count as an improvement (the
+    feedback node is high impedance: the other side is shortened, not that one)."""
+    for pa, pd in zip(before.pads, after.pads):
+        fb = fb_pin(pa.net, nets) if pa.net else None
+        if fb is not None and fb[0].ref != before.ref:
+            q = (fb[1].x, fb[1].y)
+            if math.dist((pd.x, pd.y), q) > math.dist((pa.x, pa.y), q) + FB_STRETCH:
+                return True
+    return False
+
+
+def _destinations(nets, h, power_net) -> dict[str, list[tuple[float, tuple[float, float]]]]:
+    out = {}
+    for p in h.pads:
+        if not p.net or is_ground(p.net) or p.net == power_net:
+            continue
+        fb = fb_pin(p.net, nets)
+        if fb is not None and fb[0].ref != h.ref:                     # F8: to its FB pin, with a high weight
+            out[p.number] = [(WEIGHT["fb"], (fb[1].x, fb[1].y))]
+            continue
+        gp = gate_pin(h, p, nets)
+        if gp is not None:                                            # F24: to its gate (or base), with the same weight
+            out[p.number] = [(WEIGHT["fb"], (gp[1].x, gp[1].y))]
+            continue
+        pts = [(q.x, q.y) for _, q in nets.get(p.net, [])]
+        if pts:
+            w = WEIGHT["power"] if _is_power_net(p.net, nets) else WEIGHT["signal"]
+            out[p.number] = [(w, q) for q in pts]
+    return out
+
+
+def _candidates(centres, radius) -> np.ndarray:
+    pts = []
+    step = STEP * radius / RADII[0]                     # 0.25 mm at 4 mm, 0.5 at 8, 1 at 16: always 33 × 33
+    grid = np.arange(-radius, radius + 1e-9, step)
+    gx, gy = np.meshgrid(grid, grid)
+    for cx, cy in {(round(x), round(y)) for x, y in centres}:          # centres at 1 mm, without repeats
+        cx, cy = next((x, y) for x, y in centres if (round(x), round(y)) == (cx, cy))
+        pts.append(np.stack([(gx + cx).ravel(), (gy + cy).ravel()], axis=1))
+    return _dedup(np.round(np.concatenate(pts) / step) * step)          # on a global grid, as in KiCad
+
+
+def _fine_grid(b, margin: float, step: float) -> np.ndarray:
+    """Global grid of `step` over box `b` grown by `margin` (for parts with a tight "near")."""
+    xs = np.arange(math.floor((b[0] - margin) / step), math.ceil((b[2] + margin) / step) + 1) * step
+    ys = np.arange(math.floor((b[1] - margin) / step), math.ceil((b[3] + margin) / step) + 1) * step
+    gx, gy = np.meshgrid(xs, ys)
+    return np.stack([gx.ravel(), gy.ravel()], axis=1)
+
+
+def _dedup(c: np.ndarray) -> np.ndarray:
+    """Drops points repeated to 1 µm with an integer key (much faster than np.unique by rows)."""
+    k = np.round(c * 1000).astype(np.int64)
+    key = k[:, 0] * 4_000_000_000 + k[:, 1]
+    _, idx = np.unique(key, return_index=True)
+    return c[idx]                     # in key order, like the np.unique by rows from before
+
+
+def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, restr=(), reserve=False):
+    x0, y0, x1, y1 = hr.body().bounds
+    X, Y = cand[:, 0], cand[:, 1]
+    bx0, by0, bx1, by1 = X + x0, Y + y0, X + x1, Y + y1
+    ok = np.ones(len(X), dtype=bool)
+    if power_net and pins and not reserve:   # a decoupling capacitor, within the radius of its pin (otherwise it is not one: C55 of a private board)
+        d = np.min(np.stack([np.hypot(X - tx, Y - ty) for _, (tx, ty) in pins], axis=1), axis=1)
+        ok &= d <= DECOUPLING_RADIUS - 1.0
+    b, _ = obst.arrays
+    sides = _sides(h)
+    use = [i for i, c in enumerate(obst.sides) if c & sides]
+    if use:
+        ob = b[use]
+        ovl = ((bx0[:, None] < ob[None, :, 2]) & (bx1[:, None] > ob[None, :, 0]) &
+               (by0[:, None] < ob[None, :, 3]) & (by1[:, None] > ob[None, :, 1])).any(axis=1)
+        ok &= ~ovl
+    if raster is not None and raster.edge is not None and ok.any():        # edge (F9): pads with the raster...
+        cx0, cy0, cx1, cy1 = shapely.union_all([p.polygon() for p in hr.pads if p.copper]).bounds
+        ok &= raster.inside(X + cx0, Y + cy0, X + cx1, Y + cy1)
+        if board is not None and board.outline is not None and hr.courtyard is not None and ok.any():
+            qx0, qy0, qx1, qy1 = hr.courtyard.bounds                      # ...and the courtyard inside the board
+            shapely.prepare(board.outline)
+            i = np.flatnonzero(ok)
+            ok[i] = shapely.contains(board.outline, shapely.box(X[i] + qx0, Y[i] + qy0, X[i] + qx1, Y[i] + qy1))
+    for r in restr:                                          # zone = obligation; outside = prohibition
+        if r[0] == "zone":
+            zx0, zy0, zx1, zy1 = r[1]
+            ok &= (bx0 >= zx0) & (by0 >= zy0) & (bx1 <= zx1) & (by1 <= zy1)
+        elif r[0] == "outside" and board is not None:
+            zx0, zy0, zx1, zy1 = outside_zone(board, r[1]).bounds            # box of the zone (exact at the end)
+            ok &= ~((bx0 < zx1) & (bx1 > zx0) & (by0 < zy1) & (by1 > zy0))
+        elif r[0] == "forbidden" and ok.any():               # barrier: box of the pads (exact at the end)
+            px0, py0, px1, py1 = shapely.union_all([p.polygon() for p in hr.pads if p.copper]).bounds
+            i = np.flatnonzero(ok)
+            ok[i] = ~shapely.intersects(r[1], shapely.box(X[i] + px0, Y[i] + py0, X[i] + px1, Y[i] + py1))
+        elif r[0] == "centers" and ok.any():                 # barrier with planes: pad centres (F23, exact)
+            i = np.flatnonzero(ok)
+            ok[i] = free_centers(r[1], hr, X[i], Y[i])
+        elif r[0] == "keepout" and ok.any():                 # KiCad keepout area: box of what cannot go in
+            for _, geo in r[1].parts(hr):
+                i = np.flatnonzero(ok)
+                if not len(i):
+                    break
+                gx0, gy0, gx1, gy1 = geo.bounds
+                boxes = shapely.box(X[i] + gx0, Y[i] + gy0, X[i] + gx1, Y[i] + gy1)
+                ok[i] = shapely.area(shapely.intersection(r[1].polygon, boxes)) <= AREA_MIN_MM2
+        elif r[0] == "via" and ok.any():                     # vias and tracks: the pads against foreign copper
+            i = np.flatnonzero(ok)
+            ok[i] = r[1].free_at(hr, h.ref, X[i], Y[i])
+    if not ok.any():
+        return None
+    X, Y = X[ok], Y[ok]
+    cost = np.zeros(len(X))
+    for r in restr:                                          # near = cost (with boxes: approximate)
+        if r[0] != "near" or board is None:
+            continue
+        other = _other_geom(board, r[2])
+        if other is None:
+            continue
+        mx0, my0, mx1, my1 = _own_geom(hr, r[1]).bounds
+        ox0, oy0, ox1, oy1 = other.bounds
+        dx = np.maximum.reduce([ox0 - (X + mx1), (X + mx0) - ox1, np.zeros(len(X))])
+        dy = np.maximum.reduce([oy0 - (Y + my1), (Y + my0) - oy1, np.zeros(len(X))])
+        cost += CONSTRAINT_PENALTY * np.maximum(0.0, np.hypot(dx, dy) - r[3])
+    ip = np.zeros(len(X), dtype=int)
+    for p in hr.pads:
+        px, py = X + p.x, Y + p.y
+        if power_net and p.net == power_net and pins:
+            d = np.stack([np.hypot(px - tx, py - ty) for _, (tx, ty) in pins], axis=1)
+            ip = d.argmin(axis=1)
+            cost += WEIGHT["pin"] * d.min(axis=1)
+        lst = dests.get(p.number)
+        if lst:
+            d = np.min(np.stack([np.hypot(px - tx, py - ty) for _, (tx, ty) in lst], axis=1), axis=1)
+            cost += lst[0][0] * d
+    return X, Y, np.full(len(X), g, dtype=float), cost, ip
+
+
+# ------------------------------------------------------------------ design constraints (set by Claude / the designer)
+
+def _forbidden(barriers: list[Barrier], h: Footprint, placed: list[Footprint]) -> list[tuple]:
+    """('centers', geometry, side) where the centre of the pads of `h` may not fall (with planes: outside its own, or in
+    the moat; F23) and ('forbidden', geometry) of each barrier that affects it, with what is already placed."""
+    return [("centers", c, b.belongs(h)) for b in barriers if (c := b.centers(h)) is not None] + \
+        [("forbidden", g) for b in barriers if (g := b.forbidden(h, placed)) is not None]
+
+
+def _constraints_of(ref: str, rules: dict) -> list[tuple]:
+    """('near', me, other, max_mm) or ('zone', (x0, y0, x1, y1)) that affect `ref`."""
+    import fnmatch
+    out = []
+    for r in rules.get("constraints", []):
+        if r["type"] == "near":
+            if r["a"].split(":")[0] == ref:
+                out.append(("near", r["a"], r["b"], r["max"]))
+            elif r["b"].split(":")[0] == ref:
+                out.append(("near", r["b"], r["a"], r["max"]))
+        elif r["type"] == "zone":
+            pats = [r["refs"]] if isinstance(r["refs"], str) else r["refs"]
+            if any(fnmatch.fnmatchcase(ref, p) for p in pats):
+                out.append(("zone", tuple(r["rect"])))
+        elif r["type"] == "outside":
+            pats = r.get("refs", ["*"])
+            pats = [pats] if isinstance(pats, str) else pats
+            excl = r.get("except", [])
+            if any(fnmatch.fnmatchcase(ref, p) for p in pats) and not any(fnmatch.fnmatchcase(ref, p) for p in excl):
+                out.append(("outside", r))
+    return out
+
+
+def _own_geom(h: Footprint, spec: str):
+    if ":" in spec:
+        n = spec.split(":", 1)[1]
+        return next(p.polygon() for p in h.pads if p.number == n)
+    return h.body(0)
+
+
+def _other_geom(board: Board, spec: str):
+    r = spec.split(":")[0]
+    h = board.by_ref().get(r)
+    return None if h is None else _own_geom(h, spec)
+
+
+def _exact_constraint_penalty(board: Board, c: Footprint, restr) -> float:
+    pen = 0.0
+    for r in restr:
+        if r[0] == "near":
+            other = _other_geom(board, r[2])
+            if other is not None:
+                pen += CONSTRAINT_PENALTY * max(0.0, _own_geom(c, r[1]).distance(other) - r[3])
+    return pen
+
+
+def _steps_on_exits(c: Footprint, obst: _Obstacles) -> int:
+    _, tree = obst.arrays
+    if tree is None:
+        return 0
+    body = c.body(0)
+    mine = {p.net for p in c.pads}
+    return sum(1 for i in tree.query(body, predicate="intersects") if obst.exits[i][0] not in mine)
+
+
+def _clashes_with(c: Footprint, obst: _Obstacles) -> str | None:
+    """Reference of the first thing it overlaps (None if it fits)."""
+    occ = dict(c.occupancy())
+    for o, cr, ref, h in zip(obst.bodies, obst.sides, obst.refs, obst.footprints):
+        for side in cr & occ.keys():
+            if o.intersects(occ[side]) and occ[side].intersection(o).area >= 1e-3 \
+                    and overlap_area(c, occ[side], h, o) >= 1e-3:     # contact between pads of its net does not count
+                return ref
+    return None
+
+
+def _fits_exactly(c: Footprint, obst: _Obstacles) -> bool:
+    return _clashes_with(c, obst) is None
+
+
+def _rules_failure(board: Board, c: Footprint, restr) -> str | None:
+    """What the rules say about where it cannot be: "zone", "outside", barrier, the board's keepout areas."""
+    for r in restr:
+        if r[0] == "zone":
+            zx0, zy0, zx1, zy1 = r[1]
+            bx0, by0, bx1, by1 = c.body().bounds
+            if bx0 < zx0 or by0 < zy0 or bx1 > zx1 or by1 > zy1:
+                return f"outside its zone {r[1]}"
+        elif r[0] == "outside" and c.body(0).intersection(outside_zone(board, r[1])).area > 1e-3:
+            return "in a forbidden zone (\"outside\")"
+        elif r[0] == "forbidden" and intrusion(c, r[1]) > 1e-4:
+            return "in the strip of an isolation barrier"
+        elif r[0] == "centers" and any(r[1].contains(shapely.Point(p.x, p.y)) for p in c.pads if p.copper):
+            return "a pad outside the plane of its domain" if r[2] else "in the moat of an isolation barrier"
+        elif r[0] == "keepout" and (d := r[1].inside(c)) is not None:
+            return f"{d[0]} in the keepout area {r[1].name or '(unnamed)'}"
+    return None
+
+
+def _on_copper(c: Footprint, restr) -> bool:
+    """A pad on a via or track of another net, or on a via of its own."""
+    return any(r[0] == "via" and r[1].intrusion(c) > AREA_MIN for r in restr)
+
+
+def _minimal_nudge(board: Board, h: Footprint, obst: _Obstacles, interior, restr, vias) -> Footprint | None:
+    """F26: the site next to `h` (up to NUDGE_MAX, grid of NUDGE_STEP, same rotation) where it complies, the one that
+    breaks its "near" constraints the least and, on a tie, the closest; None if there is none. First the copper, with
+    the placer's filter; then, in that order, the exact check (C34 of a private board: 0.20 mm and 1.45 from U2:31, better
+    than 0.05 and 1.52)."""
+    n = int(round(NUDGE_MAX / NUDGE_STEP))
+    dx, dy = (v.ravel() * NUDGE_STEP for v in np.meshgrid(np.arange(-n, n + 1), np.arange(-n, n + 1)))
+    k = np.hypot(dx, dy) <= NUDGE_MAX + 1e-9
+    dx, dy = dx[k], dy[k]
+    X, Y = h.x + dx, h.y + dy
+    if vias:
+        ok = vias.free_at(h.move_to(0.0, 0.0, h.angle), h.ref, X, Y)
+        dx, dy, X, Y = dx[ok], dy[ok], X[ok], Y[ok]
+    cs = [h.move_to(float(x), float(y), h.angle) for x, y in zip(X, Y)]
+    pen = np.round([_exact_constraint_penalty(board, c, restr) for c in cs], 3)
+    for i in np.lexsort((dy, dx, np.hypot(dx, dy), pen)):          # (and always in the same order)
+        if _failure(board, cs[i], obst, interior, restr) is None:
+            return cs[i]
+    return None
+
+
+def _failure(board: Board, c: Footprint, obst: _Obstacles, interior, restr) -> str | None:
+    """Exact check: why the site is not valid (None if it is): rules, vias, overlap, edge."""
+    if (f := _rules_failure(board, c, restr)) is not None:
+        return f
+    if _on_copper(c, restr):
+        return "a pad on a via or track of another net (or on a via of its own)"
+    if (other := _clashes_with(c, obst)) is not None:
+        return f"overlaps {other}"
+    return _edge_failure(board, c, interior)
+
+
+def _edge_failure(board: Board, c: Footprint, interior) -> str | None:
+    """F9, the same criterion as `measure`: copper ≥ EDGE_MM from the edge and the courtyard inside the board."""
+    from shapely.ops import unary_union
+    copper = [p.polygon() for p in c.pads if p.copper]
+    if interior is not None and copper and not interior.contains(unary_union(copper)):
+        return f"a pad closer than {EDGE_MM:g} mm to the edge"
+    if board.outline is not None and c.courtyard is not None and not board.outline.buffer(1e-3).contains(c.courtyard):
+        return "the courtyard leaves the board"
+    return None
+
+
+def _valid(board: Board, c: Footprint, obst: _Obstacles, interior, restr) -> bool:
+    return _failure(board, c, obst, interior, restr) is None
+
+
+def _near_failure(board: Board, c: Footprint, restr) -> str | None:
+    for r in restr:
+        if r[0] == "near" and (other := _other_geom(board, r[2])) is not None:
+            d = _own_geom(c, r[1]).distance(other)
+            if d > r[3]:
+                return f"{d:.2f} mm from {r[2]} (max {r[3]:g})"
+    return None

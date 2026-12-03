@@ -1,0 +1,575 @@
+"""Failures seen while using the tool on real projects (F1–F27, M1–M4; see DESIGN.md), pinned down as tests.
+
+This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
+private boards are kept outside the repository.
+"""
+from types import SimpleNamespace
+
+import pytest
+from shapely.geometry import box
+
+from kicad_placement import actions
+from kicad_placement.apply import Move, apply
+from kicad_placement.kicad_pcb import read_board
+from kicad_placement.model import Footprint, Pad, Board, Via
+from kicad_placement.verify import Report, overlaps, verify
+from kicad_placement.copper import pads_on_vias
+from boards import BY1515 as BY, BY1515_RULES as RULES_BY, INA
+
+missing_by = pytest.mark.skipif(not BY.exists() or not RULES_BY.exists(), reason="missing BY1515 or its rules")
+missing_ina = pytest.mark.skipif(not INA.exists(), reason="missing PRUEBA_INA")
+
+
+def _pad(n, x, y, net="", kind="smd", w=1.0, h=1.0):
+    return Pad(n, net, x, y, w, h, 0.0, "rect", kind, ("F.Cu",) if kind == "smd" else ("*.Cu",))
+
+
+def _footprint(ref, x, y, pads, side="F", cy=None):
+    return Footprint(ref, "", "", x, y, 0.0, side, pads, cy)
+
+
+# ------------------------------------------------------------------ F1
+
+def test_f1_problems_name_the_parts():
+    rep = Report(constraints=[
+        {"type": "near", "a": "C19", "b": "D3", "max": 1.5, "measured": 4.1, "excess": 2.6},
+        {"type": "separate", "a": ["J7:1"], "b": "U*", "min": 2, "measured": 1, "excess": 1},
+        {"type": "outside", "footprint": "J7", "refs": ["*"], "measured": 6.6, "excess": 2.6, "inside": ["C38"]},
+        {"type": "edge", "ref": "J1", "edge": "top", "measured": 3, "excess": 2},
+        {"type": "zone", "refs": ["C1", "C2"], "rect": [0, 0, 1, 1], "measured": 1, "excess": 1},
+        {"type": "side", "ref": "U1", "side": "B", "measured": 1, "excess": 10},
+        {"type": "barrier", "dru": "barrera_tc", "min": 3.6, "measured": 1, "excess": 1, "inside": ["R14"]},
+    ])
+    lines = actions.problems(rep)
+    assert len(lines) == 7
+    assert not any(" :" in x for x in lines), lines                 # before: "near : measured 4.095…"
+    for name in ("C19–D3", "J7:1–U*", "of J7", "J1 (top)", "C1,C2", "U1", "barrera_tc"):
+        assert any(name in x for x in lines), name
+
+
+# ------------------------------------------------------------------ F2
+
+def test_f2_tht_on_the_other_side_only_by_its_pads():
+    j = _footprint("J2", 0, 0, [_pad("1", 0, 0, "A", "thru_hole", 1.7, 1.7)], side="B", cy=box(-1.5, -4, 1.5, 4))
+    far = _footprint("R6", 0, 2.5, [_pad("1", -0.5, 2.5, "B"), _pad("2", 0.5, 2.5, "C")])      # over its courtyard
+    on_top = _footprint("R1", 0, 0.5, [_pad("1", -0.5, 0.5, "B"), _pad("2", 0.5, 0.5, "C")])   # over its pad
+    found = overlaps(Board("x", "", [j, far, on_top], None))
+    assert [(s["a"], s["b"]) for s in found] in ([("J2", "R1")], [("R1", "J2")])
+
+
+@missing_by
+def test_f2_by1515_by_hand_without_overlaps():
+    rep = verify(read_board(BY), actions.read_rules(RULES_BY))
+    assert rep.overlaps == []                    # before: R6–J2, R1–J2, TP14–J2, TP3–J1 (KiCad's DRC: 0)
+
+
+# ------------------------------------------------------------------ F3
+
+def test_f3_pads_on_vias():
+    def case(via):
+        return pads_on_vias(Board("x", "", [_footprint("C1", 0, 0, [_pad("1", 0, 0, "GND")])], None, vias=[via]))
+    # 1×1 pad at the origin; 0.6 mm via: its edge is at x − 0.8 from the pad. Loose ones (stitching): always count
+    assert case(Via(0.85, 0, 0.6, "+3V3", loose=True))     # another net at 0.05 mm: wrong
+    assert not case(Via(1.05, 0, 0.6, "+3V3", loose=True))  # another net at 0.25 mm: fine
+    assert not case(Via(0.81, 0, 0.6, "GND", loose=True))  # its net, at 0.01 mm: fine
+    assert case(Via(0.6, 0, 0.6, "GND", loose=True))       # its net, half inside the pad: wrong
+    assert not case(Via(0.0, 0, 0.6, "GND", loose=True))   # its net, fully inside: via in pad on purpose
+    assert case(Via(0.85, 0, 0.6, "+3V3"))                  # routed, of another net: counts
+    assert not case(Via(0.6, 0, 0.6, "GND"))                # routed, of its net: part of its routing, redone (C8)
+
+
+@missing_by
+def test_f3_by1515_vias_tracks_and_warning():
+    board = read_board(BY)
+    assert (len(board.vias), len(board.tracks), sum(v.loose for v in board.vias)) == (96, 437, 35)
+    rep = verify(board, actions.read_rules(RULES_BY))
+    assert rep.vias == []                       # the designer's placement puts no pad on a via
+    assert any(a.startswith("routed board: 437 track pieces and 96 vias") for a in rep.warnings)
+
+
+@missing_by
+def test_f3_apply_refuses_if_it_breaks_the_routing():
+    board = read_board(BY)
+    fps = [SimpleNamespace(reference_field=SimpleNamespace(text=SimpleNamespace(value=h.ref)),
+                           position=SimpleNamespace(x=round(h.x * 1e6), y=round(h.y * 1e6)),
+                           orientation=SimpleNamespace(degrees=h.angle), locked=False) for h in board.footprints]
+
+    class KBoard:
+        name = BY.name
+
+        def get_footprints(self):
+            return fps
+
+        def begin_commit(self):
+            raise AssertionError("it should not have applied")
+
+    c8 = board.by_ref()["C8"]
+    rep = apply(board, [Move("C8", (c8.angle + 90) % 360)], KBoard())
+    assert rep.routed == ["C8: 6 track segments"] and not rep.ok and not rep.commit
+
+
+# ------------------------------------------------------------------ M2
+
+@missing_by
+def test_m2_place_refuses_without_the_dru_barrier():
+    rules = actions.read_rules(RULES_BY)
+    rules["constraints"] = [r for r in rules["constraints"] if r["type"] != "barrier"]
+    with pytest.raises(ValueError, match="barrera_tc"):
+        actions.place(BY, rules)
+
+
+# ------------------------------------------------------------------ M1
+
+@missing_by
+def test_m1_conservative_by1515():
+    """On the designer's hand placement: what complies stays; what breaks something moves (with the reason), little
+    else."""
+    res, rep = actions.place(BY, actions.read_rules(RULES_BY), conservative=True)
+    rows = {c["ref"]: c for c in res["placed"]}
+    assert len(res["unchanged"]) >= 40 and res["changed"] <= 7 and not res["no_room"]
+    for ref, why in (("C8", "blocked"), ("R11", "from Q4"), ("C19", "from D3")):
+        assert ref not in res["unchanged"] and why in rows[ref]["reason"], rows[ref]
+    # F4: the "near" C19–D3 is fixed by moving only C19 (the least tied one: D3 also goes with J7); D3 stays
+    assert "D3" in res["unchanged"] and rows["C19"]["d_mm"] < 6, rows["C19"]
+    assert all(rows[r]["d_mm"] == 0 and rows[r]["d_deg"] == 0 for r in res["unchanged"])
+    assert actions.problems(rep) == []
+    # F14: what moves "because it gains" lowers its own cost (the same calculation it is decided with)
+    assert all(c["cost"]["after"] <= c["cost"]["before"] + 0.05 for c in res["placed"] if "gains" in c["reason"])
+
+
+@missing_by
+def test_m4_local_cost_in_the_summary():
+    res, _ = actions.place(BY, actions.read_rules(RULES_BY), {"C8"}, conservative=True)
+    assert set(res["summary"]["local_cost"]) == {"before", "after"}
+    assert set(res["placed"][0]["cost"]) == {"before", "after"}
+
+
+# ------------------------------------------------------------------ F5, F6, F9
+
+def test_f5_nearly_joined_ends_close_the_outline():
+    from shapely.geometry import LineString
+    from kicad_placement.kicad_pcb import _outline
+    sides = [LineString([(0, 0), (10, 0)]), LineString([(10.000001, 0), (10, 5)]),     # 1 µm apart, as on a real board
+             LineString([(10, 5), (0, 5.000001)]), LineString([(0, 5), (0, 0)])]
+    slot = box(2, 2, 3, 3)
+    c = _outline(sides + [slot])
+    assert abs(c.area - 49) < 1e-3 and len(c.interiors) == 1      # the board minus the slot (not the slot)
+
+
+def test_f6_roundrect_and_oval():
+    rr = Pad("1", "A", 0, 0, 1.0, 1.0, 0.0, "roundrect", "smd", ("F.Cu",), rratio=0.25)
+    assert abs(rr.polygon().area - (1 - (4 - 3.1416) * 0.25 ** 2)) < 0.01   # corners of radius 0.25
+    ov = Pad("1", "A", 0, 0, 2.0, 1.0, 90.0, "oval", "smd", ("F.Cu",))
+    b = ov.polygon().bounds
+    assert abs(b[2] - b[0] - 1.0) < 1e-6 and abs(b[3] - b[1] - 2.0) < 1e-6     # stadium, rotated 90°
+
+
+def test_f9_edge_same_criterion_in_measure_and_place():
+    from kicad_placement.place import _edge_failure
+    from kicad_placement.verify import edge
+    board = Board("x", "", [], box(0, 0, 20, 20))
+    interior = board.outline.buffer(-0.5)
+    # D1 of PRUEBA_INA: pads 1.20 mm from the edge and courtyard at 0.35: valid for both
+    d1 = _footprint("D1", 10, 1.8, [_pad("1", 8, 1.8, "A", w=1.2, h=1.2), _pad("2", 12, 1.8, "B", w=1.2, h=1.2)],
+                    cy=box(6.5, 0.35, 13.5, 3.25))
+    assert edge(Board("x", "", [d1], board.outline), 0.5, set()) == [] and _edge_failure(board, d1, interior) is None
+    out = _footprint("R1", 10, 1.8, d1.pads, cy=box(6.5, -0.2, 13.5, 3.25))       # its courtyard leaves the board
+    assert edge(Board("x", "", [out], board.outline), 0.5, set()) and _edge_failure(board, out, interior)
+    j1 = _footprint("J1", 10, 1.8, [_pad(str(i), 8 + i, 1.8, "A") for i in range(3)], cy=box(6.5, -3, 13.5, 3))
+    assert edge(Board("x", "", [j1], board.outline), 0.5, set()) == []   # a connector sticks out on purpose
+
+
+# ------------------------------------------------------------------ F13
+
+@missing_ina
+def test_f13_ina_diode_needs_no_capacitor():
+    from kicad_placement.verify import pins_without_decoupling
+    ina = pins_without_decoupling(read_board(INA))
+    assert not any(d["ic"].startswith("D") for d in ina)   # a BAT54S asks for no capacitor (nor a regulator's EN)
+
+
+# ------------------------------------------------------------------ F18 (KiCad keepout areas)
+
+RAIL = """(zone (net 0) (net_name "") (layers "F.Cu" "B.Cu") (name "{name}")
+  (keepout {keepout})
+  (placement (enabled no))
+  (polygon (pts (xy 50 70) (xy 53 70) (xy 53 147) (xy 50 147))))"""
+ALL = "(tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints not_allowed)"
+
+
+def test_f18_keepout_reader(tmp_path):
+    f = tmp_path / "p.kicad_pcb"
+    zones = [RAIL.format(name="RAIL_LEFT", keepout=ALL),
+             RAIL.format(name="TRACKS_ONLY", keepout="(tracks not_allowed) (footprints allowed)"),
+             RAIL.format(name="ALL_ALLOWED", keepout="(tracks allowed)")]
+    f.write_text(f"(kicad_pcb (version 20260206) {' '.join(zones)})", encoding="utf-8")
+    p = read_board(f)
+    assert not p.zones                                     # they are not copper zones
+    assert [(a.name, sorted(a.forbids)) for a in p.keepouts] == [
+        ("RAIL_LEFT", ["copperpour", "footprints", "pads", "tracks", "vias"]), ("TRACKS_ONLY", ["tracks"])]
+    assert p.keepouts[0].layers == ("F.Cu", "B.Cu") and p.keepouts[0].polygon.bounds == (50, 70, 53, 147)
+
+
+def _keepout(body, layers=("F.Cu", "B.Cu"), forbids=("footprints", "pads")):
+    from kicad_placement.model import Keepout
+    return Keepout("RAIL", layers, box(*body), frozenset(forbids))
+
+
+def test_f18_place_stays_out_and_measure_sees_it():
+    """Without the area, R1 goes between J1 and U1 (x < 18); with a rail there, neither R1 nor anything goes in, and
+    `measure` names it."""
+    from test_place import _board
+    from kicad_placement.place import place
+    free, _, _ = place(_board(), {}, improvements=1)
+    free.keepouts = [_keepout((6, 0, 17.5, 40))]
+    rep = verify(free)
+    assert "R1" in {a["ref"] for a in rep.keepouts} and rep.summary()["in_keepout"] == len(rep.keepouts)
+    assert any(x.startswith("R1 in the keepout area RAIL") for x in actions.problems(rep))
+    p = _board()
+    p.keepouts = [_keepout((6, 0, 17.5, 40))]
+    done, _, no_room = place(p, {}, improvements=1)
+    assert not verify(done).keepouts and not no_room
+
+
+def test_f18_side_and_what_it_forbids():
+    pads = [_pad("1", 0.5, 0), _pad("2", 1.5, 0)]
+    smd = _footprint("C1", 1, 0, pads, cy=box(-0.2, -0.7, 2.2, 0.7))
+    assert _keepout((0, -1, 3, 1), layers=("B.Cu",)).inside(smd) is None           # F SMD: a B area does not touch it
+    assert _keepout((0, -1, 3, 1), forbids=("tracks", "vias")).inside(smd) is None
+    assert _keepout((0, -1, 3, 1), layers=("F.Cu",), forbids=("pads",)).inside(smd)[0] == "pads"
+    tht = _footprint("J1", 1, 0, [_pad("1", 1, 0, kind="thru_hole")], side="B", cy=box(0.4, -0.6, 1.6, 0.6))
+    assert _keepout((0, -1, 3, 1), layers=("F.Cu",)).inside(tht)[0] == "pads"       # B through-hole: its pads, on F
+    assert _keepout((2.2, -1, 3, 1)).inside(smd) is None                         # touching the border is not entering
+
+
+# ------------------------------------------------------------------ F19-F20 (schematic owners, reserve)
+
+def test_schematic_rotations_like_kicad():
+    """Matrix of a symbol (x1, y1, x2, y2) as KiCad composes it: a library pin on top (y > 0) stays on top (y < 0 on the
+    sheet) at 0°, on the left at 90° (counter-clockwise), at the bottom at 180° and on the right at 270°."""
+    from kicad_placement.schematic import matrix
+
+    def pin(m, x, y):
+        return (m[0] * x + m[1] * y, m[2] * x + m[3] * y)
+    assert pin(matrix(0, None), 0, 1) == (0, -1)
+    assert pin(matrix(90, None), 0, 1) == (-1, 0)
+    assert pin(matrix(180, None), 0, 1) == (0, 1)
+    assert pin(matrix(270, None), 0, 1) == (1, 0)
+    assert pin(matrix(0, "y"), 1, 0) == (-1, 0) and pin(matrix(0, "x"), 0, 1) == (0, 1)
+
+
+@missing_by
+def test_schematic_pins_on_the_wires():
+    """The computed pins fall on a wire, a label or another pin (on the public BY1515 schematic)."""
+    from kicad_placement import sexpr as sx
+    from kicad_placement.schematic import _library_pins, matrix
+
+    def k(x, y):
+        return (round(x, 2), round(y, 2))
+    ok = tot = 0
+    for f in BY.parent.glob("*.kicad_sch"):
+        root = sx.parse(f.read_text(encoding="utf-8"))
+        lib = _library_pins(root)
+        pts = {k(float(p[1]), float(p[2])) for w in sx.children(root, "wire") for p in sx.children(sx.child(w, "pts"), "xy")}
+        for t in ("label", "global_label", "hierarchical_label", "no_connect", "junction"):
+            pts |= {k(*sx.xy(sx.child(n, "at"))[:2]) for n in sx.children(root, t)}
+        every, own = [], []
+        for s in sx.children(root, "symbol"):
+            x0, y0, ang = sx.xy(sx.child(s, "at"))
+            m, u = matrix(ang, sx.value(s, "mirror")), int(sx.value(s, "unit", "1"))
+            name = sx.value(s, "lib_name") or sx.value(s, "lib_id")
+            ps = [k(x0 + m[0] * px + m[1] * py, y0 + m[2] * px + m[3] * py)
+                  for uu, e, _, px, py in lib.get(name, []) if uu in (0, u) and e in (0, 1)]
+            every += ps
+            if not any(p[1] == "Reference" and p[2].startswith("#") for p in sx.children(s, "property")):
+                own += ps
+        ok += sum(1 for p in own if p in pts or every.count(p) > 1)
+        tot += len(own)
+    assert tot > 100 and ok / tot > 0.98, (ok, tot)
+
+
+def _f19_board():
+    """Buck U9 (VIN power_in, SW output: `is_source` does not see it) with its inductor L1 to +3V3, on sheet /a/; an
+    isolated U10 from +12V to +5V_ISO on sheet /b/; and U8, which consumes +3V3, on /a/."""
+    def p(n, net, x, y, kind="power_in"):
+        return Pad(n, net, x, y, 0.6, 0.6, 0.0, "rect", "smd", ("F.Cu",), pin_type=kind)
+
+    def h(ref, value, x, y, pads, sheet):
+        return Footprint(ref, value, "", x, y, 0.0, "F", pads, box(x - 2, y - 2, x + 2, y + 2), sheet=sheet)
+    u9 = h("U9", "TPS563201", 10, 10, [p("1", "GND", 9, 10), p("2", "SW", 10, 9, "output"), p("3", "+12V", 11, 10),
+                                      p("4", "FB", 10, 11, "input")], "/a/")
+    l1 = h("L1", "2u2", 10, 4, [p("1", "SW", 9, 4, "passive"), p("2", "+3V3", 11, 4, "passive")], "/a/")
+    u10 = h("U10", "B1205S", 30, 10, [p("1", "GND", 29, 10, ""), p("2", "+12V", 29, 11, ""),
+                                      p("3", "GND_ISO", 31, 10, ""), p("4", "+5V_ISO", 31, 11, "")], "/b/")
+    u8 = h("U8", "MCU", 20, 20, [p("1", "+3V3", 19, 20), p("2", "GND", 21, 20), p("3", "A", 20, 21, "input")], "/a/")
+
+    def c(ref, value, net, sheet):
+        return h(ref, value, 40, 40, [p("1", net, 39.5, 40, "passive"), p("2", "GND", 40.5, 40, "passive")], sheet)
+    caps = [c("C26", "10u", "+12V", "/a/"), c("C44", "10u", "+12V", "/b/"), c("C29", "22u", "+3V3", "/a/"),
+            c("C7", "100n", "+3V3", "/a/"), c("C28", "100n", "+12V", "/a/")]
+    return Board("", "0", [u9, l1, u10, u8] + caps, box(0, 0, 50, 50))
+
+
+def test_f19_buck_and_sheet():
+    """F19: the 10 µF at the buck's input go to U9 (not to the isolated one on the other sheet), those at its output to
+    the inductor, and the 100 nF ones to the ICs that consume, never to the inductor."""
+    from kicad_placement.verify import is_switcher, is_source, decoupling_pads
+    p = _f19_board()
+    nets, hs = p.nets(), p.by_ref()
+
+    def dest(ref, net):
+        pref, every = decoupling_pads(p, hs[ref], net, nets)
+        return sorted(f"{a.ref}:{q.number}" for a, q in pref), sorted(f"{a.ref}:{q.number}" for a, q in every)
+    assert is_switcher(hs["U9"], nets) and not is_source(hs["U9"]) and not is_switcher(hs["U8"], nets)
+    assert dest("C26", "+12V") == (["U9:3"], ["U9:3"])          # before: U10:2 (a source for having no pin types)
+    assert dest("C44", "+12V") == (["U10:2"], ["U10:2"])
+    assert dest("C29", "+3V3") == (["L1:2"], ["L1:2", "U8:1"])  # before: the nearest +3V3 IC
+    assert dest("C7", "+3V3") == (["U8:1"], ["U8:1"])           # a 100 nF does not go to the inductor
+    assert dest("C28", "+12V") == (["U9:3"], ["U9:3"])
+
+
+def test_f20_reserve_decoupling_and_why_no_room():
+    """F20: a third capacitor for two pins that already have theirs, forced into a zone more than 5 mm away: before, it
+    was left without a site and without saying why; now it goes as a reserve as close as possible. And if not even
+    that fits, it says so."""
+    from dataclasses import replace
+    from test_place import _board
+    from kicad_placement.place import place
+    p = _board()
+    c3 = p.by_ref()["C1"].move_to(20, 35)
+    c3 = replace(c3, ref="C3")
+    p = replace(p, footprints=p.footprints + [c3])
+    far = {"constraints": [{"type": "zone", "refs": ["C3"], "rect": [6, 26, 14, 33]}]}
+    rep: dict = {}
+    _, placed, no_room = place(p, far, improvements=1, report=rep)
+    c = next(c for c in placed if c.ref == "C3")
+    assert not no_room and "as a reserve" in c.reason, c.reason
+    impossible = {"constraints": [{"type": "zone", "refs": ["C3"], "rect": [37, 37, 39.5, 39.5]}]}
+    _, _, no_room = place(p, impossible, improvements=1, report=rep)
+    assert no_room == ["C3"] and "nor as a reserve" in rep["no_room"]["C3"]
+
+
+# ------------------------------------------------------------------ F22: the reset capacitor
+
+def _f22_board():
+    """U8 (the micro, NRST on pin 21, bidirectional, called "PG10" in the symbol) on the left; on the right U6 (the
+    buffer driving the reset, open_collector) and J6, together. C24 between NRST and GND; C43 between VS (an ADC input
+    with its divider R37 far away) and GND."""
+    def p(n, net, x, y, kind="passive", function=""):
+        return Pad(n, net, x, y, 0.6, 0.6, 0.0, "rect", "smd", ("F.Cu",), pin_type=kind, function=function)
+
+    def h(ref, x, y, pads, value="IC", r=2.0):
+        return Footprint(ref, value, "", x, y, 0.0, "F", pads, box(x - r, y - r, x + r, y + r))
+    u8 = h("U8", 10, 20, [p("21", "NRST", 12.5, 20, "bidirectional", "PG10"), p("1", "+3V3", 10, 17.5, "power_in"),
+                          p("2", "GND", 7.5, 20, "power_in"), p("28", "VS", 10, 22.5, "bidirectional", "PA1")])
+    u6 = h("U6", 40, 20, [p("4", "NRST", 37.5, 20, "open_collector"), p("1", "+3V3", 40, 17.5, "power_in"),
+                          p("2", "GND", 42.5, 20, "power_in")], "74LVC1G07")
+    j6 = h("J6", 40, 26, [p("4", "NRST", 39, 26), p("1", "GND", 41, 26)], "Conn")
+    r37 = h("R37", 40, 32, [p("1", "VS", 39.5, 32), p("2", "+3V3", 40.5, 32)], "10k", 0.8)
+
+    def c(ref, net):
+        return h(ref, 25, 45, [p("1", net, 24.5, 45), p("2", "GND", 25.5, 45)], "100n", 0.8)
+    return Board("f22", "0", [u8, u6, j6, r37, c("C24", "NRST"), c("C43", "VS")], box(0, 0, 50, 50))
+
+
+def test_f22_reset_pin_and_decoupling():
+    """F22: the NRST net is a reset net by its name (the pin is called PG10); it goes to U8:21, not U6:4 (which drives
+    it) nor J6; C24 goes to U8:21 and, far away, `measure` reports it as a pin without decoupling. VS is not a reset
+    net: C43 is still a passive."""
+    from kicad_placement.place import _decoupling_of
+    from kicad_placement.verify import decoupling_pads, reset_pin, pins_without_decoupling
+    p = _f22_board()
+    nets, hs = p.nets(), p.by_ref()
+    u, q = reset_pin("NRST", nets)
+    assert f"{u.ref}:{q.number}" == "U8:21" and reset_pin("VS", nets) is None
+    assert [f"{a.ref}:{b.number}" for a, b in decoupling_pads(p, hs["C24"], "NRST", nets)[0]] == ["U8:21"]
+    assert {"ic": "U8", "pin": "21", "net": "NRST"} in pins_without_decoupling(p)
+    assert _decoupling_of(hs["C24"], nets) == "NRST" and _decoupling_of(hs["C43"], nets) is None
+    assert _decoupling_of(hs["C43"], nets, {"C43": "U8:28"}) == "VS"       # tied by the rules: yes
+
+
+def test_f22_place_reset_and_rule_on_a_signal_net():
+    """Without rules, C24 went next to U6 and J6 (the group with most pads nearby won, 25 mm from U8:21); now it goes
+    ≤ 5 mm from U8:21. And the "decoupling" rule on a signal net is honoured (before, it was silently ignored); those
+    that cannot be honoured are reported."""
+    import math
+    from kicad_placement.place import place
+    from kicad_placement.verify import DECOUPLING_RADIUS
+    p = _f22_board()
+    rules = {"decoupling": {"C43": "U8:28"}}
+    done, placed, no_room = place(p, rules, improvements=1)
+    assert no_room == []
+    hs, why = done.by_ref(), {c.ref: c.reason for c in placed}
+    for c, ic, n in (("C24", "U8", "21"), ("C43", "U8", "28")):
+        pin = next(q for q in hs[ic].pads if q.number == n)
+        assert math.dist((hs[c].x, hs[c].y), (pin.x, pin.y)) <= DECOUPLING_RADIUS - 1, (c, why[c])
+        assert why[c].startswith(f"decoupling of {ic}:{n}"), why[c]
+    rep = verify(done, rules)
+    assert rep.no_decoupling == [] and not any(d["blocked"] for d in rep.decoupling)
+    bad = {"decoupling": {"C99": "U8:21", "C24": "U8:99", "C43": "U8:21"}}
+    w = verify(p, bad).warnings
+    assert "\"decoupling\" rule C99 → U8:21: C99 is not on the board; not applied" in w
+    assert "\"decoupling\" rule C24 → U8:99: U8:99 is not a pin on the board; not applied" in w
+    assert any(a.startswith("\"decoupling\" rule C43 → U8:21: C43 is not on the net of U8:21") for a in w)
+
+
+def test_f22_shared_reset_warns():
+    """A reset that reaches two micros: it is not chosen automatically; a warning asks to tie it in the rules."""
+    from dataclasses import replace
+    from kicad_placement.verify import reset_pin
+    p = _f22_board()
+    u6 = p.by_ref()["U6"]
+    u6 = replace(u6, pads=[replace(q, pin_type="input") if q.number == "4" else q for q in u6.pads])
+    p = replace(p, footprints=[u6 if h.ref == "U6" else h for h in p.footprints])
+    assert reset_pin("NRST", p.nets()) is None
+    assert any(a.startswith("C24 (100n): the reset net NRST reaches several pins (U8:21, U6:4)") or
+               a.startswith("C24 (100n): the reset net NRST reaches several pins (U6:4, U8:21)")
+               for a in verify(p).warnings)
+
+
+# ------------------------------------------------------------------ F24: the gate resistor
+
+def _q(ref, x, y, g, s, d, base=False):
+    """SOT-23 with pin 1 = gate (or base), 2 = source (emitter), 3 = drain (collector), like the AO3400A."""
+    fn = ("B_1", "E_2", "C_3") if base else ("G_1", "S_2", "D_3")
+    return Footprint(ref, "AO3400A", "Package_TO_SOT_SMD:SOT-23", x, y, 0, "F", [
+        Pad("1", g, x - 0.95, y + 1.0, 0.6, 0.9, 0, "rect", "smd", ("F.Cu",), pin_type="input", function=fn[0]),
+        Pad("2", s, x + 0.95, y + 1.0, 0.6, 0.9, 0, "rect", "smd", ("F.Cu",), pin_type="passive", function=fn[1]),
+        Pad("3", d, x, y - 1.0, 0.6, 0.9, 0, "rect", "smd", ("F.Cu",), pin_type="passive", function=fn[2])],
+        box(x - 1.7, y - 1.7, x + 1.7, y + 1.7))
+
+
+def _r(ref, a, b, x, y, value="100k"):
+    return Footprint(ref, value, "Resistor_SMD:R_0402", x, y, 0, "F", [
+        Pad("1", a, x - 0.5, y, 0.5, 0.5, 0, "rect", "smd", ("F.Cu",)),
+        Pad("2", b, x + 0.5, y, 0.5, 0.5, 0, "rect", "smd", ("F.Cu",))], box(x - 1.0, y - 0.4, x + 1.0, y + 0.4))
+
+
+def _f24_board():
+    """Like a fan driver: U1:1 (PWM) → R34 (33 Ω, series) → FAN_G → Q2:1; R35 (100k) from FAN_G to GND. U1 on the left,
+    Q2 25 mm away."""
+    u1 = Footprint("U1", "MCU", "QFN", 5, 20, 0, "F", [
+        Pad("1", "PWM", 6.5, 20, 0.8, 0.4, 0, "rect", "smd", ("F.Cu",), pin_type="output"),
+        Pad("2", "GND", 3.5, 20, 0.8, 0.4, 0, "rect", "smd", ("F.Cu",), pin_type="power_in")], box(3, 18.5, 7, 21.5))
+    j1 = Footprint("J1", "FAN", "Conn", 35, 10, 0, "F", [
+        Pad("1", "+12V", 35, 9, 1, 1, 0, "rect", "smd", ("F.Cu",)),
+        Pad("2", "FAN_N", 35, 11, 1, 1, 0, "rect", "smd", ("F.Cu",))], box(34, 8, 36, 12))
+    return Board("f24", "0", [u1, j1, _q("Q2", 30, 20, "FAN_G", "GND", "FAN_N"), _r("R34", "PWM", "FAN_G", 10, 30, "33"),
+                              _r("R35", "FAN_G", "GND", 12, 30)], box(0, 0, 40, 40))
+
+
+def test_f24_pull_down_next_to_the_gate():
+    """R35 (FAN_G–GND) goes next to Q2:1, not next to R34: for the length of FAN_G any point between the two was
+    valid."""
+    import math
+    from kicad_placement.place import place
+    from kicad_placement.verify import gate_pin
+    p = _f24_board()
+    nets, hs = p.nets(), p.by_ref()
+    assert [(t.ref, g.number) for h in [hs["R35"]] for q in h.pads if (x := gate_pin(h, q, nets))
+            for t, g in [x]] == [("Q2", "1")]
+    assert not any(gate_pin(hs["R34"], q, nets) for q in hs["R34"].pads)      # the series one does not: no ground
+    done, placed, _ = place(p, {}, improvements=1)
+    r35 = done.by_ref()["R35"]
+    g = hs["Q2"].pads[0]
+    assert min(math.dist((q.x, q.y), (g.x, g.y)) for q in r35.pads) < 2.0
+    assert next(c.reason for c in placed if c.ref == "R35") == "next to the control pin Q2:1"
+
+
+def test_f24_open_drain_pull_up_and_several_gates():
+    """If the net has an open-drain output, the resistor is its pull-up (like the FAN pin of an EMC2101); if it reaches
+    two gates, none is chosen and a warning is given."""
+    from dataclasses import replace
+    from kicad_placement.verify import gate_warning, gate_pin
+    p = _f24_board()
+    u2 = Footprint("U2", "EMC2101", "MSOP-8", 20, 5, 0, "F", [
+        Pad("4", "FAN_G", 19, 5, 0.4, 0.8, 0, "rect", "smd", ("F.Cu",), pin_type="open_collector", function="FAN"),
+        Pad("5", "GND", 21, 5, 0.4, 0.8, 0, "rect", "smd", ("F.Cu",), pin_type="power_in")], box(18, 4, 22, 6))
+    with_od = replace(p, footprints=p.footprints + [u2])
+    r35 = with_od.by_ref()["R35"]
+    assert not any(gate_pin(r35, q, with_od.nets()) for q in r35.pads)
+    two = replace(p, footprints=p.footprints + [_q("Q3", 30, 30, "FAN_G", "GND", "FAN_N")])
+    r35 = two.by_ref()["R35"]
+    assert not any(gate_pin(r35, q, two.nets()) for q in r35.pads)
+    assert gate_warning(r35, two.nets()).startswith("R35 (100k): the net FAN_G reaches several gates (Q2:1, Q3:1)")
+
+
+@missing_by
+def test_f24_by1515_gates():
+    """On the designer's hand placement, the resistors with a gate are found."""
+    from kicad_placement.verify import gate_warning, gate_pin
+    p = read_board(BY)
+    nets = p.nets()
+    out = {h.ref: f"{x[0].ref}:{x[1].number}" for h in p.footprints for q in h.pads if (x := gate_pin(h, q, nets))}
+    assert (out, {h.ref for h in p.footprints if gate_warning(h, nets)}) == (
+        {"R10": "Q3:1", "R7": "Q2:1", "R12": "Q4:1"}, set())
+
+
+# ------------------------------------------------------------------ F25-F26: pads on foreign copper
+
+def _f25_board(tracks=()):
+    c1 = _footprint("C1", 0, 0, [_pad("1", -0.75, 0, "+3V3"), _pad("2", 0.75, 0, "GND")])
+    return Board("x", "", [c1], None, tracks=list(tracks))
+
+
+def test_f25_pads_on_tracks():
+    """A track of another net under a pad or closer than the clearance (without a .kicad_pro, KiCad's Default: 0.2):
+    a short. Of its own net, on the other side (SMD pad) or farther than the clearance: fine."""
+    from kicad_placement.model import Track
+    from kicad_placement.copper import pads_on_tracks
+
+    def case(t):
+        return [(x["ref"], x["pad"], x["track_net"]) for x in pads_on_tracks(_f25_board([t]))]
+    assert case(Track(0.75, -3, 0.75, 3, 0.2, "F.Cu", "SPI_MOSI")) == [("C1", "2", "SPI_MOSI")]   # on top
+    assert case(Track(1.45, -3, 1.45, 3, 0.2, "F.Cu", "SPI_MOSI")) == [("C1", "2", "SPI_MOSI")]   # at 0.10
+    assert case(Track(1.6, -3, 1.6, 3, 0.2, "F.Cu", "SPI_MOSI")) == []                            # at 0.25
+    assert case(Track(0.75, -3, 0.75, 3, 0.2, "B.Cu", "SPI_MOSI")) == []                          # other side
+    assert case(Track(0.75, -3, 0.75, 3, 0.2, "F.Cu", "GND")) == []                               # its net
+    assert case(Track(0.75, -3, 0.75, 3, 0.2, "F.Cu", "+3V3")) == [("C1", "2", "+3V3")]          # trunk of its other net
+
+
+def test_f25_own_routing():
+    """What leaves its pads up to the first junction is its routing: when rotating it, it does not count (C8 of BY1515);
+    the rest of its nets does (the +3V3 trunk under its GND pad is a short). It is marked with the positions before
+    moving it."""
+    from dataclasses import replace
+    from kicad_placement.model import Track
+    from kicad_placement.copper import mark_own_routing, pads_on_tracks
+    branch = Track(-0.75, 0, -3, 0, 0.2, "F.Cu", "+3V3")                  # from C1:1 to the junction
+    trunk = [Track(-3, -5, -3, 0, 0.2, "F.Cu", "+3V3"), Track(-3, 0, -3, 5, 0.2, "F.Cu", "+3V3")]
+    p = _f25_board([branch, *trunk])
+    mark_own_routing(p)
+    assert branch.owners == {"C1"} and not any(t.owners for t in trunk)
+    rotated = replace(p, footprints=[p.footprints[0].move_to(0, 0, 180)])
+    assert pads_on_tracks(rotated) == []                               # its GND on its own branch: redone
+    on_trunk = replace(p, footprints=[p.footprints[0].move_to(-3.75, 0, 0)])   # its GND on the trunk
+    assert [(x["pad"], x["track_net"]) for x in pads_on_tracks(on_trunk)] == [("2", "+3V3")]
+
+
+def test_f25_place_avoids_tracks():
+    """With a track of another net where R35 went, the placer puts it elsewhere, with no pads on the track."""
+    from dataclasses import replace
+    from kicad_placement.model import Track
+    from kicad_placement.place import place
+    from kicad_placement.copper import pads_on_tracks
+    free, _, _ = place(_f24_board(), {}, improvements=1)
+    q = free.by_ref()["R35"].pads[0]
+    track = Track(q.x - 5, q.y, q.x + 5, q.y, 0.2, "F.Cu", "SPI_MOSI")    # over its pad 1
+    assert pads_on_tracks(replace(free, tracks=[track]))                    # control: there it would be a short
+    done, _, no_room = place(replace(_f24_board(), tracks=[track]), {}, improvements=1)
+    assert not no_room and pads_on_tracks(done) == []
+
+
+def test_f26_a_short_never_stays():
+    """With `conservative`, a site with a pad on foreign copper never "stays": if the minimum (≤ 0.5 mm) is not enough
+    and there is no other site, it ends up in `no_room` with the reason. If it is enough, it moves the minimum."""
+    from kicad_placement.model import Track
+    from kicad_placement.place import place
+    wide = Track(0.75, -3, 0.75, 3, 2.0, "F.Cu", "SPI_MOSI")           # under C1:2, 2 mm wide: 0.5 mm is not enough
+    report = {}
+    _, placed, no_room = place(_f25_board([wide]), {}, {"C1"}, conservative=True, report=report)
+    assert no_room == ["C1"] and not placed and "track of another net" in report["no_room"]["C1"]
+    thin = Track(1.45, -3, 1.45, 3, 0.2, "F.Cu", "SPI_MOSI")            # 0.10 from C1:2 (needs 0.2): 0.10 is enough
+    _, placed, no_room = place(_f25_board([thin]), {}, {"C1"}, conservative=True)
+    c = placed[0]
+    assert not no_room and c.reason.startswith("moves 0.10 mm") and (c.x, c.y, c.angle) == (-0.1, 0.0, 0)

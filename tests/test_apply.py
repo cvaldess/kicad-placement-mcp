@@ -1,0 +1,223 @@
+"""Applying through the IPC API. The real thing is tested against KiCad 10.99 without a GUI in Docker (skipped without
+Docker or the test image): see docker/test.Dockerfile.
+"""
+import json
+import math
+import shutil
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+from kicad_placement.apply import read_moves
+from kicad_placement.kicad_pcb import read_board
+from boards import BY1515
+
+ROOT = Path(__file__).parent.parent
+IMAGE = "kicad-placement-test:nightly-20261027"
+
+
+def test_read_moves():
+    m = read_moves({"placed": [{"ref": "C1", "x": 1, "y": 2, "angle": 90, "reason": "x"}],
+                    "rotations": [{"ref": "R1", "angle_before": 0, "angle_after": 180}]})
+    assert [(x.ref, x.x, x.y, x.angle) for x in m] == [("C1", 1, 2, 90), ("R1", None, None, 180)]
+    with pytest.raises(ValueError, match="repeated"):
+        read_moves({"placed": [{"ref": "C1", "x": 1, "y": 2, "angle": 0}], "rotations": [{"ref": "C1", "angle_after": 0}]})
+    with pytest.raises(ValueError):
+        read_moves({"summary": {}})
+
+
+def test_f17_rotating_keeps_the_3d_models(monkeypatch):
+    """kipy 0.9.2 drops the models when rotating; with a kipy that does not drop them (its main), they are not
+    duplicated."""
+    pytest.importorskip("kipy")
+    from kipy.board_types import Footprint3DModel, FootprintInstance
+    from kicad_placement.apply import _set_rotation
+
+    def footprint():
+        fp = FootprintInstance()
+        m = Footprint3DModel()
+        m.filename = "C_0603.step"
+        fp.definition.add_item(m)
+        return fp
+
+    fp = footprint()
+    assert _set_rotation(fp, 90) == 0 and [m.filename for m in fp.definition.models] == ["C_0603.step"]
+    monkeypatch.setattr(FootprintInstance, "orientation", property(
+        lambda s: s._proto.orientation, lambda s, a: s._proto.orientation.CopyFrom(a.proto)))
+    fp = footprint()
+    assert _set_rotation(fp, 90) == 0 and len(fp.definition.models) == 1
+
+
+def test_f27_exact_rotation():
+    """R204 of a private board (03-12-2026): from (106.19, 106.98) at 90° to (105.9, 103.5) at 180°. With kipy 0.9.2's
+    rotation the silkscreen ended at −0.153639 (library: −0.15364) and KiCad flagged it as different from the
+    library."""
+    pytest.importorskip("kipy")
+    from kipy.board_types import BoardLayer, BoardSegment, FootprintInstance
+    from kipy.geometry import Angle, Vector2
+    from kicad_placement.apply import _shape_changes, _shape, _set_rotation, _rotate
+
+    def r204():
+        fp = FootprintInstance()
+        o = (106_190_000, 106_980_000)
+        fp.position = Vector2.from_xy(*o)
+        fp._proto.orientation.CopyFrom(Angle.from_degrees(90).proto)
+        for s, e in (((-153640, -380000), (153641, -380000)), ((-153641, 380000), (153640, 380000))):
+            seg = BoardSegment()
+            seg.layer = BoardLayer.BL_F_SilkS
+            seg.start, seg.end = (Vector2.from_xy(*(a + b for a, b in zip(o, _rotate(*p, 1)))) for p in (s, e))
+            fp.definition.add_item(seg)
+        return fp, _shape(fp)
+
+    fp, before = r204()
+    fp.position = Vector2.from_xy(105_900_000, 103_500_000)
+    assert _set_rotation(fp, 180) == 0 and _shape(fp) == before
+    assert [(s.start.x - 105_900_000, s.end.x - 105_900_000) for s in fp.definition.shapes] == [
+        (153640, -153641), (153641, -153640)]
+
+    fp, before = r204()                         # kipy 0.9.2's rotation, as is: 1 nm short; the check sees it
+    fp.position = Vector2.from_xy(105_900_000, 103_500_000)
+    fp.orientation = Angle.from_degrees(180)
+    if _shape(fp) == before:
+        pytest.skip("this kipy already rotates exactly: _exact_rotation is not needed (F27)")
+    assert _shape_changes(before, _shape(fp)) == "2 different items (F_SilkS)"
+
+
+def _local_graphics(path: Path, refs: list[str]) -> dict[str, Counter]:
+    """F27: graphics of each footprint (`fp_line`, `fp_rect`…) in local coordinates, as KiCad saves them, in nm."""
+    from kicad_placement import sexpr as sx
+
+    def points(g) -> list[tuple[int, int]]:
+        out = []
+        for c in g[1:]:
+            if isinstance(c, list) and c and c[0] in ("start", "end", "center", "mid", "xy"):
+                out.append((round(float(c[1]) * 1e6), round(float(c[2]) * 1e6)))
+            elif isinstance(c, list) and c and c[0] == "pts":
+                out += points(c)
+        return out
+
+    def body(pts) -> tuple:              # KiCad may save the rotated rectangle with the other diagonal: no matter
+        xs, ys = zip(*pts)
+        return min(xs), min(ys), max(xs), max(ys)
+
+    out = {}
+    for n in sx.children(sx.parse(path.read_text(encoding="utf-8")), "footprint"):
+        ref = next((p[2] for p in sx.children(n, "property") if len(p) > 2 and p[1] == "Reference"), "")
+        if ref in refs:
+            gs = [g for g in n[1:] if isinstance(g, list) and g and g[0].startswith("fp_") and g[0] != "fp_text"]
+            out[ref] = Counter((g[0], sx.value(g, "layer", ""),
+                                body(points(g)) if g[0] == "fp_rect" else tuple(sorted(points(g)))) for g in gs)
+    return out
+
+
+def _docker_ready() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    r = subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True)
+    return r.returncode == 0
+
+
+# Inside the container: headless IPC server; applied twice in the same session. The board is routed: the first one
+# goes with --force (otherwise it refuses: `routed`). The second, without it, has to refuse too, because R5 (rotation
+# only) is no longer as the file says (re-placed parts do not count: the placer puts them from scratch).
+SCRIPT = """
+kicad-cli-nightly api-server --socket /tmp/api.sock /w/board.kicad_pcb >/dev/null 2>&1 &
+for i in $(seq 120); do
+  python -c "from kipy import KiCad; KiCad(socket_path='ipc:///tmp/api.sock').ping()" 2>/dev/null && break; sleep 1
+done
+A="python -X utf8 -m kicad_placement apply /w/board.kicad_pcb /w/moves.json --socket ipc:///tmp/api.sock"
+$A --force --save-as /w/saved.kicad_pcb > /w/rep1.json; echo $? > /w/rc1
+$A > /w/rep2.json; echo $? > /w/rc2
+"""
+
+
+@pytest.mark.skipif(not _docker_ready() or not BY1515.exists(), reason="no Docker, no test image or no board")
+def test_apply_in_headless_kicad(tmp_path):
+    for ext in (".kicad_pcb", ".kicad_pro"):
+        shutil.copy(BY1515.with_suffix(ext), tmp_path / f"board{ext}")
+    board = read_board(tmp_path / "board.kicad_pcb").by_ref()
+    # 0°/270°/90° with an offset, J2 on the B side (38 pads), rotation only (R5), 45° (refused) and one that is missing
+    shift = {"C8": (0.5, -0.3, 0), "R11": (-1.25, 0.7, 270), "J2": (2, 3, 90), "C10": (0.1, 0.1, 45)}
+    placed = [{"ref": r, "x": board[r].x + dx, "y": board[r].y + dy, "angle": a} for r, (dx, dy, a) in shift.items()]
+    placed.append({"ref": "X99", "x": 1, "y": 1, "angle": 0})
+    moves_json = {"placed": placed, "rotations": [{"ref": "R5", "angle_after": (board["R5"].angle + 180) % 360}]}
+    (tmp_path / "moves.json").write_text(json.dumps(moves_json), encoding="utf-8")
+
+    subprocess.run(["docker", "run", "--rm", "-v", f"{ROOT}:/src", "-v", f"{tmp_path}:/w", "-e", "PYTHONPATH=/src/src",
+                    IMAGE, "sh", "-c", SCRIPT], check=True, capture_output=True, timeout=600)
+
+    rep = json.loads((tmp_path / "rep1.json").read_text(encoding="utf-8"))
+    assert (tmp_path / "rc1").read_text().strip() == "0" and rep["ok"], rep
+    assert rep["applied"] == ["C8", "J2", "R11", "R5"]
+    assert rep["rotation_not_90"] == ["C10"] and rep["not_found"] == ["X99"]
+    assert not rep["mismatched"] and not rep["failures"] and rep["max_deviation_um"] <= 1.0
+    assert not rep["lost_models"]               # F17: kipy dropped them when rotating (C8, R11, J2 and R5: 1 → 0)
+    assert {r.split(":")[0] for r in rep["routed"]} == {"C8", "J2", "R11", "R5"}     # reported even when forced
+
+    # independent check: the board KiCad saved (format 11), read with the parser, pad by pad
+    saved = read_board(tmp_path / "saved.kicad_pcb").by_ref()
+    models = [(tmp_path / f).read_text(encoding="utf-8").count("(model ") for f in ("board.kicad_pcb", "saved.kicad_pcb")]
+    assert models[0] == models[1] > 0, models                                  # F17
+    moves = {m.ref: m for m in read_moves(moves_json) if m.ref in rep["applied"]}
+    for ref, h in board.items():
+        m = moves.get(ref)
+        exp = h if m is None else h.move_to(h.x if m.x is None else m.x, h.y if m.y is None else m.y, m.angle)
+        for p in exp.pads:
+            d = min(math.dist((p.x, p.y), (q.x, q.y)) for q in saved[ref].pads if q.number == p.number)
+            assert d < 1e-3, (ref, p.number, d)
+        if exp.courtyard is not None:
+            assert exp.courtyard.symmetric_difference(saved[ref].courtyard).area < 1e-4, ref
+    # F27: what KiCad compares with the library, the graphics in local coordinates, stays the same to the nm
+    assert not rep["changed_footprints"]
+    before, after = (_local_graphics(tmp_path / f, rep["applied"]) for f in ("board.kicad_pcb", "saved.kicad_pcb"))
+    assert all(before[r] for r in rep["applied"]) and before == after
+
+    rep2 = json.loads((tmp_path / "rep2.json").read_text(encoding="utf-8"))
+    assert (tmp_path / "rc2").read_text().strip() == "1" and not rep2["ok"] and not rep2["commit"]
+    assert [d.split(":")[0] for d in rep2["mismatched"]] == ["R5"] and rep2["routed"]
+
+
+# F17: if something (before, kipy's `orientation` setter) removes the 3D models from what is sent, `apply` has to see it
+# in the read-back check: `lost_models` and `ok: false`. Simulated by removing them in update_items.
+SCRIPT_F17 = """
+kicad-cli-nightly api-server --socket /tmp/api.sock /w/board.kicad_pcb >/dev/null 2>&1 &
+for i in $(seq 120); do
+  python -c "from kipy import KiCad; KiCad(socket_path='ipc:///tmp/api.sock').ping()" 2>/dev/null && break; sleep 1
+done
+python -X utf8 - <<'END'
+import json
+from kipy.board_types import Footprint3DModel
+from kicad_placement.apply import Move, apply, connect
+from kicad_placement.kicad_pcb import read_board
+board = read_board("/w/board.kicad_pcb"); h = board.by_ref()
+kboard = connect("ipc:///tmp/api.sock").get_board()
+original, calls = kboard.update_items, []
+def without_models(items):
+    calls.append(len(items))
+    for f in items:
+        f.definition.items = [i for i in f.definition.items if not isinstance(i, Footprint3DModel)]
+    return original(items)
+kboard.update_items = without_models
+moves = [Move("C8", h["C8"].angle, h["C8"].x + 0.5, h["C8"].y), Move("R11", 270, h["R11"].x, h["R11"].y + 0.7)]
+rep = apply(board, moves, kboard, force=True).to_dict()
+rep["calls"] = calls
+rep["with_model"] = sum(1 for f in kboard.get_footprints() if f.definition.models)
+kboard.save_as("/w/saved.kicad_pcb", overwrite=True, include_project=False)
+open("/w/rep.json", "w").write(json.dumps(rep))
+END
+"""
+
+
+@pytest.mark.skipif(not _docker_ready() or not BY1515.exists(), reason="no Docker, no test image or no board")
+def test_f17_reports_lost_3d_models(tmp_path):
+    for ext in (".kicad_pcb", ".kicad_pro"):
+        shutil.copy(BY1515.with_suffix(ext), tmp_path / f"board{ext}")
+    before = (tmp_path / "board.kicad_pcb").read_text(encoding="utf-8").count("(model ")
+    subprocess.run(["docker", "run", "--rm", "-v", f"{ROOT}:/src", "-v", f"{tmp_path}:/w", "-e", "PYTHONPATH=/src/src",
+                    IMAGE, "sh", "-c", SCRIPT_F17], check=True, capture_output=True, timeout=600)
+    rep = json.loads((tmp_path / "rep.json").read_text(encoding="utf-8"))
+    assert rep["applied"] == ["C8", "R11"] and rep["calls"] == [2], rep
+    assert rep["lost_models"] == ["C8: 1 → 0", "R11: 1 → 0"] and not rep["ok"] and not rep["failures"], rep
+    assert rep["with_model"] == before - 2

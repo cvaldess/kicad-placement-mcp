@@ -1,0 +1,363 @@
+"""Reader for .kicad_pcb files (read only) → model. Ignores what it does not know, to survive format changes."""
+from __future__ import annotations
+
+import fnmatch
+import json
+import math
+from pathlib import Path
+
+from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry.base import BaseGeometry
+from shapely.ops import polygonize, unary_union
+
+from . import sexpr as sx
+from .model import Keepout, Footprint, Pad, Board, Track, Via, Zone, to_absolute
+
+CRTYD = {"F.CrtYd", "B.CrtYd"}
+N_ARC = 64
+
+
+def read_board(path: str | Path) -> Board:
+    path = Path(path)
+    root = sx.parse(path.read_text(encoding="utf-8"))
+    if root[0] != "kicad_pcb":
+        raise ValueError(f"{path} is not a kicad_pcb")
+    footprints = [_footprint(n) for n in sx.children(root, "footprint") + sx.children(root, "module")]
+    borders = [g for n in root[1:] if isinstance(n, list) and n and n[0].startswith("gr_")
+               for g in _graphic_geometry(n, "Edge.Cuts")]
+    for n in sx.children(root, "footprint"):         # cutouts inside footprints
+        borders += _footprint_graphics(n, {"Edge.Cuts"})
+    board = Board(str(path), str(sx.value(root, "version", "")), footprints, _outline(borders),
+                  zones=[z for n in sx.children(root, "zone") if (z := _zone(n)) is not None],
+                  keepouts=[a for n in sx.children(root, "zone") if (a := _keepout(n)) is not None])
+    board.vias, board.tracks = _vias_and_tracks(root)
+    board.warnings += outline_warning(board)
+    pro = path.with_suffix(".kicad_pro")
+    if pro.exists():
+        board.net_class = _net_classes(pro, {p.net for h in footprints for p in h.pads if p.net})
+        board.clearances = _class_clearances(pro)
+    dru = path.with_suffix(".kicad_dru")
+    if dru.exists():
+        board.dru_clearances = dru_clearances(dru.read_text(encoding="utf-8"))
+    from .copper import mark_own_routing
+    mark_own_routing(board)                         # with the positions as read: whatever moves later keeps it
+    return board
+
+
+def outline_warning(board: Board) -> list[str]:
+    """F5: an outline that leaves footprints outside is not the board's (or there are unplaced parts). It is measured
+    with the footprints of `board` as they are: in `place`, the "after" no longer counts the ones that were outside."""
+    if board.outline is None:
+        return []
+    zone = board.outline.buffer(1.0)
+    outside = sorted((h.ref for h in board.footprints if h.pads and not zone.contains(Point(h.x, h.y))),
+                     key=lambda r: (r.rstrip("0123456789"), len(r), r))
+    if not outside:
+        return []
+    return [f"doubtful outline: {len(outside)} footprints lie outside the Edge.Cuts read "
+            f"({', '.join(outside[:8])}{'…' if len(outside) > 8 else ''}); the edge check is not reliable"]
+
+
+# ------------------------------------------------------------------ vias and tracks
+
+def _vias_and_tracks(root: sx.Node) -> tuple[list[Via], list[Track]]:
+    """Vias and track pieces (segment, arc). The net is given by name in 10+ and by number (with the `net` table) before."""
+    table = {n[1]: n[2] for n in sx.children(root, "net") if len(n) > 2 and isinstance(n[2], str)}
+
+    def net_of(n):
+        v = sx.value(n, "net", "")
+        return table.get(v, "") if isinstance(v, str) and sx._is_num(v) else (v if isinstance(v, str) else "")
+
+    tracks = []
+    for n in sx.children(root, "segment") + sx.children(root, "arc"):
+        (x0, y0, _), (x1, y1, _) = sx.xy(sx.child(n, "start")), sx.xy(sx.child(n, "end"))
+        mid = sx.xy(sx.child(n, "mid"))[:2] if n[0] == "arc" and sx.child(n, "mid") is not None else None
+        tracks.append(Track(x0, y0, x1, y1, float(sx.value(n, "width", 0) or 0), str(sx.value(n, "layer", "")), net_of(n),
+                            mid))
+    tips = {(round(x, 3), round(y, 3)) for t in tracks for x, y in ((t.x0, t.y0), (t.x1, t.y1))}
+    vias = []
+    for n in sx.children(root, "via"):
+        x, y, _ = sx.xy(sx.child(n, "at"))
+        vias.append(Via(x, y, float(sx.value(n, "size", 0) or 0), net_of(n), (round(x, 3), round(y, 3)) not in tips))
+    return vias, tracks
+
+
+# ------------------------------------------------------------------ zones and design rules
+
+def _layers_and_polygon(n: sx.Node) -> tuple[tuple[str, ...], Polygon | None]:
+    layers = sx.child(n, "layers") or sx.child(n, "layer")
+    pol = sx.child(n, "polygon")
+    pts = sx.child(pol, "pts") if pol is not None else None
+    xy = [(float(p[1]), float(p[2])) for p in sx.children(pts, "xy")] if pts else []
+    return (tuple(c for c in layers[1:] if isinstance(c, str)) if layers else (),
+            Polygon(xy).buffer(0) if len(xy) >= 3 else None)
+
+
+def _zone(n: sx.Node) -> Zone | None:
+    """Copper zone with a net (rule areas, without a net, are not). Net: `(net "X")` in 10+, `(net_name "X")` before."""
+    net = sx.value(n, "net_name") or sx.value(n, "net")
+    if not net or not isinstance(net, str) or sx._is_num(net) or sx.child(n, "keepout") is not None:
+        return None
+    layers, pol = _layers_and_polygon(n)
+    return None if pol is None else Zone(net, layers, pol, str(sx.value(n, "name", "")))
+
+
+def _keepout(n: sx.Node) -> Keepout | None:
+    """Rule area with `(keepout (footprints not_allowed) …)` (F18). `placement` areas without keepout forbid nothing."""
+    k = sx.child(n, "keepout")
+    if k is None:
+        return None
+    forbids = frozenset(c[0] for c in k[1:] if isinstance(c, list) and len(c) > 1 and c[1] == "not_allowed")
+    layers, pol = _layers_and_polygon(n)
+    if not forbids or pol is None:
+        return None
+    return Keepout(str(sx.value(n, "name", "")), layers, pol, forbids)
+
+
+def dru_clearances(text: str, min_mm: float = 1.0) -> dict[str, float]:
+    """Rules of the .kicad_dru with `(constraint clearance (min X))` ≥ `min_mm`: the ones separating domains
+    (isolation). Only the name and the clearance are read: Claude translates the condition into a "barrier" constraint
+    with `"dru": name`."""
+    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    root = sx.parse("(dru " + "\n".join(lines) + ")")
+    out = {}
+    for r in sx.children(root, "rule"):
+        for c in sx.children(r, "constraint"):
+            m = sx.child(c, "min")
+            if len(c) > 1 and c[1] == "clearance" and m is not None and (v := _mm(m[1])) is not None and v >= min_mm:
+                out[r[1]] = v
+    return out
+
+
+def _mm(v: str) -> float | None:
+    for suf, k in (("mm", 1.0), ("mil", 0.0254), ("in", 25.4), ("um", 0.001)):
+        if v.endswith(suf):
+            try:
+                return float(v[: -len(suf)]) * k
+            except ValueError:
+                return None
+    try:
+        return float(v)
+    except ValueError:
+        return None
+
+
+# ------------------------------------------------------------------ footprints
+
+def _origin(n: sx.Node) -> tuple[float, float, float]:
+    """Position and rotation of the footprint: `(at x y a)` up to 10; in 11, `(transform (translate x y) (rotate a)
+    (scale sx sy))`. Pads and graphics stay in local coordinates in both formats."""
+    tr = sx.child(n, "transform")
+    if sx.child(n, "at") is not None or tr is None:
+        return sx.xy(sx.child(n, "at"))
+    x, y, _ = sx.xy(sx.child(tr, "translate"))
+    return x, y, float(sx.value(tr, "rotate", 0))
+
+
+def _scale(n: sx.Node) -> tuple[float, float]:
+    tr = sx.child(n, "transform")
+    sc = sx.child(tr, "scale") if tr is not None else None
+    return (float(sc[1]), float(sc[2])) if sc is not None and len(sc) > 2 else (1.0, 1.0)
+
+
+def _footprint(n: sx.Node) -> Footprint:
+    x, y, ang = _origin(n)
+    layer = sx.value(n, "layer", "F.Cu")
+    props = {p[1]: p[2] for p in sx.children(n, "property") if len(p) > 2}
+    for t in sx.children(n, "fp_text"):              # old format
+        if len(t) > 2 and t[1] in ("reference", "value"):
+            props.setdefault(t[1].capitalize(), t[2])
+    attr = sx.child(n, "attr")
+    is_locked = "locked" in n[1:] or sx.value(n, "locked") == "yes"
+    pads = [_pad(p, x, y, ang) for p in sx.children(n, "pad")]
+    lines = _footprint_graphics(n, CRTYD)
+    court = _close(lines)
+    if _scale(n) != (1.0, 1.0) and (pads or court is not None):
+        raise ValueError(f"{props.get('Reference', '?')}: footprint with scale {_scale(n)} (KiCad 11): cannot be measured")
+    missing = court is None
+    if missing and pads:
+        court = unary_union([p.polygon() for p in pads]).envelope.buffer(0.25, join_style="mitre")
+    return Footprint(
+        ref=props.get("Reference", ""), value=props.get("Value", ""), library=n[1] if len(n) > 1 and isinstance(n[1], str) else "",
+        x=x, y=y, angle=ang, side="B" if layer.startswith("B.") else "F", pads=pads, courtyard=court,
+        attributes=frozenset(a for a in (attr[1:] if attr else []) if isinstance(a, str)), locked=is_locked, no_courtyard=missing,
+        sheet=sx.value(n, "sheetname", "") or props.get("Sheetname", ""),
+        sheet_file=sx.value(n, "sheetfile", "") or props.get("Sheetfile", ""),
+    )
+
+
+def _pad(p: sx.Node, x0: float, y0: float, ang0: float) -> Pad:
+    lx, ly, ang = sx.xy(sx.child(p, "at"))
+    ax, ay = to_absolute(x0, y0, ang0, lx, ly)
+    size = sx.child(p, "size")
+    w, h = (float(size[1]), float(size[2])) if size else (0.0, 0.0)
+    net = sx.child(p, "net")
+    net_name = net[-1] if net is not None and len(net) > 1 else ""
+    layers = sx.child(p, "layers")
+    return Pad(number=p[1], net=net_name, x=ax, y=ay, width=w, height=h, angle=ang, shape=p[3] if len(p) > 3 else "",
+               kind=p[2] if len(p) > 2 else "", layers=tuple(layers[1:]) if layers else (),
+               pin_type=sx.value(p, "pintype", ""), function=sx.value(p, "pinfunction", ""),
+               rratio=float(sx.value(p, "roundrect_rratio", 0) or 0), chamfer=float(sx.value(p, "chamfer_ratio", 0) or 0),
+               corners=tuple(c for c in (sx.child(p, "chamfer") or [])[1:] if isinstance(c, str)))
+
+
+def _footprint_graphics(n: sx.Node, layers: set[str]) -> list[BaseGeometry]:
+    x0, y0, a0 = _origin(n)
+
+    def t(px: float, py: float) -> tuple[float, float]:
+        return to_absolute(x0, y0, a0, px, py)
+
+    out = []
+    for g in n[1:]:
+        if isinstance(g, list) and g and g[0].startswith("fp_") and g[0] != "fp_text":
+            out += _graphic_geometry(g, layers, t)
+    return out
+
+
+def _graphic_geometry(g: sx.Node, layers: str | set[str], t=lambda x, y: (x, y)) -> list[BaseGeometry]:
+    """fp_*/gr_* on the requested layers → LineString (open borders) or Polygon (rect, poly, circle)."""
+    layers = {layers} if isinstance(layers, str) else layers
+    if sx.value(g, "layer") not in layers:
+        return []
+    kind = g[0][3:]
+
+    def p(name):
+        h = sx.child(g, name)
+        return (float(h[1]), float(h[2])) if h else None
+
+    if kind == "line":
+        return [LineString([t(*p("start")), t(*p("end"))])]
+    if kind == "rect":
+        (xa, ya), (xb, yb) = p("start"), p("end")
+        return [Polygon([t(xa, ya), t(xb, ya), t(xb, yb), t(xa, yb)])]
+    if kind == "arc":
+        if sx.child(g, "mid") is not None:
+            pts = arc_points(p("start"), p("mid"), p("end"))
+        else:                                        # old format: (start = centre) (end) (angle)
+            (cx, cy), (ex, ey) = p("start"), p("end")
+            r, a = math.hypot(ex - cx, ey - cy), math.atan2(ey - cy, ex - cx)
+            sweep = math.radians(float(sx.value(g, "angle", 0)))
+            pts = [(cx + r * math.cos(a + sweep * i / N_ARC), cy + r * math.sin(a + sweep * i / N_ARC))
+                   for i in range(N_ARC + 1)]
+        return [LineString([t(*q) for q in pts])]
+    if kind == "circle":
+        (cx, cy), (ex, ey) = p("center"), p("end")
+        c = t(cx, cy)
+        return [Point(c).buffer(math.hypot(ex - cx, ey - cy), quad_segs=16)]
+    if kind == "poly":
+        pts_n = sx.child(g, "pts")
+        q = []
+        for e in (pts_n[1:] if pts_n else []):
+            if e[0] == "xy":
+                q.append(t(float(e[1]), float(e[2])))
+            elif e[0] == "arc":
+                a = [(float(sx.child(e, k)[1]), float(sx.child(e, k)[2])) for k in ("start", "mid", "end")]
+                q += [t(*r) for r in arc_points(*a)]
+        return [Polygon(q)] if len(q) >= 3 else []
+    return []
+
+
+def arc_points(a, b, c, n: int = N_ARC) -> list[tuple[float, float]]:
+    """Points of the arc from a to c through b."""
+    (ax, ay), (bx, by), (cx, cy) = a, b, c
+    d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if abs(d) < 1e-12:
+        return [a, c]
+    ux = ((ax**2 + ay**2) * (by - cy) + (bx**2 + by**2) * (cy - ay) + (cx**2 + cy**2) * (ay - by)) / d
+    uy = ((ax**2 + ay**2) * (cx - bx) + (bx**2 + by**2) * (ax - cx) + (cx**2 + cy**2) * (bx - ax)) / d
+    r = math.hypot(ax - ux, ay - uy)
+    t0, t1, tm = (math.atan2(q[1] - uy, q[0] - ux) for q in (a, c, b))
+    two_pi = 2 * math.pi
+    if (tm - t0) % two_pi <= (t1 - t0) % two_pi:
+        sweep = (t1 - t0) % two_pi
+    else:
+        sweep = -((t0 - t1) % two_pi)
+    return [(ux + r * math.cos(t0 + sweep * i / n), uy + r * math.sin(t0 + sweep * i / n)) for i in range(n + 1)]
+
+
+def _close(geoms: list[BaseGeometry]) -> BaseGeometry | None:
+    """Joins polygons and closes outlines made of lines and arcs."""
+    if not geoms:
+        return None
+    polys = [g for g in geoms if g.geom_type == "Polygon"]
+    lines = [g for g in geoms if g.geom_type == "LineString"]
+    if lines:
+        closed = list(polygonize(unary_union(lines)))
+        polys += closed if closed else [unary_union(lines).convex_hull]
+    return unary_union(polys) if polys else None
+
+
+JOIN_MM = 0.01          # Edge.Cuts ends that KiCad considers joined (seen on a real board: lines and arcs 1 µm apart)
+
+
+def _join_ends(lines: list[LineString], tol: float = JOIN_MM) -> list[LineString]:
+    """Snaps each end to the first one within `tol` (F5: otherwise `polygonize` does not close the ring)."""
+    reps: list[tuple[float, float]] = []
+
+    def snap(p):
+        for q in reps:
+            if abs(p[0] - q[0]) <= tol and abs(p[1] - q[1]) <= tol:
+                return q
+        reps.append(p)
+        return p
+
+    out = []
+    for g in lines:
+        c = list(g.coords)
+        c[0], c[-1] = snap(c[0]), snap(c[-1])
+        out.append(LineString(c))
+    return out
+
+
+def _outline(borders: list[BaseGeometry]) -> BaseGeometry | None:
+    if not borders:
+        return None
+    polys = [g for g in borders if g.geom_type == "Polygon"]
+    lines = [g for g in borders if g.geom_type == "LineString"]
+    if lines:
+        polys += list(polygonize(unary_union(_join_ends(lines))))
+    if not polys:
+        return None
+    largest = max(polys, key=lambda g: g.area)
+    exterior = largest
+    for g in polys:                                  # whatever falls inside the exterior is a cutout
+        if g is not largest and largest.contains(g.representative_point()):
+            exterior = exterior.difference(g)
+    return exterior
+
+
+# ------------------------------------------------------------------ net classes
+
+def _net_classes(pro: Path, nets: set[str]) -> dict[str, str]:
+    try:
+        ns = json.loads(pro.read_text(encoding="utf-8")).get("net_settings", {})
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    assign = ns.get("netclass_assignments") or {}
+    patterns = [(d.get("pattern", ""), d.get("netclass", "")) for d in ns.get("netclass_patterns") or []]
+    for r in nets:
+        if r in assign:
+            c = assign[r]
+            out[r] = c[0] if isinstance(c, list) and c else c
+            continue
+        for pat, cls in patterns:
+            if fnmatch.fnmatchcase(r, pat):
+                out[r] = cls
+                break
+    return out
+
+
+def _class_clearances(pro: Path) -> dict[str, float]:
+    """Copper clearance of each net class in the .kicad_pro (classes that do not set one inherit Default's)."""
+    try:
+        classes = json.loads(pro.read_text(encoding="utf-8")).get("net_settings", {}).get("classes") or []
+    except (OSError, ValueError):
+        return {}
+    out = {c["name"]: float(c["clearance"]) for c in classes
+           if isinstance(c, dict) and c.get("name") and isinstance(c.get("clearance"), (int, float))}
+    if "Default" in out:
+        for c in classes:
+            if isinstance(c, dict) and c.get("name") and c["name"] not in out:
+                out[c["name"]] = out["Default"]
+    return out

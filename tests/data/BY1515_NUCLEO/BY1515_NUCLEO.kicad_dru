@@ -1,0 +1,34 @@
+(version 1)
+
+# BY1515_NUCLEO (16-11-2026). Generado por docs/gen/reglas_by1515.py: no editar a mano.
+
+# 1) Barrera entre el lado aislado de los termopares (TC) y el resto: 3.6mm en todas las capas.
+(rule "barrera_tc"
+	(condition "(((A.NetName == '/GND_TC' || A.NetName == '/+5V_TC' || A.NetName == '/+3V3_TC' || A.NetName == '/FB_TC' || A.NetName == '/TC1_P' || A.NetName == '/TC1_N' || A.NetName == '/TC1_PI' || A.NetName == '/TC1_NI' || A.NetName == '/TC2_P' || A.NetName == '/TC2_N' || A.NetName == '/TC2_PI' || A.NetName == '/TC2_NI' || A.NetName == '/CS1_TC' || A.NetName == '/CS2_TC' || A.NetName == '/SCK_TC' || A.NetName == '/SDI_TC' || A.NetName == '/SDO_TC' || A.NetName == '/E_TC' || A.NetName == '/DRDY1' || A.NetName == '/DRDY2' || A.NetName == '/FLT1' || A.NetName == '/FLT2' || A.memberOfFootprint('U2') || A.memberOfFootprint('U4') || A.memberOfFootprint('U5')) && !(B.NetName == '/GND_TC' || B.NetName == '/+5V_TC' || B.NetName == '/+3V3_TC' || B.NetName == '/FB_TC' || B.NetName == '/TC1_P' || B.NetName == '/TC1_N' || B.NetName == '/TC1_PI' || B.NetName == '/TC1_NI' || B.NetName == '/TC2_P' || B.NetName == '/TC2_N' || B.NetName == '/TC2_PI' || B.NetName == '/TC2_NI' || B.NetName == '/CS1_TC' || B.NetName == '/CS2_TC' || B.NetName == '/SCK_TC' || B.NetName == '/SDI_TC' || B.NetName == '/SDO_TC' || B.NetName == '/E_TC' || B.NetName == '/DRDY1' || B.NetName == '/DRDY2' || B.NetName == '/FLT1' || B.NetName == '/FLT2' || B.memberOfFootprint('U2') || B.memberOfFootprint('U4') || B.memberOfFootprint('U5'))) || (!(A.NetName == '/GND_TC' || A.NetName == '/+5V_TC' || A.NetName == '/+3V3_TC' || A.NetName == '/FB_TC' || A.NetName == '/TC1_P' || A.NetName == '/TC1_N' || A.NetName == '/TC1_PI' || A.NetName == '/TC1_NI' || A.NetName == '/TC2_P' || A.NetName == '/TC2_N' || A.NetName == '/TC2_PI' || A.NetName == '/TC2_NI' || A.NetName == '/CS1_TC' || A.NetName == '/CS2_TC' || A.NetName == '/SCK_TC' || A.NetName == '/SDI_TC' || A.NetName == '/SDO_TC' || A.NetName == '/E_TC' || A.NetName == '/DRDY1' || A.NetName == '/DRDY2' || A.NetName == '/FLT1' || A.NetName == '/FLT2' || A.memberOfFootprint('U2') || A.memberOfFootprint('U4') || A.memberOfFootprint('U5')) && (B.NetName == '/GND_TC' || B.NetName == '/+5V_TC' || B.NetName == '/+3V3_TC' || B.NetName == '/FB_TC' || B.NetName == '/TC1_P' || B.NetName == '/TC1_N' || B.NetName == '/TC1_PI' || B.NetName == '/TC1_NI' || B.NetName == '/TC2_P' || B.NetName == '/TC2_N' || B.NetName == '/TC2_PI' || B.NetName == '/TC2_NI' || B.NetName == '/CS1_TC' || B.NetName == '/CS2_TC' || B.NetName == '/SCK_TC' || B.NetName == '/SDI_TC' || B.NetName == '/SDO_TC' || B.NetName == '/E_TC' || B.NetName == '/DRDY1' || B.NetName == '/DRDY2' || B.NetName == '/FLT1' || B.NetName == '/FLT2' || B.memberOfFootprint('U2') || B.memberOfFootprint('U4') || B.memberOfFootprint('U5')))) && !(A.memberOfFootprint('U3') && B.memberOfFootprint('U3')) && !(A.memberOfFootprint('U1') && B.intersectsCourtyard('U1')) && !(B.memberOfFootprint('U1') && A.intersectsCourtyard('U1'))")
+	(constraint clearance (min 3.6mm)))
+
+# 2) Barrera de la isla del BY1515 (J3 y patas 3–4 de U6) con todo lo demás.
+(rule "barrera_by"
+	(condition "(((A.NetName == '/BY_MICRO' || A.NetName == '/BY_R12') && !(B.NetName == '/BY_MICRO' || B.NetName == '/BY_R12')) || (!(A.NetName == '/BY_MICRO' || A.NetName == '/BY_R12') && (B.NetName == '/BY_MICRO' || B.NetName == '/BY_R12'))) && !(A.memberOfFootprint('U6') && B.memberOfFootprint('U6'))")
+	(constraint clearance (min 3.6mm)))
+
+# 3) Paso fino: entre patas del HVSSOP-8 de U2 quedan 0,15 mm frente a los 0,16 de la placa. Sólo pad con pad de U2.
+(rule "patas_mismo_ci"
+	(condition "A.Type == 'Pad' && B.Type == 'Pad' && A.memberOfFootprint('U2') && B.memberOfFootprint('U2')")
+	(constraint clearance (min 0.15mm)))
+
+# 4) Pad expuesto del TLV767 (U2): unido al relleno sin alivio (si no, «starved_thermal»; también disipa mejor).
+(rule "ep_tlv_solido"
+	(condition "A.Type == 'Pad' && A.Pad_Number == '9' && A.memberOfFootprint('U2')")
+	(constraint zone_connection solid))
+
+# 5) Patas de GND de los zócalos: pueden quedar con un solo radio en una capa si pasan pistas al lado. Y la pata 3 de U1
+#    (GND_TC): está en el borde de la zona TC, que no puede acercarse a la pata 2 (+5V), y sólo le cabe un radio.
+(rule "tht_un_radio"
+	(condition "A.Type == 'Pad' && (A.memberOfFootprint('J1') || A.memberOfFootprint('J2') || A.memberOfFootprint('U1'))")
+	(constraint min_resolved_spokes 1))
+
+# 6) Pads SMD pequeños unidos al relleno: basta un radio del alivio térmico (las patas vecinas tapan los demás).
+(rule "termico_un_radio"
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'SMD'")
+	(constraint min_resolved_spokes 1))

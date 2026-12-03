@@ -1,0 +1,83 @@
+"""MCP server: tools, output next to the board (placement/) and start over stdio the way an MCP client launches it.
+`apply` against KiCad is tested in test_apply.py (Docker); here only that a missing proposal fails with a clear message.
+"""
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import anyio
+import pytest
+from mcp import Client, StdioServerParameters
+
+from kicad_placement.apply import read_moves
+from kicad_placement.mcp_server import server
+from boards import BY1515, BY1515_RULES
+
+
+def _call(server_or_params, name: str, args: dict):
+    async def f():
+        async with Client(server_or_params) as c:
+            return await c.call_tool(name, args)
+    return anyio.run(f)
+
+
+def _data(res) -> dict:
+    assert not res.is_error, res.content
+    return res.structured_content if res.structured_content is not None else json.loads(res.content[0].text)
+
+
+def test_tools():
+    async def f():
+        async with Client(server) as c:
+            return (await c.list_tools()).tools
+    tools = {t.name: t for t in anyio.run(f)}
+    assert set(tools) == {"measure", "orient", "place", "apply"}
+    assert tools["apply"].annotations.destructive_hint is True        # the only one that touches anything: KiCad
+    assert all(tools[n].annotations.destructive_hint is False for n in ("measure", "orient", "place"))
+    assert tools["apply"].input_schema["required"] == ["board", "proposal"]
+
+
+@pytest.mark.skipif(not BY1515.exists() or not BY1515_RULES.exists(), reason="missing the BY1515 board or its rules")
+def test_measure_and_place_next_to_the_board(tmp_path):
+    for ext in (".kicad_pcb", ".kicad_pro", ".kicad_dru"):
+        shutil.copy(BY1515.with_suffix(ext), tmp_path / f"BY1515_NUCLEO{ext}")
+    (tmp_path / "placement").mkdir()
+    shutil.copy(BY1515_RULES, tmp_path / "placement" / "BY1515_NUCLEO.rules.json")
+    board = str(tmp_path / "BY1515_NUCLEO.kicad_pcb")
+
+    m = _data(_call(server, "measure", {"board": board}))
+    assert m["rules"].endswith("BY1515_NUCLEO.rules.json")          # the rules are found on their own
+    assert [a.split(":")[0] for a in m["warnings"]] == ["routed board"]   # the .kicad_dru is covered (barrera_tc)
+    assert not any(p.startswith("barrier") for p in m["problems"])  # the hand placement complies with the barrier
+    assert Path(m["json"]).is_file() and Path(m["png"]).is_file()
+    assert Path(m["png"]).parent == tmp_path / "placement"
+
+    r = _data(_call(server, "place", {"board": board, "movable": "R14, C4,C3,R13,C20"}))
+    assert len(r["changed"]) + len(r["unchanged"]) + len(r["no_room"]) == 5
+    assert not any(p.startswith("barrier") for p in r["problems"])
+    moves = read_moves(json.loads(Path(r["proposal"]).read_text(encoding="utf-8")))
+    assert sorted(x.ref for x in moves) == sorted([c.split()[0] for c in r["changed"]] + r["unchanged"])
+    assert all("←" in c for c in r["changed"])                     # how much each one moves
+    assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == [
+        "BY1515_NUCLEO.kicad_dru", "BY1515_NUCLEO.kicad_pcb", "BY1515_NUCLEO.kicad_pro"]   # the board, untouched
+
+
+def test_clear_errors(tmp_path):
+    res = _call(server, "measure", {"board": str(tmp_path / "missing.kicad_pcb")})
+    assert res.is_error and "does not exist" in res.content[0].text
+    res = _call(server, "measure", {"board": str(tmp_path / "board.kicad_sch")})
+    assert res.is_error and ".kicad_pcb" in res.content[0].text
+    if BY1515.exists():
+        res = _call(server, "apply", {"board": str(BY1515), "proposal": str(tmp_path / "none.json")})
+        assert res.is_error and "the proposal" in res.content[0].text and "does not exist" in res.content[0].text
+
+
+def test_start_over_stdio():
+    """The way an MCP client launches it: a separate process, `python -m kicad_placement.mcp_server`."""
+    params = StdioServerParameters(command=sys.executable, args=["-I", "-X", "utf8", "-m", "kicad_placement.mcp_server"])
+
+    async def f():
+        async with Client(params) as c:
+            return [t.name for t in (await c.list_tools()).tools]
+    assert sorted(anyio.run(f)) == ["apply", "measure", "orient", "place"]

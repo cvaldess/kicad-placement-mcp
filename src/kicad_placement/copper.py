@@ -1,0 +1,348 @@
+"""Copper already on the board (vias and tracks): an obstacle for pads, not for courtyards.
+
+Criterion taken from finished boards (8 with a clean DRC):
+- Via or track of another net: the pad ≥ the DRC clearance, the larger of both nets' classes (.kicad_pro). On those 8
+  boards no pad is closer (minimum margin 0.000). Vias used to be a fixed 0.1: it came from measuring roundrects as
+  boxes (F6); with that, the placer left a resistor 0.10 mm from a via of a clock net (which asks for 0.2).
+- Track of another net (F25): the placer put pads on top of tracks of SPI, a parallel bus, +3V3… (shorts). It counts
+  on the pad's copper layers (its side's if SMD; all if through-hole).
+- Via of the same net: it may touch the pad (seen at 0.005–0.06 mm on finished boards), not step on it. In `measure`, a
+  via entirely inside a pad of its net is an intentional via-in-pad (thermal) and is not flagged; the placer does not
+  create it. Track of the same net: it is a connection, not in the way.
+- Vias may sit under the courtyard (25 on BY1515, about 200 on a larger board): only pads count.
+To place or rotate a part, its own routing does not count (`Track.owners`, `Via.owners`): it is redone when the part
+moves (C8 of BY1515 could not be rotated because of its own GND_TC via). Its routing is what leaves its pads along tracks
+of its net up to the first junction (three or more pieces) or another part's pad, with the vias on the way or touching
+the pad. The rest of its nets does count: the +3V3 trunk under a capacitor's GND pad is a short. Loose vias (ground
+stitching, no track) always count: they survive a new routing. It is computed on reading, with the file's positions,
+and `measure` uses the same, so as not to flag in a proposal what the new routing undoes.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+
+import numpy as np
+import shapely
+from shapely.geometry import Point
+from shapely.ops import nearest_points
+
+from .model import Footprint, Pad, Board
+
+AREA_MIN = 1e-4         # mm²: less is touching, not stepping on
+TOL_MM = 1e-3           # the same distance tolerance in `measure` and when placing (a resistor 0.0999 mm from a via)
+
+
+def _on_layer(p: Pad, layer: str | None) -> bool:
+    if layer is None:                                         # via: every layer
+        return True
+    return layer in p.layers or "*.Cu" in p.layers or (layer in ("F.Cu", "B.Cu") and "F&B.Cu" in p.layers)
+
+
+def _key(x: float, y: float) -> tuple[float, float]:
+    return round(x, 3), round(y, 3)
+
+
+QUAD_VIA = 8                                    # via sides: 4 × QUAD_VIA, with the vertices on its circle
+_R_INT = np.cos(np.pi / (4 * QUAD_VIA)) - 1e-9   # radius of the inscribed circle (erring low, with a rounding margin)
+_R_EXT = 1 + 1e-9
+
+
+def _dist_seg_box(s: np.ndarray, x0, y0, x1, y1) -> np.ndarray:
+    """Distance from each segment s[k] = (ax, ay, bx, by) to box k (0 if they intersect): the smallest of those from its
+    ends to the box and from the box corners to the segment; they intersect if no axis (x, y or the normal) separates
+    them."""
+    ax, ay, bx, by = s[:, 0], s[:, 1], s[:, 2], s[:, 3]
+    zero = np.zeros(len(s))
+
+    def to_box(px, py):
+        return np.hypot(np.maximum.reduce([x0 - px, px - x1, zero]), np.maximum.reduce([y0 - py, py - y1, zero]))
+
+    d = np.minimum(to_box(ax, ay), to_box(bx, by))
+    ux, uy = bx - ax, by - ay
+    l2 = ux * ux + uy * uy
+    l2 = np.where(l2 > 0, l2, 1.0)
+    normal = []
+    for cx, cy in ((x0, y0), (x0, y1), (x1, y0), (x1, y1)):
+        t = np.clip(((cx - ax) * ux + (cy - ay) * uy) / l2, 0.0, 1.0)
+        d = np.minimum(d, np.hypot(ax + t * ux - cx, ay + t * uy - cy))
+        normal.append(ux * cy - uy * cx)
+    c = ux * ay - uy * ax
+    crosses = ((np.minimum(ax, bx) <= x1) & (np.maximum(ax, bx) >= x0) & (np.minimum(ay, by) <= y1)
+               & (np.maximum(ay, by) >= y0) & (np.minimum.reduce(normal) <= c) & (c <= np.maximum.reduce(normal)))
+    return np.where(crosses, 0.0, d)
+
+
+def _cross(p: Pad) -> list[tuple[float, float, float, float]]:
+    """Rectangles inside the pad (the box minus the rounded or chamfered corners): the distance to them bounds the
+    distance to the pad from above, as the box bounds it from below. Empty if it cannot be guaranteed (rotated pad,
+    not convex…)."""
+    g = p.polygon()
+    x0, y0, x1, y1 = g.bounds
+    m = min(p.width, p.height)
+    r = {"roundrect": min(p.rratio * m, m / 2), "oval": m / 2, "chamfered_rect": p.chamfer * m}.get(p.shape, 0.0)
+    if p.shape == "circle":
+        return []
+    e = 1e-9
+    cross = list({(x0 + e, y0 + r + e, x1 - e, y1 - r - e), (x0 + r + e, y0 + e, x1 - r - e, y1 - e)})
+    cross = [c for c in cross if c[0] <= c[2] and c[1] <= c[3]]
+    corners = shapely.points([(a, b) for c in cross for a in (c[0], c[2]) for b in (c[1], c[3])])
+    if not cross or g.convex_hull.area - g.area > 1e-9 or not shapely.covers(g, corners).all():
+        return []
+    return cross
+
+
+def mark_own_routing(board: Board) -> None:
+    """Fills `Track.owners` and `Via.owners` with the parts whose routing each track piece or via is (see the module
+    docstring). Once per board: derived boards (`replace`) share tracks and vias, and with them the marks."""
+    if board.routing_marked:
+        return
+    board.routing_marked = True
+    if not board.tracks and not board.vias:
+        return
+    pads = [(h.ref, p, p.polygon()) for h in board.footprints for p in h.pads if p.copper and p.net]
+    pad_tree = shapely.STRtree([g for _, _, g in pads])
+    at_node: dict[tuple, list[int]] = defaultdict(list)       # (net, x, y) → track pieces ending there
+    for i, t in enumerate(board.tracks):
+        for k in {_key(t.x0, t.y0), _key(t.x1, t.y1)}:
+            at_node[(t.net, *k)].append(i)
+    via_at: dict[tuple, list[int]] = defaultdict(list)
+    for j, v in enumerate(board.vias):
+        if not v.loose:
+            via_at[(v.net, *_key(v.x, v.y))].append(j)
+    owners_t: dict[int, set[str]] = defaultdict(set)
+    owners_v: dict[int, set[str]] = defaultdict(set)
+    lines = [t.line() for t in board.tracks]
+    tree_t = shapely.STRtree(lines) if lines else None
+    discs = [Point(v.x, v.y).buffer(v.diameter / 2, quad_segs=8) for v in board.vias]
+    tree_v = shapely.STRtree(discs) if discs else None
+    max_width = max((t.width for t in board.tracks), default=0.0)
+
+    def on_other_pad(net: str, x: float, y: float, own) -> bool:
+        pt = Point(x, y)
+        return any(pads[k][1].net == net and pads[k][1] is not own
+                   for k in pad_tree.query(pt, predicate="intersects"))
+
+    for ref, p, g in pads:
+        start = []
+        if tree_t is not None:
+            for i in tree_t.query(g, predicate="dwithin", distance=max_width / 2 + 1e-6):
+                t = board.tracks[i]
+                if t.net == p.net and _on_layer(p, t.layer) and any(
+                        g.distance(Point(x, y)) <= t.width / 2 + 1e-6 for x, y in ((t.x0, t.y0), (t.x1, t.y1))):
+                    start.append(int(i))
+        if tree_v is not None:
+            for j in tree_v.query(g, predicate="intersects"):
+                if board.vias[j].net == p.net and not board.vias[j].loose:
+                    owners_v[int(j)].add(ref)
+        seen, stack = set(start), list(start)
+        while stack:
+            i = stack.pop()
+            owners_t[i].add(ref)
+            t = board.tracks[i]
+            for x, y in ((t.x0, t.y0), (t.x1, t.y1)):
+                k = (t.net, *_key(x, y))
+                for j in via_at.get(k, ()):
+                    owners_v[j].add(ref)
+                if g.distance(Point(x, y)) > t.width / 2 + 1e-6:          # outside its pad: does the path go on?
+                    if len(at_node[k]) >= 3 or on_other_pad(t.net, x, y, p):
+                        continue
+                for n in at_node[k]:
+                    if n not in seen:
+                        seen.add(n)
+                        stack.append(n)
+    for i, refs in owners_t.items():
+        board.tracks[i].owners = frozenset(refs)
+    for j, refs in owners_v.items():
+        board.vias[j].owners = frozenset(refs)
+
+
+class BoardCopper:
+    """The board's vias and tracks as an obstacle for pads. For placing, each pad box is compared only with what is
+    near (tree), without unions (with 408 vias and one union per combination of nets, a large board went from ~2 to
+    almost 4 min)."""
+
+    def __init__(self, board: Board):
+        mark_own_routing(board)
+        self.board = board
+        vias, tracks = board.vias, board.tracks
+        self.geom = ([Point(v.x, v.y).buffer(v.diameter / 2, quad_segs=QUAD_VIA) for v in vias]
+                     + [t.line() for t in tracks])
+        self.n_vias = len(vias)
+        self._geom_arr = np.array(self.geom, dtype=object)
+        self._half = np.array([0.0] * len(vias) + [t.width / 2 for t in tracks])
+        self._net = np.array([v.net for v in vias] + [t.net for t in tracks], dtype=object)
+        self._layer = [None] * len(vias) + [t.layer for t in tracks]
+        self._is_via = np.arange(len(self.geom)) < len(vias)
+        self._loose = np.array([v.loose for v in vias] + [False] * len(tracks), dtype=bool)
+        self._owners = [v.owners for v in vias] + [t.owners for t in tracks]
+        self._clr = np.array([board.clearance(r) for r in self._net]) if len(self.geom) else np.zeros(0)
+        clr_max = max([*board.clearances.values(), board.clearance("")])
+        self.reach = float(self._half.max(initial=0.0)) + clr_max      # nothing farther away can clash
+        self._tree = shapely.STRtree(self.geom) if self.geom else None
+        # for the placer: boxes of each obstacle grown by its half width and its clearance; the pad's box is grown by
+        # its net's. If they clash (closer than the larger of both clearances), the boxes intersect. Boxes only: with
+        # `dwithin` on the tree, the query took 123 of the 290 s of placing a large board (cProfile)
+        if self.geom:
+            b = shapely.bounds(self._geom_arr)
+            s = self._half + self._clr
+            self._boxes = np.column_stack([b[:, 0] - s, b[:, 1] - s, b[:, 2] + s, b[:, 3] + s])
+            self._box_tree = shapely.STRtree(shapely.box(*self._boxes.T))
+        # vias and straight track pieces as segments (the via, of length 0) to bound without shapely: the copper lies
+        # between the segment grown by r_int and by r_ext (for the track, its half width; for the via, its circles)
+        rec = [t.mid is None for t in tracks]
+        self._seg = np.array([(v.x, v.y, v.x, v.y) for v in vias]
+                             + [(t.x0, t.y0, t.x1, t.y1) if r else (np.nan,) * 4 for t, r in zip(tracks, rec)],
+                             dtype=float).reshape(-1, 4)
+        self._analytic = np.array([True] * len(vias) + rec, dtype=bool)
+        self._r_ext = np.array([v.diameter / 2 * _R_EXT for v in vias] + [t.width / 2 for t in tracks])
+        self._r_int = np.array([v.diameter / 2 * _R_INT for v in vias] + [t.width / 2 for t in tracks])
+        self._counted: dict[str, np.ndarray] = {}
+        self._layers: dict[tuple, np.ndarray] = {}
+        self._copper: dict[int, object] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self.geom)
+
+    def _counted_for(self, ref: str) -> np.ndarray:
+        """What counts for part `ref`: everything but its own routing (loose vias, always)."""
+        if ref not in self._counted:
+            self._counted[ref] = self._loose | np.array([ref not in d for d in self._owners], dtype=bool)
+        return self._counted[ref]
+
+    def _on_layers(self, p: Pad) -> np.ndarray:
+        if p.layers not in self._layers:
+            self._layers[p.layers] = np.array([_on_layer(p, c) for c in self._layer], dtype=bool)
+        return self._layers[p.layers]
+
+    def _hits(self, p: Pad, j: np.ndarray, d: np.ndarray) -> np.ndarray:
+        """With `d` = copper-to-copper distance: a via of its net, if it touches or steps on it; anything of another
+        net, closer than the clearance (the larger of both classes); a track of its net, never."""
+        same = (self._net[j] == p.net) if p.net else np.zeros(len(j), dtype=bool)
+        req = np.maximum(self._clr[j], self.board.clearance(p.net))
+        return np.where(same, self._is_via[j] & (d <= 0), d < req - TOL_MM)
+
+    def free_at(self, hr: Footprint, ref: str, X: np.ndarray, Y: np.ndarray) -> np.ndarray:
+        """The placer's filter: at which positions (X, Y) of part `ref` (`hr`, at the origin) no pad clashes with
+        anything that counts. One tree query for the whole part (the box of its pads grown by the largest clearance);
+        then, pad by pad, the pairs whose grown boxes touch, as if querying pad by pad."""
+        out = np.ones(len(X), dtype=bool)
+        pads = [(p, p.polygon().bounds, self.board.clearance(p.net)) for p in hr.pads if p.copper]
+        if self._tree is None or not len(X) or not pads:
+            return out
+        ux0, uy0 = min(b[0] - h for _, b, h in pads), min(b[1] - h for _, b, h in pads)
+        ux1, uy1 = max(b[2] + h for _, b, h in pads), max(b[3] + h for _, b, h in pads)
+        i, j = self._box_tree.query(shapely.box(X + ux0, Y + uy0, X + ux1, Y + uy1))
+        k = self._counted_for(ref)[j]
+        i, j = i[k], j[k]
+        xi, yi, c = X[i], Y[i], self._boxes[j]
+        for p, (px0, py0, px1, py1), hp in pads:
+            k = (out[i] & self._on_layers(p)[j] & (xi + px0 - hp <= c[:, 2]) & (xi + px1 + hp >= c[:, 0])
+                 & (yi + py0 - hp <= c[:, 3]) & (yi + py1 + hp >= c[:, 1]))
+            if p.net:
+                k &= self._is_via[j] | (self._net[j] != p.net)             # a track of its net never clashes
+            if k.any():
+                out[i[k][self._collide(p, j[k], xi[k], yi[k])]] = False
+        return out
+
+    def _collide(self, p: Pad, j: np.ndarray, xi: np.ndarray, yi: np.ndarray) -> np.ndarray:
+        """Whether pad `p`, with the part at (xi, yi), clashes with obstacle j, pair by pair. The pad's box eats the
+        clearance at the corners of a roundrect (C19 of BY1515 lost its site): doubtful pairs go with the real pad. To
+        avoid measuring each pair with shapely (on a large board, 3 million; 1.9 with the boxes clashing), the distance
+        is bounded in numpy between the one to the pad's box (which contains it) and the one to its cross (which lies
+        inside), with vias and straight tracks as segments; with shapely, only what falls between both bounds."""
+        g = p.polygon()
+        px0, py0, px1, py1 = g.bounds
+        lower = np.empty(len(j))                                             # bounds of the copper-to-copper distance
+        upper = np.full(len(j), np.inf)
+        a = np.flatnonzero(self._analytic[j])
+        if len(a):
+            s, xa, ya = self._seg[j[a]], xi[a], yi[a]
+            lower[a] = _dist_seg_box(s, xa + px0, ya + py0, xa + px1, ya + py1) - self._r_ext[j[a]]
+            for cx0, cy0, cx1, cy1 in _cross(p):
+                upper[a] = np.minimum(upper[a], _dist_seg_box(s, xa + cx0, ya + cy0, xa + cx1, ya + cy1)
+                                      - self._r_int[j[a]])
+        o = np.flatnonzero(~self._analytic[j])                               # arcs: with shapely and the box
+        if len(o):
+            boxes = shapely.box(xi[o] + px0, yi[o] + py0, xi[o] + px1, yi[o] + py1)
+            lower[o] = shapely.distance(self._geom_arr[j[o]], boxes) - self._half[j[o]]
+        ch = self._hits(p, j, upper)                                         # clashes for sure
+        m = np.flatnonzero(~ch & self._hits(p, j, lower))                    # may clash: with the real pad
+        if len(m):
+            n = shapely.get_num_coordinates(g)
+            shift = np.repeat(np.column_stack([xi[m], yi[m]]), n, axis=0)
+            pads = shapely.transform(np.full(len(m), g, dtype=object), lambda c: c + shift)
+            ch[m] = self._hits(p, j[m], shapely.distance(self._geom_arr[j[m]], pads) - self._half[j[m]])
+        return ch
+
+    def _copper_of(self, j: int):
+        if j not in self._copper:
+            self._copper[j] = self.geom[j] if j < self.n_vias else self.geom[j].buffer(self._half[j], quad_segs=8)
+        return self._copper[j]
+
+    def clashes(self, h: Footprint):
+        """(pad, index, copper-to-copper distance) of what clashes with the pads of `h`, without its own routing (the
+        placer and `measure` say the same)."""
+        if self._tree is None:
+            return
+        counted = self._counted_for(h.ref)
+        for p in h.pads:
+            if not p.copper:
+                continue
+            g = p.polygon()
+            j = np.array([x for x in self._tree.query(g, predicate="dwithin", distance=self.reach)
+                          if counted[x] and self._on_layers(p)[x]], dtype=int)
+            if not len(j):
+                continue
+            d = shapely.distance(self._geom_arr[j], g) - self._half[j]
+            for jj, dd, ch in zip(j, d, self._hits(p, j, d)):
+                if ch:
+                    yield p, int(jj), float(dd)
+
+    def intrusion(self, h: Footprint) -> float:
+        """mm² of the pads of `h` over the copper that counts, or inside its clearance (0 if they only touch their
+        net)."""
+        total = 0.0
+        for p, j, _ in self.clashes(h):
+            g = p.polygon()
+            if p.net and self._net[j] == p.net:                                 # via of its net: what steps on it
+                total += g.intersection(self._copper_of(j)).area
+            else:
+                req = max(self._clr[j], self.board.clearance(p.net))
+                total += max(g.intersection(self._copper_of(j).buffer(req, quad_segs=8)).area, 10 * AREA_MIN)
+        return total
+
+
+def foreign_copper(board: Board, footprints: list[Footprint] | None = None) -> tuple[list[dict], list[dict]]:
+    """For `measure`: (pads stepping on a via of their net or closer than the clearance to one of another net,
+    pads closer than the clearance to a track of another net)."""
+    cp = BoardCopper(board)
+    vias, tracks = [], {}
+    if not cp:
+        return vias, []
+    for h in footprints if footprints is not None else board.footprints:
+        for p, j, d in cp.clashes(h):
+            if j < cp.n_vias:
+                v = board.vias[j]
+                if p.net and v.net == p.net:
+                    g = p.polygon()
+                    if g.intersection(cp.geom[j]).area <= AREA_MIN or g.contains(cp.geom[j]):
+                        continue                                     # it touches it, or intentional via-in-pad
+                    d = 0.0
+                vias.append({"ref": h.ref, "pad": p.number, "net": p.net, "via_net": v.net,
+                             "mm": round(max(d, 0.0), 3), "x": v.x, "y": v.y})
+            else:
+                t = board.tracks[j - cp.n_vias]
+                key = (h.ref, p.number, t.net, t.layer)                # one pad and one net: the nearest piece
+                if key not in tracks or d < tracks[key]["mm"]:
+                    x, y = nearest_points(cp.geom[j], p.polygon())[0].coords[0]
+                    tracks[key] = {"ref": h.ref, "pad": p.number, "net": p.net, "track_net": t.net, "layer": t.layer,
+                                   "mm": round(d, 3), "x": round(x, 3), "y": round(y, 3)}
+    return vias, list(tracks.values())
+
+
+def pads_on_vias(board: Board, footprints: list[Footprint] | None = None) -> list[dict]:
+    return foreign_copper(board, footprints)[0]
+
+
+def pads_on_tracks(board: Board, footprints: list[Footprint] | None = None) -> list[dict]:
+    return foreign_copper(board, footprints)[1]

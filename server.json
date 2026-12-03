@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.cvaldess/kicad-placement-mcp",
+  "title": "KiCad placement",
+  "description": "Places and orients the passives of a KiCad board around your anchors, then applies it in KiCad.",
+  "repository": {
+    "url": "https://github.com/cvaldess/kicad-placement-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0a1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "kicad-placement-mcp",
+      "version": "0.1.0a1",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/cvaldess/kicad-placement-mcp:0.1.0a1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

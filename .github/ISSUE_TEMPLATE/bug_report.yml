@@ -1,0 +1,40 @@
+name: Bug report
+description: A crash, an error message, a wrong measurement, or apply reporting ok false.
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`pip show kicad-placement-mcp`, KiCad version, operating system, Python version"
+    validations:
+      required: true
+  - type: textarea
+    id: call
+    attributes:
+      label: What you ran
+      description: Tool and options, or the command line.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened
+      description: The error or traceback, or the part of the JSON report that is wrong.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Files
+      description: The board files or a minimal board that reproduces it, if you can share them.
+    validations:
+      required: false
