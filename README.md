@@ -7,17 +7,36 @@ Component placement for KiCad boards, as an MCP server for Claude (or any MCP cl
 You and the assistant decide the structure of the board: zones, anchors (connectors, ICs, anything you place by hand)
 and the design intent that the netlist does not show. The tool does the tedious, error-prone part deterministically:
 
-- **measure** a placement: overlaps, copper too close to the edge, pads on vias or tracks of other nets, parts in
+- `measure` a placement: overlaps, copper too close to the edge, pads on vias or tracks of other nets, parts in
   keepout areas, decoupling capacitors whose own pad blocks the route to their pin, IC power pins without a
   decoupling capacitor, isolation barriers, your constraints, and wire length (HPWL);
-- **place** the 2-pad passives (R, C, L, D, LED, ferrite beads, fuses) around the anchors, or, in *conservative* mode,
+- `place` the 2-pad passives (R, C, L, D, LED, ferrite beads, fuses) around the anchors, or, in *conservative* mode,
   fix only what is wrong in a placement done by hand;
-- **orient** the passives (90° steps) so that their pads face their nets and do not block the routes;
-- **apply** the proposal to the board open in KiCad, through the official IPC API, in one undoable commit.
+- `orient` the passives (90° steps) so that their pads face their nets and do not block the routes;
+- `apply` the proposal to the board open in KiCad, through the official IPC API, in one undoable commit.
 
 It never edits a `.kicad_pcb` file: it reads it with its own parser and writes only through KiCad.
 
-> **Status: alpha (0.1.0a1).** It has been used on about ten real boards, two of them public (in
+| BY1515_NUCLEO as it was routed (`measure`) | The same board after `place` |
+|---|---|
+| [![BY1515_NUCLEO as routed, drawn by measure](docs/images/by1515-as-routed.png)](docs/images/by1515-as-routed.png) | [![BY1515_NUCLEO after place](docs/images/by1515-place.png)](docs/images/by1515-place.png) |
+
+BY1515_NUCLEO is one of the two public test boards in [tests/data](tests/data). Left: the board as it was routed.
+Right: what `place` proposes when its 47 two-pad passives are placed again around the same anchors, with the board's
+[rules file](tests/data/BY1515_NUCLEO/placement/BY1515_NUCLEO.rules.json). Both images are the PNGs the tool writes,
+unedited. Red pads are power, grey ground, yellow signal; thin lines are the signal ratsnest; the magenta ring marks
+C8, whose own pad blocks the route to the pin it decouples (U3:16). From the tool's summary: blocked decoupling 1 → 0,
+missed `near` rules 2 → 0 (C19 next to D3, R11 next to Q4), signal tree 476 → 489 mm (3 % longer). The board is
+routed, so `place` warns that the proposal would leave tracks unconnected and `apply` would refuse it: this only
+compares placements. Made with 0.1.0a1:
+
+```
+cd tests/data/BY1515_NUCLEO
+kicad-placement measure BY1515_NUCLEO.kicad_pcb --rules placement/BY1515_NUCLEO.rules.json --png by1515-as-routed.png
+kicad-placement place   BY1515_NUCLEO.kicad_pcb --rules placement/BY1515_NUCLEO.rules.json --png by1515-place.png
+```
+
+> Status: alpha (0.1.0a1). It has been used on about ten real boards, two of them public (in
 > [tests/data](tests/data)). Expect wrong placements: please [report them](#reporting-a-failure). Read the
 > [limitations](#limitations) before trusting a proposal, and always review the result and run DRC before routing.
 
@@ -92,7 +111,7 @@ what is wrong in my placement without moving the rest"* (conservative), *"apply 
 
 Every call writes its result next to the board, in `placement/`: `<board>.measure.json`, `<board>.place.json`,
 `<board>.orient.json` and a `.png` view of each (overwritten each time). The JSON of `place` says, for each part, where
-it was, where it goes, how far it moves and **why** (*"decoupling of U3:16"*, *"next to the control pin Q2:1"*,
+it was, where it goes, how far it moves and why (*"decoupling of U3:16"*, *"next to the control pin Q2:1"*,
 *"stays: already complies where it is"*…), plus a before/after summary.
 
 Before applying, `apply` checks that the open board matches the file that was measured, part by part; afterwards it
@@ -175,6 +194,27 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
 - A full placement of a 150-part board takes a few minutes.
 
 See [DESIGN.md](DESIGN.md) for how it works and why.
+
+## How it's built
+
+I develop this tool with Claude Code, Anthropic's AI coding assistant. That is why the repository has a
+[CLAUDE.md](CLAUDE.md): it is the file Claude Code reads at the start of every session, with the project rules (no
+`import pcbnew`, never write a `.kicad_pcb`, never relax a tolerance to make a test pass). I review every change before
+it goes in.
+
+The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
+would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
+failure, F1 to F27 in [DESIGN.md](DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+on the private board where it appeared, or on a small board built inside the test that reproduces it.
+
+- 66 tests in [tests/](tests), run by CI on Linux and Windows with Python 3.12, 3.13 and 3.14.
+- 21 more on private boards, which I run on my machine and cannot publish.
+- `apply` is tested against a real KiCad: [tests/test_apply.py](tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
+  nightly) without a GUI in Docker, applies moves and rotations through the IPC API, saves the board and reads it back
+  pad by pad. CI skips these tests because it does not build the image; I run them locally.
+
+English is not my first language. The tool and its documentation were first written in Spanish; the English version
+was written with Claude and reviewed by me. If a sentence is unclear, please say so in an issue.
 
 ## Reporting a failure
 
