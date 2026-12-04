@@ -19,11 +19,11 @@ It never edits a `.kicad_pcb` file: it reads it with its own parser and writes o
 
 | BY1515_NUCLEO as it was routed (`measure`) | The same board after `place` |
 |---|---|
-| [![BY1515_NUCLEO as routed, drawn by measure](docs/images/by1515-as-routed.png)](docs/images/by1515-as-routed.png) | [![BY1515_NUCLEO after place](docs/images/by1515-place.png)](docs/images/by1515-place.png) |
+| [![BY1515_NUCLEO as routed, drawn by measure](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/by1515-as-routed.png)](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/by1515-as-routed.png) | [![BY1515_NUCLEO after place](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/by1515-place.png)](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/by1515-place.png) |
 
-BY1515_NUCLEO is one of the two public test boards in [tests/data](tests/data). Left: the board as it was routed.
+BY1515_NUCLEO is one of the two public test boards in [tests/data](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests/data). Left: the board as it was routed.
 Right: what `place` proposes when its 47 two-pad passives are placed again around the same anchors, with the board's
-[rules file](tests/data/BY1515_NUCLEO/placement/BY1515_NUCLEO.rules.json). Both images are the PNGs the tool writes,
+[rules file](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/data/BY1515_NUCLEO/placement/BY1515_NUCLEO.rules.json). Both images are the PNGs the tool writes,
 unedited. Red pads are power, grey ground, yellow signal; thin lines are the signal ratsnest; the magenta ring marks
 C8, whose own pad blocks the route to the pin it decouples (U3:16). From the tool's summary: blocked decoupling 1 → 0,
 missed `near` rules 2 → 0 (C19 next to D3, R11 next to Q4), signal tree 476 → 489 mm (3 % longer). The board is
@@ -37,7 +37,7 @@ kicad-placement place   BY1515_NUCLEO.kicad_pcb --rules placement/BY1515_NUCLEO.
 ```
 
 > Status: alpha (0.1.0a1). It has been used on about ten real boards, two of them public (in
-> [tests/data](tests/data)). Expect wrong placements: please [report them](#reporting-a-failure). Read the
+> [tests/data](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests/data)). Expect wrong placements: please [report them](#reporting-a-failure). Read the
 > [limitations](#limitations) before trusting a proposal, and always review the result and run DRC before routing.
 
 ## Install
@@ -193,23 +193,23 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
 - No RF awareness.
 - A full placement of a 150-part board takes a few minutes.
 
-See [DESIGN.md](DESIGN.md) for how it works and why.
+See [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md) for how it works and why.
 
 ## How it's built
 
 I develop this tool with Claude Code, Anthropic's AI coding assistant. That is why the repository has a
-[CLAUDE.md](CLAUDE.md): it is the file Claude Code reads at the start of every session, with the project rules (no
+[CLAUDE.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/CLAUDE.md): it is the file Claude Code reads at the start of every session, with the project rules (no
 `import pcbnew`, never write a `.kicad_pcb`, never relax a tolerance to make a test pass). I review every change before
 it goes in.
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F27 in [DESIGN.md](DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F27 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 66 tests in [tests/](tests), run by CI on Linux and Windows with Python 3.12, 3.13 and 3.14.
+- 66 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests), run by CI on Linux and Windows with Python 3.12, 3.13 and 3.14.
 - 21 more on private boards, which I run on my machine and cannot publish.
-- `apply` is tested against a real KiCad: [tests/test_apply.py](tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
+- `apply` is tested against a real KiCad: [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
   nightly) without a GUI in Docker, applies moves and rotations through the IPC API, saves the board and reads it back
   pad by pad. CI skips these tests because it does not build the image; I run them locally.
 
@@ -250,12 +250,12 @@ docker build -t kicad-placement-kicad:nightly-YYYYMMDD -f docker/kicad-nightly.D
 docker build -t kicad-placement-test:nightly-YYYYMMDD -f docker/test.Dockerfile docker
 ```
 
-(Set `IMAGE` in `tests/test_apply.py` to your tag.) Read [CONTRIBUTING.md](CONTRIBUTING.md) before a pull request:
+(Set `IMAGE` in `tests/test_apply.py` to your tag.) Read [CONTRIBUTING.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/CONTRIBUTING.md) before a pull request:
 every change of criterion comes with a test on a real board.
 
 ## License
 
-GPL-3.0-or-later, like KiCad. The test boards in [tests/data](tests/data) are CERN-OHL-S-2.0
-([NOTICE](tests/data/NOTICE.md)).
+GPL-3.0-or-later, like KiCad. The test boards in [tests/data](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests/data) are CERN-OHL-S-2.0
+([NOTICE](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/data/NOTICE.md)).
 
 This project is not affiliated with or endorsed by the KiCad project.

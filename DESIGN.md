@@ -127,14 +127,15 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
    and says so. `no_room` always says why.
 
-On BY1515 (all 47 passives removed and placed again):
+On BY1515 (all 47 passives removed and placed again; version 0.1.0a1, the same run as the image in the README):
 
-| | by hand | tool |
+| | as routed | tool |
 |---|---|---|
 | Blocked decoupling | 1 | 0 |
-| Mean route pin → capacitor | 1.91 mm | 0.84 mm |
-| Signal tree length | 476 | 481–487 (+1–2 %) |
-| Power HPWL | 240 | 229–236 |
+| Missed `near` rules | 2 | 0 |
+| Mean route pin → capacitor | 1.89 mm | 1.26 mm |
+| Signal tree length | 476 mm | 489 mm (+3 %) |
+| Power HPWL | 240 mm | 233 mm (−3 %) |
 
 Design intent that the nets do not show is said with rules: D3 and C19 next to J7 (input protection), R11 next to Q4
 (gate resistor). With `near`, all three comply.
@@ -155,7 +156,7 @@ For placements done by hand: it starts from the current one.
   never stays (F26).
 - A feedback-pin resistor that complied does not move away from its pin (F8).
 
-On BY1515, conservative mode changes 4 parts out of 47 (constraints missed 2 → 0, blocked decoupling 1 → 0).
+On BY1515, conservative mode changes 3 parts out of 47 (constraints missed 2 → 0, blocked decoupling 1 → 0).
 
 ## Isolation barriers
 
@@ -216,7 +217,8 @@ Measured with cProfile before each change, and results checked identical afterwa
   and its "cross" (the box without corners), with vias and straight tracks as segments; shapely only between the two
   bounds and for arcs.
 
-BY1515: full placement ~15–25 s, orientation ~4 s. A 145-part board: ~2.5–3 min for a full placement.
+BY1515: full placement ~30 s, orientation ~7 s. A board with 145 passives: ~3 min for a full placement. (0.1.0a1, CLI
+times including reading the board.)
 
 ## Known limitations
 
