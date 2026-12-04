@@ -26,7 +26,14 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME#v}"
           grep -q "^version = \"$v\"" pyproject.toml
-          python -c "import json,sys; d=json.load(open('server.json')); sys.exit(d['version'] != '$v')"
+          python - "$v" <<'EOF'
+          import json, sys
+          v = sys.argv[1]
+          d = json.load(open("server.json"))
+          found = [d["version"]] + [p.get("version") or p["identifier"].rsplit(":", 1)[1] for p in d["packages"]]
+          if any(x != v for x in found):
+              sys.exit(f"server.json has {found}, the tag says {v}")
+          EOF
       - run: python -m pip install build
       - run: python -m build
       - uses: actions/upload-artifact@v4

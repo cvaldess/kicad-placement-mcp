@@ -18,6 +18,14 @@ Read [DESIGN.md](DESIGN.md) first: decisions, what real boards taught the tool, 
 - A wrong placement reported by a user is a failure to reproduce with a test, not something to fix by hand on their
   board.
 
+## Releasing
+
+- Bump the version in `pyproject.toml` **and** in `server.json` (its `version` and both package versions), then create
+  a GitHub release `vX.Y.Z` (alphas and betas as pre-releases).
+- If the tag does not match those versions, `publish.yml` stops before publishing anything.
+- The PyPI step always waits for the maintainer's approval (environment `pypi`: required reviewer, only `v*` tags).
+  After it, the image goes to ghcr.io and the entry to the MCP Registry.
+
 ## Environment
 
 - Python ≥ 3.12; `pip install -e ".[test]"`.
