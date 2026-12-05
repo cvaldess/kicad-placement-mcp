@@ -2,33 +2,48 @@
 
 <!-- mcp-name: io.github.cvaldess/kicad-placement-mcp -->
 
-Component placement for KiCad boards, as an MCP server for Claude (or any MCP client) and as a command-line tool.
+Agent-assisted component placement for KiCad PCB design.
 
-You and the assistant decide the structure of the board: zones, anchors (connectors, ICs, anything you place by hand)
-and the design intent that the netlist does not show. The tool does the tedious, error-prone part deterministically:
+Ask an AI assistant, such as Claude, to check the placement of your board, or to place the small parts (resistors,
+capacitors…) around the ones you placed yourself. The tool measures, proposes and explains every move. Nothing
+changes on your board until you say so. Then the parts move on the board open in KiCad, and one Ctrl+Z undoes it all.
 
-- `measure` a placement: overlaps, copper too close to the edge, pads on vias or tracks of other nets, parts in
-  keepout areas, decoupling capacitors whose own pad blocks the route to their pin, IC power pins without a
-  decoupling capacitor, isolation barriers, your constraints, and wire length (HPWL);
-- `place` the 2-pad passives (R, C, L, D, LED, ferrite beads, fuses) around the anchors, or, in *conservative* mode,
-  fix only what is wrong in a placement done by hand;
-- `orient` the passives (90° steps) so that their pads face their nets and do not block the routes;
-- `apply` the proposal to the board open in KiCad, through the official IPC API, in one undoable commit.
+You decide where the important parts go: connectors, ICs and anything else you place by hand. The tool calls them
+*anchors* and never moves them. You can also write down what the schematic does not say, such as which capacitor
+decouples which pin, or which parts must stay together or apart. These are the *rules* of the board. The tool does
+the tedious, error-prone part, and gives the same result every time for the same board. It has four actions:
 
-It never edits a `.kicad_pcb` file: it reads it with its own parser and writes only through KiCad.
+- `measure` checks a placement. For example: overlapping parts, copper too close to the board edge, a decoupling
+  capacitor whose own pad blocks the route to its pin, an IC power pin with no capacitor next to it, and your rules.
+- `place` places the two-pad parts (resistors, capacitors, inductors, diodes, LEDs, ferrite beads, fuses) around the
+  anchors. In *conservative* mode it keeps a placement done by hand and fixes only what is wrong.
+- `orient` only rotates them, in 90° steps, so that their pads face the nets they connect to and do not block routes.
+- `apply` moves the parts on the board open in KiCad, as one change you can undo.
+
+The assistant uses these actions through MCP (Model Context Protocol), the standard way to give an AI assistant
+tools. Claude Code, Claude Desktop and other assistants support it. The same actions also work without an assistant,
+from the command line.
+
+The tool reads your `.kicad_pcb` file but never writes it: every change goes through KiCad itself.
 
 | BY1515_NUCLEO as it was routed (`measure`) | The same board after `place` |
 |---|---|
 | [![BY1515_NUCLEO as routed, drawn by measure](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/by1515-as-routed.png)](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/by1515-as-routed.png) | [![BY1515_NUCLEO after place](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/by1515-place.png)](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/by1515-place.png) |
 
 BY1515_NUCLEO is one of the two public test boards in [tests/data](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests/data). Left: the board as it was routed.
-Right: what `place` proposes when its 47 two-pad passives are placed again around the same anchors, with the board's
-[rules file](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/data/BY1515_NUCLEO/placement/BY1515_NUCLEO.rules.json). Both images are the PNGs the tool writes,
-unedited. Red pads are power, grey ground, yellow signal; thin lines are the signal ratsnest; the magenta ring marks
-C8, whose own pad blocks the route to the pin it decouples (U3:16). From the tool's summary: blocked decoupling 1 → 0,
-missed `near` rules 2 → 0 (C19 next to D3, R11 next to Q4), signal tree 476 → 489 mm (3 % longer). The board is
-routed, so `place` warns that the proposal would leave tracks unconnected and `apply` would refuse it: this only
-compares placements. Made with 0.1.0a1:
+Right: what `place` proposes when its 47 two-pad parts are placed again around the same anchors, with the board's
+[rules file](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/data/BY1515_NUCLEO/placement/BY1515_NUCLEO.rules.json). Both images are the pictures the tool writes,
+unedited. Red pads are power, grey ground, yellow signal. Thin lines are the signal ratsnest. The magenta ring marks
+C8, whose own pad blocks the route to the pin it decouples (U3:16).
+
+What changes, from the tool's summary:
+
+- decoupling capacitors that block their own route: 1 → 0 (C8);
+- parts that a rule wants next to another part, and are not: 2 → 0 (C19 next to D3, R11 next to Q4);
+- length of the signal ratsnest: 476 → 489 mm (3 % longer).
+
+The board is already routed, so `place` warns that its proposal would leave tracks unconnected, and `apply` would
+refuse it. Here it only compares two placements. Made with 0.1.0a1:
 
 ```
 cd tests/data/BY1515_NUCLEO
@@ -54,24 +69,30 @@ All the videos: [docs/TUTORIALS.md](https://github.com/cvaldess/kicad-placement-
 
 ## Install
 
-Python 3.12 or newer.
+You need:
+
+- Python 3.12 or newer.
+- An AI assistant that supports MCP, such as Claude Code or Claude Desktop. Without one, use the command line.
+- KiCad 9 or newer, only to move the parts on your board (`apply`). Checking and proposing only read the file.
 
 ```
 pip install --pre kicad-placement-mcp
 ```
 
-This installs both the MCP server (`kicad-placement-mcp`) and the command-line tool (`kicad-placement`). With
-[uv](https://docs.astral.sh/uv/) you can skip the install and register `uvx kicad-placement-mcp` instead.
+`--pre` is needed while the tool is an alpha. This installs two commands: `kicad-placement-mcp`, which the assistant
+starts, and `kicad-placement`, for the command line. If you use [uv](https://docs.astral.sh/uv/), a Python package
+manager, you can skip the install and give the assistant `uvx kicad-placement-mcp` instead: uv downloads it the
+first time.
 
-### Register the MCP server
+### Connect it to the assistant
 
-Claude Code:
+Claude Code (`-s user` makes it available in all your projects):
 
 ```
 claude mcp add -s user kicad-placement -- kicad-placement-mcp
 ```
 
-Claude Desktop or other clients (`claude_desktop_config.json` or equivalent):
+Claude Desktop or other assistants (`claude_desktop_config.json` or its equivalent):
 
 ```json
 {
@@ -81,59 +102,62 @@ Claude Desktop or other clients (`claude_desktop_config.json` or equivalent):
 }
 ```
 
-If `kicad-placement-mcp` is not on the client's `PATH`, give the full path of the script, or run the module with the
-Python of your environment: `"command": "C:\\path\\to\\.venv\\Scripts\\python.exe", "args": ["-m",
+If the assistant cannot find `kicad-placement-mcp`, give the full path of the command, or start the module with the
+Python where you installed it: `"command": "C:\\path\\to\\.venv\\Scripts\\python.exe", "args": ["-m",
 "kicad_placement.mcp_server"]`.
 
-`apply` changes the board open in KiCad. It is marked as destructive, so clients ask before running it; in Claude Code
-you can make sure with `"permissions": {"ask": ["mcp__kicad-placement__apply"]}` in `~/.claude/settings.json`.
+`apply` tells the assistant that it changes your board, so assistants ask you before running it. In Claude Code you
+can make sure with `"permissions": {"ask": ["mcp__kicad-placement__apply"]}` in `~/.claude/settings.json`.
 
-### Docker (MCP Toolkit)
+### Let it talk to KiCad (only for `apply`)
 
-The server is also published as an image. Mount the folder with your boards; the tools see it as `/boards`:
+`apply` works through KiCad's API (its IPC API), the official way for other programs to change the board open in
+KiCad 9 or newer. To turn it on: **Preferences → Plugins → Enable KiCad API**. Then open the board in the **PCB
+editor**: the project window alone is not enough. `apply` finds KiCad by itself; if your KiCad listens somewhere other
+than the default (its *socket*), pass `--socket` on the command line.
+
+### Docker (optional)
+
+The tool is also published as a Docker image, for those who run their assistant's tools in containers. Mount the
+folder with your boards; the tool sees it as `/boards`:
 
 ```
 docker run -i --rm -v /path/to/boards:/boards ghcr.io/cvaldess/kicad-placement-mcp:latest
 ```
 
-In Docker Desktop's MCP Toolkit you can add it to a catalog of your own with
+Docker Desktop's MCP Toolkit, its manager of MCP tools, can add it to a catalog of your own:
 `docker mcp catalog create <your-catalog> --server docker://ghcr.io/cvaldess/kicad-placement-mcp:latest`. It is also
-listed in the [MCP Registry](https://registry.modelcontextprotocol.io/) as `io.github.cvaldess/kicad-placement-mcp`.
+listed in the [MCP Registry](https://registry.modelcontextprotocol.io/), the public list of MCP tools, as
+`io.github.cvaldess/kicad-placement-mcp`.
 
-From a container, `apply` cannot reach KiCad's IPC socket on Windows or macOS: use the container for measure, place
-and orient, and a local install (above) to apply.
-
-### Enable the KiCad IPC API (only for `apply`)
-
-KiCad 9 or newer. In KiCad: **Preferences → Plugins → Enable KiCad API**, then open the board in the **PCB editor**
-(the project manager alone does not serve it). `apply` connects to the default socket; pass `--socket` (CLI) if yours
-is different.
+From a container, `apply` cannot reach KiCad on Windows or macOS. Use the container to check and propose, and a local
+install (above) to apply.
 
 ## How to use it
 
 Ask the assistant in plain words, for example *"measure my board"*, *"place the passives around U3 and U5"*, *"fix
-what is wrong in my placement without moving the rest"* (conservative), *"apply it"*. The tools:
+what is wrong in my placement without moving the rest"* (conservative mode), *"apply it"*. The actions:
 
-| Tool | What it does | Touches the board? |
+| Action | What it does | Touches the board? |
 |---|---|---|
 | `measure` | metrics and problems of the current placement | no |
-| `place` | proposes positions for the movable passives (`movable`, or all 2-pad passives that are not anchors); `conservative` keeps what already complies | no |
+| `place` | proposes positions for the two-pad parts that are not anchors, or only for those you list (`movable`). `conservative` keeps the ones that already comply | no |
 | `orient` | proposes rotations only | no |
-| `apply` | takes the last proposal to the board open in KiCad, in one commit (one Ctrl+Z); does not save | yes |
+| `apply` | takes the last proposal to the board open in KiCad, as one change (one Ctrl+Z). It does not save | yes |
 
-Every call writes its result next to the board, in `placement/`: `<board>.measure.json`, `<board>.place.json`,
-`<board>.orient.json` and a `.png` view of each (overwritten each time). The JSON of `place` says, for each part, where
-it was, where it goes, how far it moves and why (*"decoupling of U3:16"*, *"next to the control pin Q2:1"*,
-*"stays: already complies where it is"*…), plus a before/after summary.
+Every action writes its result next to the board, in a `placement/` folder: `<board>.measure.json`,
+`<board>.place.json`, `<board>.orient.json` and a `.png` picture of each, overwritten each time. The JSON of `place`
+says, for each part, where it was, where it goes, how far it moves and why (*"decoupling of U3:16"*, *"next to the
+control pin Q2:1"*, *"stays: already complies where it is"*…), plus a before/after summary.
 
-Before applying, `apply` checks that the open board matches the file that was measured, part by part; afterwards it
-reads the pads back and checks that every footprint is unchanged except for its position. If anything differs it
-says so and reports `ok: false`. Parts with tracks connected are refused unless you force it (the routing would be
-left behind).
+Before applying, `apply` checks that the board open in KiCad matches the file that was measured, part by part.
+Afterwards it reads the pads back and checks that every footprint is unchanged except for its position. If anything
+differs, it says so and reports `ok: false`. It refuses to move parts with tracks connected, unless you force it,
+because the routing would be left behind.
 
 ### Command line
 
-The same actions, without an assistant:
+The same actions without an assistant, in a terminal:
 
 ```
 kicad-placement measure board.kicad_pcb --png view.png --json measure.json [--rules rules.json]
@@ -142,13 +166,14 @@ kicad-placement orient  board.kicad_pcb --json orient.json [--only C8,C10]
 kicad-placement apply   board.kicad_pcb place.json        # to the board open in KiCad
 ```
 
-On Windows, run Python with `-X utf8` if the console shows mangled characters.
+On Windows, if the console shows mangled characters, run Python with `-X utf8`.
 
 ## Rules
 
-The design intent goes in `placement/<board>.rules.json`, next to the board (or `--rules`). Everything is optional.
-Distances are in mm, edge to edge (courtyard ∪ pads); in constraints and exemptions, references accept `*` and `?`
-wildcards; `"U2:31"` means pad 31 of U2.
+What the board needs and the schematic does not say goes in a rules file, `placement/<board>.rules.json`, next to the
+board (or anywhere else, with `--rules`). Everything in it is optional. Distances are in mm, edge to edge, counting the
+courtyard and the pads. In constraints and exemptions, references accept `*` and `?` wildcards. `"U2:31"` means pad 31
+of U2.
 
 ```json
 {
@@ -174,35 +199,40 @@ wildcards; `"U2:31"` means pad 31 of U2.
 
 | Key | Meaning |
 |---|---|
-| `anchors` | 2-pad passives that must not move (exact references). Parts locked in KiCad and everything that is not a 2-pad passive are anchors already |
-| `movable` | extra parts that may move (exact references: test points, net ties…) |
-| `decoupling` | ties a capacitor to a pin; overrides the automatic assignment (also valid on signal nets: RC filters) |
-| `decoupling_exempt` | power pins that do not need a capacitor next to them (the datasheet says so: e.g. an eFuse output) |
-| `overlap_exempt` | parts, or pairs `"A–B"` / `["A", "B"]`, whose overlaps are intended |
-| `edge_exempt`, `edge_mm` | parts allowed past the edge clearance, and the clearance (0.5 mm) |
-| `near` | `a` within `max` of `b` |
+| `anchors` | two-pad parts that must not move (exact references). Parts locked in KiCad, and everything that is not a two-pad part, are anchors already |
+| `movable` | other parts that may move (exact references): test points, net ties… |
+| `decoupling` | which pin a capacitor decouples, when the automatic choice is wrong. It also works on signal nets, for RC filters |
+| `decoupling_exempt` | power pins that need no capacitor next to them, because the datasheet says so (for example, an eFuse output) |
+| `overlap_exempt` | parts, or pairs `"A–B"` / `["A", "B"]`, that are meant to overlap |
+| `edge_exempt`, `edge_mm` | parts allowed closer to the board edge, and the clearance for the rest (0.5 mm) |
+| `constraints` | a list of rules, each with a `type` (below) |
+
+| Constraint `type` | Meaning |
+|---|---|
+| `near` | `a` at most `max` from `b` |
 | `separate` | copper of `a` at least `min` from copper of `b` |
-| `outside` | nothing (or `refs`, minus `except`) inside a rectangle `[x0, y0, x1, y1]` or a footprint's courtyard, plus `margin` |
+| `outside` | nothing (or only `refs`, minus `except`) inside a rectangle `[x0, y0, x1, y1]` or a footprint's courtyard, plus `margin` |
 | `zone` | `refs` inside the rectangle |
-| `edge` | `ref` within `max` of the board edge `top`/`bottom`/`left`/`right` |
-| `side` | `ref` on side `F` or `B` |
-| `barrier` | isolation between two domains: the `nets`, `footprints` and net `classes` of one side keep `min` from the rest; `dru` names the `.kicad_dru` rule it comes from |
+| `edge` | `ref` at most `max` from the board edge `top`/`bottom`/`left`/`right` |
+| `side` | `ref` on the front (`F`) or the back (`B`) |
+| `barrier` | isolation between two parts of the circuit, such as two grounds: the `nets`, `footprints` and net `classes` of one side keep at least `min` from everything else. `dru` names the custom rule in KiCad's `.kicad_dru` file that it comes from |
 
-`source` (or `_note`) is free text for you. If the `.kicad_dru` has an isolation clearance that no `barrier` covers,
-`measure` warns and `place` refuses (unless forced): the proposal would not respect it.
+`source` (or `_note`) is free text for your own notes. If the board's custom rules (its `.kicad_dru` file) ask for an
+isolation clearance that no `barrier` covers, `measure` warns and `place` refuses unless forced, because its proposal
+would ignore that clearance.
 
-Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the board; they need no rules.
+Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the board. They need no rules.
 
 ## Limitations
 
-- One side: only parts on their current side are placed; parts are not flipped.
-- Anchors are not placed: connectors, ICs, crystals and anything not a 2-pad passive stay where you put them.
-- Test points need a rule to move.
+- One side only: parts stay on the side they are on, and nothing is flipped.
+- Anchors are not placed: connectors, ICs, crystals and anything that is not a two-pad part stay where you put them.
+- Test points move only if a rule says so.
 - Rotations in 90° steps only.
 - Notes that depend on routing (keep away from a trace, Kelvin connections, differential pairs) are not modelled.
-- Decoupling capacitors are assigned by geometry and pin types; bulk capacitors also by the schematic. Ambiguous cases
-  are reported and need a `decoupling` rule.
-- No RF awareness.
+- Decoupling capacitors are matched to their pins by position and pin type, and bulk capacitors also by the
+  schematic. When the match is ambiguous, the tool says so and you need a `decoupling` rule.
+- It knows nothing about RF layout.
 - A full placement of a 150-part board takes a few minutes.
 
 See [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md) for how it works and why.
@@ -210,20 +240,21 @@ See [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESI
 ## How it's built
 
 I develop this tool with Claude Code, Anthropic's AI coding assistant. That is why the repository has a
-[CLAUDE.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/CLAUDE.md): it is the file Claude Code reads at the start of every session, with the project rules (no
-`import pcbnew`, never write a `.kicad_pcb`, never relax a tolerance to make a test pass). I review every change before
-it goes in.
+[CLAUDE.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/CLAUDE.md): it is the file Claude Code reads at the start of every session, with the project rules.
+For example: do not use KiCad's old Python module (`pcbnew`), which KiCad 11 removes; never write a `.kicad_pcb`;
+never relax a tolerance to make a test pass. I review every change before it goes in.
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
 failure, F1 to F27 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 66 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests), run by CI on Linux and Windows with Python 3.12, 3.13 and 3.14.
+- 66 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+  3.13 and 3.14.
 - 21 more on private boards, which I run on my machine and cannot publish.
-- `apply` is tested against a real KiCad: [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
-  nightly) without a GUI in Docker, applies moves and rotations through the IPC API, saves the board and reads it back
-  pad by pad. CI skips these tests because it does not build the image; I run them locally.
+- `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
+  nightly) without a window, inside Docker. It moves and rotates parts through KiCad's API, saves the board and reads
+  it back pad by pad. GitHub skips these tests because it does not build the Docker image; I run them locally.
 
 English is not my first language. The tool and its documentation were first written in Spanish; the English version
 was written with Claude and reviewed by me. If a sentence is unclear, please say so in an issue.
@@ -234,11 +265,12 @@ Any placement you consider wrong is a failure of the tool or of the rules, and t
 make. Please open an [issue](https://github.com/cvaldess/kicad-placement-mcp/issues/new/choose) with the
 **Placement failure** form and include:
 
-- what you asked (tool and options, or the assistant's call) and the version (`pip show kicad-placement-mcp`);
+- what you asked (the action and its options, or what the assistant called) and the version
+  (`pip show kicad-placement-mcp`);
 - the part(s) and what is wrong, and where you would put them and why (a datasheet note, a layout rule of thumb);
 - the `placement/<board>.<action>.json` and `.png`, and your `rules.json`;
 - the board files if you can share them (`.kicad_pcb`, `.kicad_pro`, `.kicad_dru`, `.kicad_sch`). A failure that comes
-  with its board becomes a regression test; if the board is private, a minimal board that shows the same failure
+  with its board becomes a regression test. If the board is private, a minimal board that shows the same failure
   works just as well.
 
 Crashes and wrong measurements go in a **Bug report**. If you use the assistant, ask it to draft the issue: it has the
@@ -254,8 +286,8 @@ python -m venv .venv
 .venv/bin/python -m pytest -q
 ```
 
-The tests do not need KiCad, except `tests/test_apply.py`, which runs KiCad 11 nightly in Docker and is skipped if the
-image is missing:
+The tests do not need KiCad, except `tests/test_apply.py`, which runs the KiCad 11 nightly in Docker and is skipped if
+the image is missing:
 
 ```
 docker build -t kicad-placement-kicad:nightly-YYYYMMDD -f docker/kicad-nightly.Dockerfile docker

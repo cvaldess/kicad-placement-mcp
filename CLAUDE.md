@@ -18,6 +18,21 @@ Read [DESIGN.md](DESIGN.md) first: decisions, what real boards taught the tool, 
 - A wrong placement reported by a user is a failure to reproduce with a test, not something to fix by hand on their
   board.
 
+## Writing documentation
+
+Applies to the README, DESIGN, CONTRIBUTING, `docs/`, issue forms, release notes and the package descriptions
+(`pyproject.toml`, `server.json`, the GitHub "About").
+
+- Say what it is and what it does for the reader before how it works. The one-line summary is "Agent-assisted
+  component placement for KiCad PCB design": no acronyms, no implementation.
+- Progressive disclosure: describe a thing in plain words first, then give its special name. Never use a term or an
+  acronym without explaining it right there (MCP, CLI, IPC API, HPWL, pcbnew, CI, uvx, and the tool's own words:
+  anchor, movable, conservative, barrier…). If the reader does not need the term, leave it out.
+- Words every KiCad user knows (footprint, net, DRC, ratsnest, courtyard, netlist, keepout, decoupling) need no
+  explanation.
+- When editing a document, reread all of it with these rules, not only the new paragraph: earlier text drifts back.
+- Short sentences, few parentheses and semicolons. Two examples instead of the full list.
+
 ## Releasing
 
 - Bump the version in `pyproject.toml` **and** in `server.json` (its `version` and both package versions), then create
