@@ -43,10 +43,14 @@ kicad-placement place   BY1515_NUCLEO.kicad_pcb --rules placement/BY1515_NUCLEO.
 ## Video tutorials
 
 A tutorial series on using the server, in English and Spanish, on
-[YouTube](https://www.youtube.com/channel/UCoF7OY37a56M_nb7LaVT3qw). The first one:
-[Install kicad-placement-mcp and connect it to KiCad and Claude Code](https://www.youtube.com/watch?v=UEVTmh68GQU)
-([en español](https://www.youtube.com/watch?v=vhNcWyjkYH0)). All the videos:
-[docs/TUTORIALS.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/docs/TUTORIALS.md).
+[YouTube](https://www.youtube.com/channel/UCoF7OY37a56M_nb7LaVT3qw). The first one: install kicad-placement-mcp and
+connect it to KiCad and Claude Code.
+
+| English | Español |
+|---|---|
+| [![Install kicad-placement-mcp and connect it to KiCad and Claude Code](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/tutorial-01-install-en.jpg)](https://www.youtube.com/watch?v=UEVTmh68GQU) | [![Instalar kicad-placement-mcp y conectarlo a KiCad y Claude Code](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/tutorial-01-install-es.jpg)](https://www.youtube.com/watch?v=vhNcWyjkYH0) |
+
+All the videos: [docs/TUTORIALS.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/docs/TUTORIALS.md).
 
 ## Install
 
