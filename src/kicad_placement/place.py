@@ -423,11 +423,11 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
         result = replace(result, footprints=footprints)
     if assignment is not None:
         assignment.update(assigned)
-    warnings = []               # F19: bulk caps with a doubtful owner in the schematic, among those placed (no rule ties them)
-    nets0 = board.nets()        # F24: resistors of a net with several gates, without a "near"
+    warnings = []               # F19: bulk caps with a doubtful owner in the schematic, among those placed (no rule ties them),
+    nets0 = board.nets()        # with the pin they went to (F28); F24: resistors of a net with several gates, without a "near"
     for ref in sorted(set(done) - staying - tied, key=lambda r: (len(r), r)):
         net = _decoupling_of(pend[ref], nets0)
-        if net and is_bulk(pend[ref]) and (a := schematic_owner(board, pend[ref], net, nets0)[1]):
+        if net and is_bulk(pend[ref]) and (a := schematic_owner(board, pend[ref], net, nets0, assigned.get(ref))[1]):
             warnings.append(a)
         elif not any(r[0] == "near" for r in _constraints_of(ref, rules)) and (a := gate_warning(pend[ref], nets0)):
             warnings.append(a)

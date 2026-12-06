@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F27 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F28 (and
 improvements M1–M4) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) or in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
@@ -117,7 +117,8 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    a supply; the inductor's output pad is a target for bulk capacitors (F19). The rules can fix any assignment.
 3. **Owner from the schematic** (F19, bulk capacitors only): the part of its sheet, with a pin on the net, drawn nearest
    to it (IC, connector, buzzer or output inductor). If the second is almost as close (< 1.5×), it is not decided and
-   the placer warns. Small capacitors ignore the schematic: they are usually drawn in blocks far from their IC.
+   the placer warns, naming the pin it chose and, when it is neither candidate, why (F28). Small capacitors ignore
+   the schematic: they are usually drawn in blocks far from their IC.
 4. **Where each part goes**: a fast numpy filter (fine grid near, coarse far, × 4 rotations) drops what overlaps, leaves
    the board, steps on foreign copper or a keepout, or breaks a `zone`/`outside`/`barrier`. Stepping on another pin's
    exit (1 mm in front of its tip) and missing a `near` are penalised (100 per mm: rules beat lengths). The best 10 are
@@ -264,3 +265,4 @@ Placing anchors (annealing, several candidates with their score); double-sided p
 | F25 | pads placed on tracks of other nets | tracks at the class clearance; own routing excluded |
 | F26 | conservative: a short lost its site or stayed | minimal nudge first; a short never stays |
 | F27 | applied rotations differed from the library by 1 nm (kipy) | exact 90° rotations; footprint shape checked |
+| F28 | the doubtful-owner warning did not say where the capacitor went | chosen pin and why in the warning |

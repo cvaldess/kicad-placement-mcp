@@ -377,19 +377,50 @@ def is_switcher(h: Footprint, nets) -> bool:
     return False
 
 
-def schematic_owner(board: Board, h: Footprint, net: str, nets) -> tuple[str | None, str]:
+def schematic_owner(board: Board, h: Footprint, net: str, nets, placed_at: str | None = None) -> tuple[str | None, str]:
     """Hint from the schematic for a capacitor on `net`: the part on its same sheet with a pin on the net whose pin is
     drawn closest to its own (IC, connector, buzzer or a buck's output inductor; not passives or TPs).
     → (ref, "") if clear; (None, warning) if the second candidate is almost as close; (None, "") without a schematic.
     In some schematics the capacitors are drawn in blocks, 30-100 mm from their IC: for 100 nF ones it is useless (they
-    came out as belonging to an inductor); for bulk ones it works (buck input → the buck, output → its inductor)."""
+    came out as belonging to an inductor); for bulk ones it works (buck input → the buck, output → its inductor).
+    `placed_at` ("U2:1"): the pin the placer gave it, said in the warning, with why if it is neither candidate (F28)."""
+    dist = _schematic_distances(board, h, net, nets)
+    if not dist:
+        return None, ""
+    order = sorted(dist, key=dist.get)
+    if len(order) > 1 and dist[order[1]] < SCHEMATIC_MARGIN * dist[order[0]]:
+        head = (f"{h.ref} ({h.value}): doubtful owner in the schematic ({order[0]} at {dist[order[0]]:.0f} mm, "
+                f"{order[1]} at {dist[order[1]]:.0f} mm)")
+        if not placed_at:
+            return None, f"{head}: tie it with \"decoupling\" in the rules"
+        return None, (f"{head}; placed at {placed_at}{_why_there(placed_at, order[:2], net, nets)}: tie it with "
+                      f"\"decoupling\" in the rules if it belongs to another pin")
+    return order[0], ""
+
+
+def _why_there(pin: str, candidates: list[str], net: str, nets) -> str:
+    """Why a doubtful bulk capacitor went to `pin` ("U2:1") when it is neither schematic candidate: bulk capacitors go
+    to the sources of their net (F28: C6 of BY1515, candidates U5 and U4, at U2:1, the regulator's output)."""
+    ref, number = pin.split(":", 1)
+    if ref in candidates:
+        return ""
+    for hh, p in nets.get(net, []):
+        if hh.ref == ref and p.number == number:
+            if _is_inductor(hh) or is_source(hh) or is_switcher(hh, nets):
+                return f", the source of {net}"
+            return f", a power pin of {net}"
+    return ""
+
+
+def _schematic_distances(board: Board, h: Footprint, net: str, nets) -> dict[str, float]:
+    """Candidates of `schematic_owner` → {ref: mm from their pin on `net` to the capacitor's, in the schematic}."""
     from . import schematic
     mine = schematic.pins(board, h)
     if not mine:
-        return None, ""
+        return {}
     own = [mine[p.number] for p in h.pads if p.net == net and p.number in mine]
     if not own:
-        return None, ""
+        return {}
     outputs = {id(p) for _, p in switched_outputs(net, nets)}
     dist: dict[str, float] = {}
     for hh, p in nets.get(net, []):
@@ -401,13 +432,7 @@ def schematic_owner(board: Board, h: Footprint, net: str, nets) -> tuple[str | N
         if theirs and p.number in theirs:
             d = min(math.dist(a, theirs[p.number]) for a in own)
             dist[hh.ref] = min(d, dist.get(hh.ref, math.inf))
-    if not dist:
-        return None, ""
-    order = sorted(dist, key=dist.get)
-    if len(order) > 1 and dist[order[1]] < SCHEMATIC_MARGIN * dist[order[0]]:
-        return None, (f"{h.ref} ({h.value}): doubtful owner in the schematic ({order[0]} at {dist[order[0]]:.0f} mm, "
-                      f"{order[1]} at {dist[order[1]]:.0f} mm): tie it with \"decoupling\" in the rules")
-    return order[0], ""
+    return dist
 
 
 def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tuple[Footprint, Pad]], list[tuple[Footprint, Pad]]]:

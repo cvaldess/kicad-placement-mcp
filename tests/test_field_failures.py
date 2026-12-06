@@ -1,4 +1,4 @@
-"""Failures seen while using the tool on real projects (F1–F27, M1–M4; see DESIGN.md), pinned down as tests.
+"""Failures seen while using the tool on real projects (F1–F28, M1–M4; see DESIGN.md), pinned down as tests.
 
 This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
 private boards are kept outside the repository.
@@ -573,3 +573,24 @@ def test_f26_a_short_never_stays():
     _, placed, no_room = place(_f25_board([thin]), {}, {"C1"}, conservative=True)
     c = placed[0]
     assert not no_room and c.reason.startswith("moves 0.10 mm") and (c.x, c.y, c.angle) == (-0.1, 0.0, 0)
+
+
+# ------------------------------------------------------------------ F28
+
+@missing_by
+def test_f28_doubtful_owner_says_where_it_went():
+    """F28: the warning of a doubtful owner named only the two schematic candidates, not the pin the placer chose. C6 of
+    BY1515 (candidates U5 and U4) goes, rightly, to U2:1, the regulator's output: the warning now says so, and why."""
+    from kicad_placement.verify import schematic_owner, _why_there
+    res, rep = actions.place(BY, actions.read_rules(RULES_BY), {"C6"})
+    assert [c["reason"] for c in res["placed"]] == ["decoupling of U2:1"]
+    assert [a for a in rep.warnings if a.startswith("C6 ")] == [
+        "C6 (2.2uF): doubtful owner in the schematic (U5 at 226 mm, U4 at 241 mm); placed at U2:1, the source of "
+        "/+3V3_TC: tie it with \"decoupling\" in the rules if it belongs to another pin"]
+    p = read_board(BY)
+    nets, hs = p.nets(), p.by_ref()
+    assert schematic_owner(p, hs["C6"], "/+3V3_TC", nets)[1].endswith("U4 at 241 mm): tie it with \"decoupling\" in the rules")
+    assert schematic_owner(p, hs["C4"], "/+5V_TC", nets, "U2:8")[1].endswith(
+        "U1 at 407 mm); placed at U2:8: tie it with \"decoupling\" in the rules if it belongs to another pin")
+    assert _why_there("U4:5", ["U5", "U4"], "/+3V3_TC", nets) == ""                    # a candidate: nothing to explain
+    assert _why_there("U3:16", ["U5", "U4"], "/+3V3_TC", nets) == ", a power pin of /+3V3_TC"
