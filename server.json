@@ -7,19 +7,19 @@
     "url": "https://github.com/cvaldess/kicad-placement-mcp",
     "source": "github"
   },
-  "version": "0.1.0a3",
+  "version": "0.1.0a4",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "kicad-placement-mcp",
-      "version": "0.1.0a3",
+      "version": "0.1.0a4",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/cvaldess/kicad-placement-mcp:0.1.0a3",
+      "identifier": "ghcr.io/cvaldess/kicad-placement-mcp:0.1.0a4",
       "transport": {
         "type": "stdio"
       }
