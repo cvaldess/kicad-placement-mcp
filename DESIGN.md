@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F29 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F30 (and
 improvements M1–M4) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) or in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
@@ -271,3 +271,4 @@ Placing anchors (annealing, several candidates with their score); double-sided p
 | F27 | applied rotations differed from the library by 1 nm (kipy) | exact 90° rotations; footprint shape checked |
 | F28 | the doubtful-owner warning did not say where the capacitor went | chosen pin and why in the warning |
 | F29 | with only the MCP server, an assistant could not write a barrier: no format in sight, wrong keys ignored | format in the server's instructions; rules checked when read; the refusal gives the exact constraint |
+| F30 | a part placed by a `near` only said "pads towards their net" | the reason gives each `near`, measured where the part ended up |

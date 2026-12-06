@@ -439,6 +439,10 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
         before, after = _costs(board, refs, assigned, rules, exempt), _costs(result, refs, assigned, rules, exempt)
         for c in listing:
             c.cost = {"before": before[c.ref], "after": after[c.ref]}
+        hs = result.by_ref()
+        for c in listing:                      # F30: the "near" that bound the site, measured where it ended up
+            if note := _near_note(result, hs[c.ref], rules):
+                c.reason += f"; {note}"
     return result, listing, no_room
 
 
@@ -937,6 +941,17 @@ def _edge_failure(board: Board, c: Footprint, interior) -> str | None:
 
 def _valid(board: Board, c: Footprint, obst: _Obstacles, interior, restr) -> bool:
     return _failure(board, c, obst, interior, restr) is None
+
+
+def _near_note(board: Board, c: Footprint, rules: dict) -> str:
+    """Each "near" of `c`, measured on the final board (F30: a part placed by a "near" only said "pads towards their
+    net", without naming the rule that decided its site)."""
+    out = []
+    for r in _constraints_of(c.ref, rules):
+        if r[0] == "near" and (other := _other_geom(board, r[2])) is not None:
+            d = _own_geom(c, r[1]).distance(other)
+            out.append(f"near: {d:.2f} mm from {r[2]} (max {r[3]:g}{', not met' if d > r[3] + 1e-3 else ''})")
+    return "; ".join(out)
 
 
 def _near_failure(board: Board, c: Footprint, restr) -> str | None:

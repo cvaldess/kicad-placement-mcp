@@ -1,4 +1,4 @@
-"""Failures seen while using the tool on real projects (F1–F29, M1–M4; see DESIGN.md), pinned down as tests.
+"""Failures seen while using the tool on real projects (F1–F30, M1–M4; see DESIGN.md), pinned down as tests.
 
 This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
 private boards are kept outside the repository.
@@ -698,3 +698,31 @@ def test_f29_cli_says_it_without_a_traceback(tmp_path, capsys):
     rules.write_text("{", encoding="utf-8")
     assert main(["measure", str(board), "--rules", str(rules)]) == 2
     assert "is not valid JSON" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ F30
+
+@missing_by
+def test_f30_the_reason_names_the_near():
+    """F30: in the full placement, D3, C19 and R11 of BY1515 go where their "near" asks, but the reason only said "pads
+    towards their net" (conservative mode did name it, for where the part was). The reason now gives each "near",
+    measured where the part ended up: the same figure as `measure`."""
+    res, rep = actions.place(BY, actions.read_rules(RULES_BY), {"D3", "C19", "R11"})
+    reasons = {c["ref"]: c["reason"] for c in res["placed"]}
+    assert reasons == {
+        "R11": "pads towards their net; near: 1.49 mm from Q4 (max 1.5)",
+        "D3": "pads towards their net; near: 0.03 mm from J7 (max 5); near: 0.05 mm from C19 (max 1.5)",
+        "C19": "pads towards their net; near: 0.05 mm from D3 (max 1.5)"}
+    assert {(r["a"], r["b"]): r["measured"] for r in rep.constraints if r["type"] == "near"} == {
+        ("D3", "J7"): 0.03, ("C19", "D3"): 0.05, ("R11", "Q4"): 1.49}
+
+
+def test_f30_a_near_not_met_says_so():
+    from kicad_placement.place import _near_note
+    c1 = _footprint("C1", 0, 0, [_pad("1", -0.5, 0), _pad("2", 0.5, 0)])
+    u1 = _footprint("U1", 5, 0, [_pad("1", 5, 0)])
+    board = Board("x", "", [c1, u1], box(-10, -10, 10, 10))
+    rules = {"constraints": [{"type": "near", "a": "U1:1", "b": "C1", "max": 1.0},
+                             {"type": "near", "a": "C1", "b": "U1", "max": 4}]}
+    assert _near_note(board, c1, rules) == "near: 3.50 mm from U1:1 (max 1, not met); near: 3.50 mm from U1 (max 4)"
+    assert _near_note(board, c1, {}) == ""
