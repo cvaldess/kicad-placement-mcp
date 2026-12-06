@@ -19,6 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
 from . import actions
+from .rules import FORMAT
 
 INSTRUCTIONS = """\
 Component placement tool for KiCad boards (.kicad_pcb). Workflow:
@@ -29,11 +30,12 @@ Component placement tool for KiCad boards (.kicad_pcb). Workflow:
    user asks for it; KiCad has to be open with the IPC API server enabled and the PCB editor open.
 Proposals and views are written to the placement/ folder next to the board. Do not look at the image (PNG) unless the
 user asks for it. The board's rules (anchors, decoupling, constraints, isolation barriers) go in
-placement/<board>.rules.json; if `warnings` says the .kicad_dru has a clearance the rules do not cover, add the
-"barrier" before trusting the placer. Any placement the user considers wrong is a failure of the tool or of the rules:
-help the user report it (https://github.com/cvaldess/kicad-placement-mcp/issues) instead of fixing it by hand on the
-board.
-"""
+placement/<board>.rules.json (format below); if `warnings` says the .kicad_dru has a clearance the rules do not
+cover, add the "barrier" before trusting the placer. Any placement the user considers wrong is a failure of the tool or
+of the rules: help the user report it (https://github.com/cvaldess/kicad-placement-mcp/issues) instead of fixing it by
+hand on the board.
+
+""" + FORMAT
 
 server = MCPServer("kicad-placement", instructions=INSTRUCTIONS)
 
@@ -83,7 +85,8 @@ def _refs(text: str | None) -> set[str] | None:
 def measure(board: str, rules: str | None = None) -> dict:
     """Measures the placement of a board: overlaps, edge, decoupling, the rules' constraints and route lengths.
 
-    board: path of the .kicad_pcb. rules: rules JSON (default: placement/<board>.rules.json if it exists).
+    board: path of the .kicad_pcb. rules: path of the rules JSON (default: placement/<board>.rules.json if it exists;
+    its format is in the server instructions, and a wrong key is an error that names it).
     Returns the summary, the problems (one line each), warnings and the paths of the JSON report and the PNG view.
     """
     with _clear_errors():

@@ -5,6 +5,7 @@ import fnmatch
 import math
 import re
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 from shapely.geometry import box
 from shapely.strtree import STRtree
@@ -108,8 +109,12 @@ def dru_warnings(board: Board, rules: dict | None) -> list[str]:
     for r in rules.get("constraints", []):
         d = r.get("dru")
         covered |= {d} if isinstance(d, str) else set(d or [])
-    return [f"the .kicad_dru has \"{n}\" (clearance {v:g} mm) and the rules do not cover it: it has to be translated "
-            f"into a \"barrier\" with \"dru\": \"{n}\"" for n, v in board.dru_clearances.items() if n not in covered]
+    where = f"placement/{Path(board.path).stem}.rules.json" if board.path else "the rules file"
+    # F29: the exact form, with "min" filled in; "a barrier with dru" was read as a key "barrier" with a field "dru"
+    return [f"the .kicad_dru has \"{n}\" (clearance {v:g} mm) and the rules do not cover it: add to \"constraints\" "
+            f"in {where} {{\"type\": \"barrier\", \"dru\": \"{n}\", \"min\": {v:g}, \"nets\": [...], "
+            f"\"footprints\": [...]}}, with the nets and footprints (or net \"classes\") of one side of the rule's "
+            "condition" for n, v in board.dru_clearances.items() if n not in covered]
 
 
 # ------------------------------------------------------------------ overlaps

@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F28 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F29 (and
 improvements M1–M4) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) or in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
@@ -175,7 +175,7 @@ did not know.
   its plane; a domain part has its centres inside its plane and its pads at ≥ `min` from the foreign one. Without any
   zone (a board placed from scratch), new sites keep `min + margin` (1 mm by default) from the other side's copper.
 - `measure` warns, and `place` refuses unless forced (M2), if the `.kicad_dru` has a clearance ≥ 1 mm that no `barrier`
-  covers.
+  covers. The message gives the constraint to add, with `min` already filled in (F29).
 
 ## Apply
 
@@ -199,6 +199,10 @@ side; deviation 1 nm; the saved file read back matches pad by pad; applying twic
   destructive). They return a summary, one line per problem (always naming the parts: F1), warnings and paths; the
   image is not returned.
 - Outputs next to the board, in `placement/<board>.<action>.{json,png}`; rules in `placement/<board>.rules.json`.
+- The server's instructions carry the rules format ([rules.py](src/kicad_placement/rules.py), `FORMAT`): an assistant
+  that only has the MCP server has no README (F29).
+- The rules file is checked when read: an unknown key or constraint type, a missing key or a value of the wrong kind is
+  an error that names it and shows the expected form. Before F29, unknown keys were ignored without a word.
 - Expected errors (file, format, rules, KiCad not connected or without the PCB editor) become `ToolError` so their
   message reaches the assistant (the SDK hides any other exception's message).
 - Claude Code does not time out MCP tools for ~27 h by default, so a placement of a few minutes fits.
@@ -266,3 +270,4 @@ Placing anchors (annealing, several candidates with their score); double-sided p
 | F26 | conservative: a short lost its site or stayed | minimal nudge first; a short never stays |
 | F27 | applied rotations differed from the library by 1 nm (kipy) | exact 90° rotations; footprint shape checked |
 | F28 | the doubtful-owner warning did not say where the capacitor went | chosen pin and why in the warning |
+| F29 | with only the MCP server, an assistant could not write a barrier: no format in sight, wrong keys ignored | format in the server's instructions; rules checked when read; the refusal gives the exact constraint |

@@ -6,6 +6,10 @@ import json
 import sys
 
 from . import actions
+from .rules import TOP, TYPES
+
+RULES_HELP = (f"rules JSON (usually placement/<board>.rules.json) with {', '.join(TOP)}; constraint types: "
+              f"{', '.join(TYPES)} (see the README)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -13,18 +17,18 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="command", required=True)
     m = sub.add_parser("measure", help="placement checks and metrics of a board")
     m.add_argument("board")
-    m.add_argument("--rules", help="JSON with overlap_exempt, edge_exempt, decoupling_exempt, edge_mm and constraints")
+    m.add_argument("--rules", help=RULES_HELP)
     m.add_argument("--json", help="full report as JSON")
     m.add_argument("--png", help="preview")
     o = sub.add_parser("orient", help="proposes rotations of the 2-pad passives (does not touch the board)")
     o.add_argument("board")
-    o.add_argument("--rules", help="JSON; 'anchors' = not rotated; 'decoupling' = {'C8': 'U3:16'}")
+    o.add_argument("--rules", help=RULES_HELP)
     o.add_argument("--only", help="comma-separated references (the rest is not rotated)")
     o.add_argument("--json", help="proposed rotations as JSON")
     o.add_argument("--png", help="view with the rotations applied and marked")
     r = sub.add_parser("place", help="places the 2-pad passives around the anchors (does not touch the board)")
     r.add_argument("board")
-    r.add_argument("--rules", help="JSON: anchors, decoupling, overlap_exempt, decoupling_exempt, constraints (near, zone)")
+    r.add_argument("--rules", help=RULES_HELP)
     r.add_argument("--movable", help="comma-separated references (default: every 2-pad passive)")
     r.add_argument("--conservative", action="store_true",
                    help="start from the current placement: only what breaks something or gains more than --threshold moves")
@@ -40,7 +44,14 @@ def main(argv: list[str] | None = None) -> int:
                    help="apply even if the open board does not match the file")
     p.add_argument("--save-as", help="save a copy after applying (for headless KiCad: kicad-cli api-server)")
     a = ap.parse_args(argv)
+    try:
+        return _run(a)
+    except (ValueError, OSError) as e:     # a refusal or a wrong file: the message, not a Python traceback (F29)
+        print(f"kicad-placement: error: {e}", file=sys.stderr)
+        return 2
 
+
+def _run(a) -> int:
     if a.command == "apply":
         rep = actions.apply(a.board, a.proposal, a.socket, a.force, a.save_as)
         json.dump(rep.to_dict(), sys.stdout, ensure_ascii=False, indent=1)

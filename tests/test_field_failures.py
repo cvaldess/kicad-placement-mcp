@@ -1,4 +1,4 @@
-"""Failures seen while using the tool on real projects (F1–F28, M1–M4; see DESIGN.md), pinned down as tests.
+"""Failures seen while using the tool on real projects (F1–F29, M1–M4; see DESIGN.md), pinned down as tests.
 
 This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
 private boards are kept outside the repository.
@@ -594,3 +594,107 @@ def test_f28_doubtful_owner_says_where_it_went():
         "U1 at 407 mm); placed at U2:8: tie it with \"decoupling\" in the rules if it belongs to another pin")
     assert _why_there("U4:5", ["U5", "U4"], "/+3V3_TC", nets) == ""                    # a candidate: nothing to explain
     assert _why_there("U3:16", ["U5", "U4"], "/+3V3_TC", nets) == ", a power pin of /+3V3_TC"
+
+
+# ------------------------------------------------------------------ F29
+
+def _by_without_rules(tmp_path):
+    """A copy of BY1515 with its .kicad_dru and no placement/ folder: the assistant has to write the rules."""
+    import shutil
+    for ext in (".kicad_pcb", ".kicad_pro", ".kicad_dru"):
+        shutil.copy(BY.with_suffix(ext), tmp_path / f"BY1515_NUCLEO{ext}")
+    (tmp_path / "placement").mkdir()
+    return tmp_path / "BY1515_NUCLEO.kicad_pcb", tmp_path / "placement" / "BY1515_NUCLEO.rules.json"
+
+
+@missing_by
+def test_f29_rules_written_blind_are_an_error(tmp_path):
+    """F29: with only the MCP, an assistant wrote {"barriers": [{"dru": ...}]} and then {"barrier": ...}. Both loaded as
+    valid rules and `place` repeated the same refusal word for word. Now they are an error that says where barriers go."""
+    import json
+    from mcp.server.mcpserver.exceptions import ToolError
+    from kicad_placement import mcp_server as m
+    board, rules = _by_without_rules(tmp_path)
+    for key in ("barriers", "barrier"):
+        rules.write_text(json.dumps({key: [{"dru": "barrera_tc"}, {"dru": "barrera_by"}]}), encoding="utf-8")
+        for tool in (m.place, m.measure):
+            with pytest.raises(ToolError) as e:
+                tool(str(board))
+            assert f'unknown key "{key}" (barriers go in "constraints", each with "type": "barrier")' in str(e.value)
+            assert "not placing" not in str(e.value)
+
+
+@missing_by
+def test_f29_refusal_gives_the_exact_form(tmp_path):
+    """F29: "translated into a "barrier" with "dru"" was read as a key "barrier" with a field "dru". The refusal (and the
+    warning of `measure`) now gives the constraint as it is written, with the clearance already in "min"."""
+    from kicad_placement import mcp_server as m
+    board, _ = _by_without_rules(tmp_path)
+    with pytest.raises(ValueError) as e:
+        actions.place(board)
+    for text in ('add to "constraints" in placement/BY1515_NUCLEO.rules.json',
+                 '{"type": "barrier", "dru": "barrera_tc", "min": 3.6, "nets": [...], "footprints": [...]}',
+                 '"dru": "barrera_by", "min": 3.6'):
+        assert text in str(e.value)
+    assert sum('"type": "barrier"' in a for a in m.measure(str(board))["warnings"]) == 2
+
+
+def test_f29_the_server_gives_the_format():
+    """F29: the format was only in the README, which an assistant with only the MCP does not see."""
+    from kicad_placement.mcp_server import INSTRUCTIONS
+    from kicad_placement.rules import TOP, TYPES
+    assert '"constraints"' in INSTRUCTIONS and '{"type": "barrier", "dru": ' in INSTRUCTIONS
+    assert all(f'"{k}"' in INSTRUCTIONS for k in TOP)
+    assert all(f'{{"type": "{t}"' in INSTRUCTIONS for t in TYPES)
+
+
+def test_f29_rules_check():
+    from kicad_placement.rules import check
+    assert check({"_note": "free", "source": "free", "constraints": [
+        {"type": "barrier", "dru": "x", "min": 3.6, "classes": ["ISO"], "source": "datasheet"}]}) == []
+    errors = check({"constraints": [
+        {"type": "barrier", "dru": "x"},
+        {"dru": "x"},
+        {"type": "barriers", "min": 1},
+        {"type": "edge", "ref": "J1", "edge": "up", "maximum": 1.0},
+        {"type": "barrier", "min": "3.6", "nets": "/GND_ISO"}],
+        "anchors": "C1"})
+    assert errors[0] == '"anchors" must be a list of strings'
+    assert errors[1].startswith('constraint 1 (barrier) is missing "min", needs at least one of "nets", "footprints", '
+                                '"classes"; expected {"type": "barrier", "dru": ')
+    assert errors[2].startswith('constraint 2 has no "type" (expected near, separate')
+    assert errors[3].startswith('constraint 3 has an unknown "type": "barriers"')
+    assert errors[4].startswith('constraint 4 (edge) "edge" must be "top", "bottom", "left" or "right", '
+                                'has an unknown key "maximum"; expected {"type": "edge"')
+    assert errors[5].startswith('constraint 5 (barrier) "min" must be a number, "nets" must be a list of strings;')
+    assert check([]) and check({"near": []})[0].startswith(
+        'unknown key "near" (constraints go in "constraints", each with "type": "near")')
+
+
+def test_f29_readme_example_follows_the_format():
+    """The README's example and tables cover every key the check knows, and the example passes the check."""
+    import json
+    import re
+    from pathlib import Path
+    from kicad_placement.rules import TOP, TYPES, check
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    section = readme[readme.index("## Rules"):readme.index("## Limitations")]
+    example = json.loads(re.search(r"```json\n(.*?)```", section, re.S).group(1))
+    assert check(example) == []
+    assert set(example) == set(TOP) and {c["type"] for c in example["constraints"]} == set(TYPES)
+
+
+@missing_by
+def test_f29_cli_says_it_without_a_traceback(tmp_path, capsys):
+    import json
+    from kicad_placement.cli import main
+    board, rules = _by_without_rules(tmp_path)
+    assert main(["place", str(board)]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("kicad-placement: error: not placing: ") and "Traceback" not in err
+    rules.write_text(json.dumps({"barriers": []}), encoding="utf-8")
+    assert main(["measure", str(board), "--rules", str(rules)]) == 2
+    assert 'unknown key "barriers"' in capsys.readouterr().err
+    rules.write_text("{", encoding="utf-8")
+    assert main(["measure", str(board), "--rules", str(rules)]) == 2
+    assert "is not valid JSON" in capsys.readouterr().err

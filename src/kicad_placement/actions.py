@@ -13,7 +13,17 @@ from .verify import Report, verify
 
 
 def read_rules(path: str | Path | None) -> dict | None:
-    return json.loads(Path(path).read_text(encoding="utf-8")) if path else None
+    """The rules file, checked (F29): an unknown key, constraint type or a missing key is an error that says so."""
+    if not path:
+        return None
+    try:
+        rules = json.loads(Path(path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise ValueError(f"the rules file {path} is not valid JSON: {e}") from e
+    from .rules import check
+    if errors := check(rules):
+        raise ValueError(f"the rules file {path} has errors: " + "; ".join(errors))
+    return rules
 
 
 def _write(res: dict, path: str | Path | None) -> None:
