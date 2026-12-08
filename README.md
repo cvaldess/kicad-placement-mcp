@@ -51,7 +51,7 @@ kicad-placement measure BY1515_NUCLEO.kicad_pcb --rules placement/BY1515_NUCLEO.
 kicad-placement place   BY1515_NUCLEO.kicad_pcb --rules placement/BY1515_NUCLEO.rules.json --png by1515-place.png
 ```
 
-> Status: alpha (0.1.0a4). It has been used on about ten real boards, two of them public (in
+> Status: alpha (0.1.0a5). It has been used on about ten real boards, two of them public (in
 > [tests/data](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests/data)). Expect wrong placements: please [report them](#reporting-a-failure). Read the
 > [limitations](#limitations) before trusting a proposal, and always review the result and run DRC before routing.
 
