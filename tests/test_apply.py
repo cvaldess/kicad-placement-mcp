@@ -28,6 +28,29 @@ def test_read_moves():
         read_moves({"summary": {}})
 
 
+def test_cli_says_what_it_applied(tmp_path, capsys):
+    """The terminal gets one line per part applied or left out and the outcome, not the whole report (the 44 parts that
+    stay in a conservative placement of BY1515 filled 66 lines): that goes to --json."""
+    from kicad_placement.apply import Report
+    from kicad_placement.cli import _applied
+    proposal = tmp_path / "place.json"
+    proposal.write_text(json.dumps({"placed": [{"ref": "C8", "x": 1, "y": 2.5, "angle": 270},
+                                               {"ref": "C9", "x": 3, "y": 4, "angle": 0}],
+                                    "rotations": [{"ref": "R5", "angle_after": 180}]}), encoding="utf-8")
+    rep = Report(applied=["C8", "R5"], unchanged=["C9"] * 44, locked_refs=["C7"], commit="placement: 2 parts",
+                 max_deviation_um=0.001)
+    _applied(rep, proposal)
+    assert capsys.readouterr().out.splitlines() == [
+        "C8       (   1.000,    2.500)   270°",
+        "R5         180°",
+        "locked in KiCad, not touched: C7",
+        "applied 2, unchanged 44; commit \"placement: 2 parts\", not saved; max deviation 0.001 µm; ok"]
+    _applied(Report(mismatched=["Q4: in KiCad (92.500, 58.000) 180°, in the file (90.500, 58.000) 180°"]), proposal)
+    assert capsys.readouterr().out.splitlines() == [
+        "does not match the file: Q4: in KiCad (92.500, 58.000) 180°, in the file (90.500, 58.000) 180°",
+        "applied 0, unchanged 0; refused, nothing applied (--force to apply anyway); NOT ok"]
+
+
 def test_f17_rotating_keeps_the_3d_models(monkeypatch):
     """kipy 0.9.2 drops the models when rotating; with a kipy that does not drop them (its main), they are not
     duplicated."""
@@ -128,8 +151,8 @@ for i in $(seq 120); do
   python -c "from kipy import KiCad; KiCad(socket_path='ipc:///tmp/api.sock').ping()" 2>/dev/null && break; sleep 1
 done
 A="python -X utf8 -m kicad_placement apply /w/board.kicad_pcb /w/moves.json --socket ipc:///tmp/api.sock"
-$A --force --save-as /w/saved.kicad_pcb > /w/rep1.json; echo $? > /w/rc1
-$A > /w/rep2.json; echo $? > /w/rc2
+$A --force --save-as /w/saved.kicad_pcb --json /w/rep1.json > /w/out1.txt; echo $? > /w/rc1
+$A --json /w/rep2.json > /w/out2.txt; echo $? > /w/rc2
 """
 
 
@@ -155,6 +178,8 @@ def test_apply_in_headless_kicad(tmp_path):
     assert not rep["mismatched"] and not rep["failures"] and rep["max_deviation_um"] <= 1.0
     assert not rep["lost_models"]               # F17: kipy dropped them when rotating (C8, R11, J2 and R5: 1 → 0)
     assert {r.split(":")[0] for r in rep["routed"]} == {"C8", "J2", "R11", "R5"}     # reported even when forced
+    out = (tmp_path / "out1.txt").read_text(encoding="utf-8").splitlines()
+    assert [x.split()[0] for x in out[:4]] == rep["applied"] and out[-1].endswith("; ok"), out
 
     # independent check: the board KiCad saved (format 11), read with the parser, pad by pad
     saved = read_board(tmp_path / "saved.kicad_pcb").by_ref()
@@ -177,6 +202,7 @@ def test_apply_in_headless_kicad(tmp_path):
     rep2 = json.loads((tmp_path / "rep2.json").read_text(encoding="utf-8"))
     assert (tmp_path / "rc2").read_text().strip() == "1" and not rep2["ok"] and not rep2["commit"]
     assert [d.split(":")[0] for d in rep2["mismatched"]] == ["R5"] and rep2["routed"]
+    assert "refused, nothing applied" in (tmp_path / "out2.txt").read_text(encoding="utf-8")
 
 
 # F17: if something (before, kipy's `orientation` setter) removes the 3D models from what is sent, `apply` has to see it

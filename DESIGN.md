@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F30 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F31 (and
 improvements M1–M4) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) or in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
@@ -183,15 +183,18 @@ did not know.
 
 1. **Before**: the open board must match the measured file footprint by footprint (1 µm, 0.01°); otherwise nothing is
    applied. Parts that get a new position do not count (a proposal can be applied on top of another); parts only
-   rotated do.
-2. Locked parts, repeated or missing references: not touched, reported.
+   rotated do, and so do parts the proposal leaves where they are (F31: conservative mode lists them too, and a part
+   moved by hand in KiCad went back to its place in the file without a word).
+2. Locked parts, repeated or missing references: not touched, reported (`locked_refs`, `not_found`, `duplicated`);
+   locking a part is the user's decision, so it does not make `ok` false.
 3. Parts with connected tracks: refused unless forced (`routed`).
 4. **After**: the pads of the moved parts are read back and compared with the model (1 µm); each footprint keeps its
    graphics, pads and 3D models (F17, F27).
 
 Tested in Docker against KiCad 10.99 headless (`tests/test_apply.py`: 0°, 90°, 270°, rotation only, a part on the back
-side; deviation 1 nm; the saved file read back matches pad by pad; applying twice is refused) and in the KiCad 10 GUI
-(the 47-part placement of BY1515 in one commit, undone by one Ctrl+Z).
+side; deviation 1 nm; the saved file read back matches pad by pad; applying an `orient` proposal twice is refused,
+because the rotated part no longer matches the file; a `place` proposal applied twice changes nothing the second
+time) and in the KiCad 10 GUI (the 47-part placement of BY1515 in one commit, undone by one Ctrl+Z).
 
 ## MCP server
 
@@ -272,3 +275,4 @@ Placing anchors (annealing, several candidates with their score); double-sided p
 | F28 | the doubtful-owner warning did not say where the capacitor went | chosen pin and why in the warning |
 | F29 | with only the MCP server, an assistant could not write a barrier: no format in sight, wrong keys ignored | format in the server's instructions; rules checked when read; the refusal gives the exact constraint |
 | F30 | a part placed by a `near` only said "pads towards their net" | the reason gives each `near`, measured where the part ended up |
+| F31 | `apply` put back, without a word, a part moved by hand that the conservative proposal leaves | parts left where they are are checked against KiCad too |

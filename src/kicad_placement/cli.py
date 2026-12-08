@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from . import actions
 from .rules import TOP, TYPES
@@ -43,6 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--force", action="store_true",
                    help="apply even if the open board does not match the file")
     p.add_argument("--save-as", help="save a copy after applying (for headless KiCad: kicad-cli api-server)")
+    p.add_argument("--json", help="the whole report as JSON")
     a = ap.parse_args(argv)
     try:
         return _run(a)
@@ -53,9 +55,9 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(a) -> int:
     if a.command == "apply":
-        rep = actions.apply(a.board, a.proposal, a.socket, a.force, a.save_as)
-        json.dump(rep.to_dict(), sys.stdout, ensure_ascii=False, indent=1)
-        print()
+        rep = actions.apply(a.board, a.proposal, a.socket, a.force, a.save_as, a.json)
+        _applied(rep, a.proposal)
+        _warnings(rep)
         return 0 if rep.ok else 1
     rules = actions.read_rules(a.rules)
     if a.command == "place":
@@ -84,6 +86,32 @@ def _run(a) -> int:
     print()
     _warnings(rep)
     return 0
+
+
+APPLY_LISTS = {"mismatched": "does not match the file", "routed": "tracks connected",
+               "locked_refs": "locked in KiCad, not touched", "rotation_not_90": "rotation not in 90° steps, not touched",
+               "not_found": "not on the board", "duplicated": "repeated reference, not touched",
+               "failures": "read-back check", "lost_models": "3D models lost",
+               "changed_footprints": "footprint changed"}
+
+
+def _applied(rep, proposal) -> None:
+    """What `apply` did, one line per part applied or left out, and the outcome (the whole report: --json)."""
+    from .apply import read_moves
+    moves = {m.ref: m for m in read_moves(json.loads(Path(proposal).read_text(encoding="utf-8")))}
+    for ref in rep.applied:
+        m = moves[ref]
+        where = "" if m.x is None else f"({m.x:8.3f}, {m.y:8.3f}) "
+        print(f"{ref:8s} {where}{m.angle:5.0f}°")
+    for key, label in APPLY_LISTS.items():
+        for x in getattr(rep, key):
+            print(f"{label}: {x}")
+    end = f"applied {len(rep.applied)}, unchanged {len(rep.unchanged)}"
+    if rep.commit:
+        end += f"; commit \"{rep.commit}\", not saved; max deviation {rep.max_deviation_um:g} µm"
+    elif rep.mismatched or rep.routed:
+        end += "; refused, nothing applied (--force to apply anyway)"
+    print(end + ("; ok" if rep.ok else "; NOT ok"))
 
 
 def _warnings(rep) -> None:

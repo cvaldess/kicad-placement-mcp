@@ -5,7 +5,9 @@ Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: savi
    was. Otherwise nothing is applied (unless `force`): the proposal was computed for another situation. Those that get
    a new position (`place`) do not count: the placer places them from scratch, so where they are changes nothing (a new
    placement can be applied on top of another). Those that are only rotated (`orient`) do: the rotation was computed
-   where they are.
+   where they are. So do those the proposal leaves where they are in the file (F31): conservative mode lists them in
+   `placed` too, and leaving them was decided on where they were in the file; one moved by hand in KiCad would go back
+   without a word.
    Nothing is applied either (unless `force`) if a part that changes has tracks connected: they would be left
    unconnected (BY1515, already routed: the placer moved 47 parts with no warning at all).
 2. The footprints are moved and rotated in a single commit. Locked ones are not touched, nor those that would need a
@@ -222,6 +224,14 @@ def _mismatch(fp, h: Footprint) -> str | None:
     return f"{h.ref}: in KiCad ({x:.3f}, {y:.3f}) {ang:g}°, in the file ({h.x:.3f}, {h.y:.3f}) {h.angle:g}°"
 
 
+def _stays(m: Move, h: Footprint | None) -> bool:
+    """The move leaves the part as the file has it: same position (or only rotated) and same rotation."""
+    if h is None:
+        return False
+    x, y = (h.x, h.y) if m.x is None else (m.x, m.y)
+    return math.dist((x, y), (h.x, h.y)) <= TOL_MM and _angle_diff(m.angle, h.angle) <= TOL_DEG
+
+
 def connected_tracks(board: Board, h: Footprint) -> int:
     """Track segments with an end on a pad of `h` (same net and layer)."""
     from shapely.geometry import Point
@@ -251,8 +261,8 @@ def apply(board: Board, moves: list[Move], kboard, force: bool = False,
     kicad = {_ref(f): f for f in fps if _ref(f) not in rep.duplicated}
     model = {h.ref: h for h in board.footprints if h.ref not in rep.duplicated}
 
-    # 1) the open board has to be the one in the file (except those that get a new position)
-    replaced = {m.ref for m in moves if m.x is not None}
+    # 1) the open board has to be the one in the file (except those that get a new position; F31: not the ones that stay)
+    replaced = {m.ref for m in moves if m.x is not None and not _stays(m, model.get(m.ref))}
     for ref in sorted((set(kicad) | set(model)) - replaced):
         f, h = kicad.get(ref), model.get(ref)
         if f is None or h is None:
@@ -262,10 +272,7 @@ def apply(board: Board, moves: list[Move], kboard, force: bool = False,
     # 1b) routed board: whatever changes position or rotation leaves its tracks unconnected
     for m in moves:
         h = model.get(m.ref)
-        if h is None:
-            continue
-        x, y = (h.x, h.y) if m.x is None else (m.x, m.y)
-        if math.dist((x, y), (h.x, h.y)) <= TOL_MM and _angle_diff(m.angle, h.angle) <= TOL_DEG:
+        if h is None or _stays(m, h):
             continue
         if ONLY_90 and TOL_DEG < (m.angle - h.angle) % 90 < 90 - TOL_DEG:
             continue                                         # will not be applied (rotation_not_90)

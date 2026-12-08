@@ -153,7 +153,8 @@ control pin Q2:1"*, *"stays: already complies where it is"*…), plus a before/a
 Before applying, `apply` checks that the board open in KiCad matches the file that was measured, part by part.
 Afterwards it reads the pads back and checks that every footprint is unchanged except for its position. If anything
 differs, it says so and reports `ok: false`. It refuses to move parts with tracks connected, unless you force it,
-because the routing would be left behind.
+because the routing would be left behind. Parts locked in KiCad are not touched: `apply` lists them and still
+reports `ok`, because locking them was your decision.
 
 ### Command line
 
@@ -163,7 +164,7 @@ The same actions without an assistant, in a terminal:
 kicad-placement measure board.kicad_pcb --png view.png --json measure.json [--rules rules.json]
 kicad-placement place   board.kicad_pcb --json place.json [--movable C1,C2,R5] [--conservative] [--rules rules.json]
 kicad-placement orient  board.kicad_pcb --json orient.json [--only C8,C10]
-kicad-placement apply   board.kicad_pcb place.json        # to the board open in KiCad
+kicad-placement apply   board.kicad_pcb place.json [--json apply.json]   # to the board open in KiCad
 ```
 
 On Windows, if the console shows mangled characters, run Python with `-X utf8`.
@@ -230,6 +231,7 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
 - Anchors are not placed: connectors, ICs, crystals and anything that is not a two-pad part stay where you put them.
 - Test points move only if a rule says so.
 - Rotations in 90° steps only.
+- Silkscreen is not considered: after applying, move the reference texts that the DRC flags.
 - Notes that depend on routing (keep away from a trace, Kelvin connections, differential pairs) are not modelled.
 - Decoupling capacitors are matched to their pins by position and pin type, and bulk capacitors also by the
   schematic. When the match is ambiguous, the tool says so and you need a `decoupling` rule.
@@ -247,10 +249,10 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F30 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F31 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 75 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 77 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
 - 21 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11

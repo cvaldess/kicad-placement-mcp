@@ -1,15 +1,16 @@
-"""Failures seen while using the tool on real projects (F1–F30, M1–M4; see DESIGN.md), pinned down as tests.
+"""Failures seen while using the tool on real projects (F1–F31, M1–M4; see DESIGN.md), pinned down as tests.
 
 This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
 private boards are kept outside the repository.
 """
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from shapely.geometry import box
 
 from kicad_placement import actions
-from kicad_placement.apply import Move, apply
+from kicad_placement.apply import Move, apply, read_moves
 from kicad_placement.kicad_pcb import read_board
 from kicad_placement.model import Footprint, Pad, Board, Via
 from kicad_placement.verify import Report, overlaps, verify
@@ -87,15 +88,18 @@ def test_f3_by1515_vias_tracks_and_warning():
     assert any(a.startswith("routed board: 437 track pieces and 96 vias") for a in rep.warnings)
 
 
-@missing_by
-def test_f3_apply_refuses_if_it_breaks_the_routing():
-    board = read_board(BY)
+def _kicad(board: Board, moved: dict | None = None):
+    """KiCad with `board` open and nothing applied (it fails if `apply` tries). `moved`: {ref: (x, y, angle)}, parts that
+    are somewhere else in KiCad than in the file."""
+    def where(h):
+        x, y, angle = (moved or {}).get(h.ref, (h.x, h.y, h.angle))
+        return SimpleNamespace(x=round(x * 1e6), y=round(y * 1e6)), SimpleNamespace(degrees=angle)
+
     fps = [SimpleNamespace(reference_field=SimpleNamespace(text=SimpleNamespace(value=h.ref)),
-                           position=SimpleNamespace(x=round(h.x * 1e6), y=round(h.y * 1e6)),
-                           orientation=SimpleNamespace(degrees=h.angle), locked=False) for h in board.footprints]
+                           position=where(h)[0], orientation=where(h)[1], locked=False) for h in board.footprints]
 
     class KBoard:
-        name = BY.name
+        name = Path(board.path).name
 
         def get_footprints(self):
             return fps
@@ -103,8 +107,14 @@ def test_f3_apply_refuses_if_it_breaks_the_routing():
         def begin_commit(self):
             raise AssertionError("it should not have applied")
 
+    return KBoard()
+
+
+@missing_by
+def test_f3_apply_refuses_if_it_breaks_the_routing():
+    board = read_board(BY)
     c8 = board.by_ref()["C8"]
-    rep = apply(board, [Move("C8", (c8.angle + 90) % 360)], KBoard())
+    rep = apply(board, [Move("C8", (c8.angle + 90) % 360)], _kicad(board))
     assert rep.routed == ["C8: 6 track segments"] and not rep.ok and not rep.commit
 
 
@@ -726,3 +736,25 @@ def test_f30_a_near_not_met_says_so():
                              {"type": "near", "a": "C1", "b": "U1", "max": 4}]}
     assert _near_note(board, c1, rules) == "near: 3.50 mm from U1:1 (max 1, not met); near: 3.50 mm from U1 (max 4)"
     assert _near_note(board, c1, {}) == ""
+
+
+# ------------------------------------------------------------------ F31
+
+@missing_by
+def test_f31_apply_sees_a_part_moved_by_hand_that_the_proposal_leaves():
+    """F31 (tutorial of `apply`, 08-12-2026): conservative mode lists in `placed` the 44 parts it leaves, with their
+    position in the file, and `apply` did not compare them with KiCad: LED1, moved 2 mm by hand and not saved, went back
+    to where the file has it, with no warning and in a commit called "placement". Q4 (an anchor) was refused."""
+    board = read_board(BY)
+    res, _ = actions.place(BY, actions.read_rules(RULES_BY), conservative=True)
+    moves = read_moves(res)
+    changed = {m.ref for m in moves if m.ref not in res["unchanged"]}
+    assert changed == {"R11", "C19", "C8"} and "LED1" in res["unchanged"]
+    led1 = board.by_ref()["LED1"]
+    rep = apply(board, moves, _kicad(board, {"LED1": (led1.x + 2, led1.y, led1.angle)}))
+    assert rep.mismatched == [f"LED1: in KiCad ({led1.x + 2:.3f}, {led1.y:.3f}) {led1.angle:g}°, "
+                              f"in the file ({led1.x:.3f}, {led1.y:.3f}) {led1.angle:g}°"]
+    assert not rep.ok and not rep.commit
+    # the same proposal, already applied: the parts it moves are where it says, and they still do not count
+    done = {m.ref: (m.x, m.y, m.angle) for m in moves if m.ref in changed}
+    assert not apply(board, moves, _kicad(board, done)).mismatched
