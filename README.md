@@ -58,14 +58,27 @@ kicad-placement place   BY1515_NUCLEO.kicad_pcb --rules placement/BY1515_NUCLEO.
 ## Video tutorials
 
 A tutorial series on using the server, in English and Spanish, on
-[YouTube](https://www.youtube.com/channel/UCoF7OY37a56M_nb7LaVT3qw). The first one: install kicad-placement-mcp and
-connect it to KiCad and Claude Code.
+[YouTube](https://www.youtube.com/channel/UCoF7OY37a56M_nb7LaVT3qw). Start with the first one:
 
 | English | Español |
 |---|---|
 | [![Install kicad-placement-mcp and connect it to KiCad and Claude Code](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/tutorial-01-install-en.jpg)](https://www.youtube.com/watch?v=UEVTmh68GQU) | [![Instalar kicad-placement-mcp y conectarlo a KiCad y Claude Code](https://raw.githubusercontent.com/cvaldess/kicad-placement-mcp/master/docs/images/tutorial-01-install-es.jpg)](https://www.youtube.com/watch?v=vhNcWyjkYH0) |
 
-All the videos: [docs/TUTORIALS.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/docs/TUTORIALS.md).
+The series so far:
+
+1. Install kicad-placement-mcp and connect it to KiCad and Claude Code
+   ([English](https://www.youtube.com/watch?v=UEVTmh68GQU), [español](https://www.youtube.com/watch?v=vhNcWyjkYH0))
+2. Is your KiCad board placed right? Measure it with kicad-placement-mcp
+   ([English](https://www.youtube.com/watch?v=qic1AQWBcTQ), [español](https://www.youtube.com/watch?v=g5AWH46PYdk))
+3. Fix only what's wrong on your KiCad board with kicad-placement-mcp
+   ([English](https://www.youtube.com/watch?v=FQSdZquiC7E), [español](https://www.youtube.com/watch?v=DzknqEzMIGE))
+4. What your KiCad schematic doesn't say: kicad-placement-mcp rules
+   ([English](https://www.youtube.com/watch?v=ekAAtTtCilQ), [español](https://www.youtube.com/watch?v=U8nx27GWUvc))
+5. Before it touches your board: how kicad-placement-mcp applies changes in KiCad
+   ([English](https://www.youtube.com/watch?v=fwfsrsnu1D4), [español](https://www.youtube.com/watch?v=kBnTsWkq714))
+
+All the videos, with their thumbnails:
+[docs/TUTORIALS.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/docs/TUTORIALS.md).
 
 ## Install
 
