@@ -44,18 +44,34 @@ def read_board(path: str | Path) -> Board:
     return board
 
 
+OUTLINE_WARNINGS = ("doubtful outline:", "not placed yet:")      # what outline_warning says
+
+
 def outline_warning(board: Board) -> list[str]:
-    """F5: an outline that leaves footprints outside is not the board's (or there are unplaced parts). It is measured
-    with the footprints of `board` as they are: in `place`, the "after" no longer counts the ones that were outside."""
+    """F5: an outline that leaves footprints outside is not the board's. F32: unless they are only parts the placer
+    moves, entirely outside: those are not placed yet (KiCad leaves them there after updating the PCB from the
+    schematic), and saying "doubtful outline" sent the assistant to check a good Edge.Cuts. It is measured with the
+    footprints of `board` as they are: in `place`, the "after" no longer counts the ones that were outside."""
     if board.outline is None:
         return []
+    from .verify import by_ref, unplaced
     zone = board.outline.buffer(1.0)
-    outside = sorted((h.ref for h in board.footprints if h.pads and not zone.contains(Point(h.x, h.y))),
-                     key=lambda r: (r.rstrip("0123456789"), len(r), r))
-    if not outside:
-        return []
-    return [f"doubtful outline: {len(outside)} footprints lie outside the Edge.Cuts read "
-            f"({', '.join(outside[:8])}{'…' if len(outside) > 8 else ''}); the edge check is not reliable"]
+    loose = by_ref(h.ref for h in board.footprints if unplaced(board, h))
+    outside = by_ref(h.ref for h in board.footprints
+                     if h.pads and h.ref not in loose and not zone.contains(Point(h.x, h.y)))
+    out = []
+    if loose:
+        out.append(f"not placed yet: {len(loose)} two-pad part{'s lie' if len(loose) > 1 else ' lies'} entirely outside "
+                   f"the board ({_some(loose)}), as KiCad leaves new parts after updating the PCB from the schematic; "
+                   "`place` places them")
+    if outside:
+        out.append(f"doubtful outline: {len(outside)} footprints lie outside the Edge.Cuts read ({_some(outside)}); "
+                   "the edge check is not reliable")
+    return out
+
+
+def _some(refs: list[str], n: int = 8) -> str:
+    return ", ".join(refs[:n]) + ("…" if len(refs) > n else "")
 
 
 # ------------------------------------------------------------------ vias and tracks

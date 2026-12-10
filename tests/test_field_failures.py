@@ -1,4 +1,4 @@
-"""Failures seen while using the tool on real projects (F1–F31, M1–M4; see DESIGN.md), pinned down as tests.
+"""Failures seen while using the tool on real projects (F1–F32, M1–M4; see DESIGN.md), pinned down as tests.
 
 This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
 private boards are kept outside the repository.
@@ -758,3 +758,81 @@ def test_f31_apply_sees_a_part_moved_by_hand_that_the_proposal_leaves():
     # the same proposal, already applied: the parts it moves are where it says, and they still do not count
     done = {m.ref: (m.x, m.y, m.angle) for m in moves if m.ref in changed}
     assert not apply(board, moves, _kicad(board, done)).mismatched
+
+
+# ------------------------------------------------------------------ F32
+
+def _just_updated(board):
+    """The board as KiCad leaves it after updating the PCB from the schematic, when the passives have no site yet: each
+    one outside the outline, below the board, in rows 1 mm apart, with its rotation. Without tracks, vias or zones."""
+    from kicad_placement.place import is_movable
+    from kicad_placement.verify import by_ref
+    x0, _, x1, y1 = board.outline.bounds
+    hs = board.by_ref()
+    x, y, tall = x0, y1 + 5, 0.0
+    for ref in by_ref(r for r, h in hs.items() if is_movable(h, {})):
+        h = hs[ref]
+        bx0, by0, bx1, by1 = h.courtyard.bounds
+        if x + bx1 - bx0 > x1:
+            x, y, tall = x0, y + tall + 1, 0.0
+        hs[ref] = h.move_to(x - bx0 + h.x, y - by0 + h.y)
+        x, tall = x + bx1 - bx0 + 1, max(tall, by1 - by0)
+    board.footprints = [hs[h.ref] for h in board.footprints]
+    board.tracks, board.vias, board.zones = [], [], []
+    return board
+
+
+@missing_ina
+def test_f32_parts_not_placed_yet():
+    """F32 (tutorial "a board from start to finish", 10-12-2026): right after updating the PCB from the schematic, the 61
+    passives of PRUEBA_INA lie below the board. `measure` said "doubtful outline" (the outline is fine), and its 61
+    edge lines pushed past the cut at 40 the 11 "IC without decoupling", which are the list of what is missing."""
+    p = _just_updated(read_board(INA))
+    rep = verify(p)
+    s = rep.summary()
+    assert (s["edge"], s["pins_without_decoupling"], s["score"]) == (61, 11, 2034.1)       # the metrics do not change
+    assert rep.warnings == [
+        "not placed yet: 61 two-pad parts lie entirely outside the board (C1, C2, C3, C4, C5, C6, C7, C8…), as KiCad "
+        "leaves new parts after updating the PCB from the schematic; `place` places them"]
+    lines = actions.problems(rep)
+    assert lines[0].startswith("edge: 61 two-pad parts entirely outside the board, not placed yet: C1, C2, C3, C4, ")
+    assert lines[0].endswith(", C23, D1, R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15, R16, R17, "
+                             "R18, R19, R20, R21, R22, R23, R24, R25, R26, R27, R28, R29, R30, R31, R32, R33, R34, R35, "
+                             "R36, R37")
+    assert lines[1:] == ["IC without decoupling: U1:1 (/+10V_G)", "IC without decoupling: U4:6 (/+10V_G)",
+                         "IC without decoupling: U2:1 (/+5V5_A)", "IC without decoupling: U5:8 (/+5V5_A)",
+                         "IC without decoupling: U8:7 (/+5V5_A)", "IC without decoupling: U7:7 (/+5V5_A)",
+                         "IC without decoupling: U2:8 (+12V)", "IC without decoupling: U3:8 (+12V)",
+                         "IC without decoupling: U1:8 (+12V)", "IC without decoupling: U6:8 (/+10V_AF)",
+                         "IC without decoupling: U3:1 (/VSRC)"]
+    # an anchor outside, or a passive half out and centred 2.5 mm off the board, still cast doubt on the outline; a
+    # passive across the edge is an edge problem, with its area outside
+    x0, _, _, y1 = p.outline.bounds                       # the left edge, x0, and the bottom one, y1, are straight
+    hs = p.by_ref()
+    hs["U1"] = hs["U1"].move_to(x0 + 20, y1 + 40)
+    hs["D1"] = hs["D1"].move_to(x0 - 2.5, y1 - 25)        # courtyard 7 × 3.5: 1 mm of it inside
+    hs["R1"] = hs["R1"].move_to(x0 + 40, y1)
+    p.footprints = [hs[h.ref] for h in p.footprints]
+    rep = verify(p)
+    assert rep.warnings[0].startswith("not placed yet: 59 two-pad parts") and rep.warnings[1:] == [
+        "doubtful outline: 2 footprints lie outside the Edge.Cuts read (D1, U1); the edge check is not reliable"]
+    lines = actions.problems(rep)
+    assert lines[0].startswith("edge: 59 two-pad parts entirely outside the board, not placed yet: C1, ")
+    assert "edge D1 courtyard: 21.0 mm² outside the board" in lines and "edge R1 courtyard: 2.161 mm² outside the board" in lines
+
+
+def test_f32_edge_gives_the_distance_in_mm_and_the_area_outside_in_mm2():
+    """F32: for a courtyard or a pad outside the board, `edge` gave the area outside in "mm" ("pad courtyard at -4.322
+    mm"): now `mm2`, and the line says what it is. A part entirely outside is not placed yet."""
+    from kicad_placement.verify import edge
+    r1 = _footprint("R1", 10, 1, [_pad("1", 9, 1, "A"), _pad("2", 11, 1, "B")], cy=box(7, -0.2, 13, 2.2))
+    r2 = _footprint("R2", 10, 30, [_pad("1", 9, 30, "A"), _pad("2", 11, 30, "B")], cy=box(7, 29, 13, 31))
+    u1 = _footprint("U1", 18, 10, [_pad("1", 19.75, 10, "A"), _pad("2", 18, 12, "B"), _pad("3", 18, 8, "C")])
+    u2 = _footprint("U2", 10, 18, [_pad("1", 10, 19.2, "A")])
+    found = edge(Board("x", "", [r1, r2, u1, u2], box(0, 0, 20, 20)), 0.5, set())
+    assert found == [{"ref": "R1", "pad": "courtyard", "mm2": 1.2}, {"ref": "R2", "unplaced": True},
+                     {"ref": "U1", "pad": "1", "mm2": 0.25}, {"ref": "U2", "pad": "1", "mm": 0.3}]
+    assert actions.problems(Report(edge=found)) == [
+        "edge: 1 two-pad part entirely outside the board, not placed yet: R2",
+        "edge R1 courtyard: 1.2 mm² outside the board", "edge U1 pad 1: 0.25 mm² outside the board",
+        "edge U2 pad 1 at 0.3 mm from the edge"]

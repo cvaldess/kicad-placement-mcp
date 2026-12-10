@@ -9,7 +9,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .kicad_pcb import read_board
-from .verify import Report, verify
+from .verify import Report, by_ref, verify
 
 
 def read_rules(path: str | Path | None) -> dict | None:
@@ -144,7 +144,12 @@ def who(r: dict) -> str:
 def problems(rep: Report, maximum: int = 40) -> list[str]:
     """What the placement breaks, one line per problem (the detail is in the JSON)."""
     out = [f"overlap {s['a']}–{s['b']} {s['mm2']} mm²" for s in rep.overlaps]
-    out += [f"edge {c['ref']} pad {c['pad']} at {c['mm']} mm" for c in rep.edge]
+    if loose := by_ref(c["ref"] for c in rep.edge if c.get("unplaced")):     # F32: one line, so the rest fits
+        out.append(f"edge: {len(loose)} two-pad part{'s' if len(loose) > 1 else ''} entirely outside the board, "
+                   f"not placed yet: {', '.join(loose)}")
+    out += [f"edge {c['ref']} " + ("courtyard" if c["pad"] == "courtyard" else f"pad {c['pad']}")
+            + (f": {c['mm2']} mm² outside the board" if "mm2" in c else f" at {c['mm']} mm from the edge")
+            for c in rep.edge if not c.get("unplaced")]
     out += [f"via {v['via_net'] or 'no net'} at ({v['x']:.2f}, {v['y']:.2f}) "
             + (f"on {v['ref']}:{v['pad']}" if v["net"] and v["net"] == v["via_net"]
                else f"{v['mm']} mm from {v['ref']}:{v['pad']} ({v['net'] or 'no net'})") for v in rep.vias]

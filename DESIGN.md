@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F31 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F32 (and
 improvements M1–M4) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) or in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
@@ -73,7 +73,10 @@ usually goes wrong: the orientation of the passives and the decoupling.
 - Overlaps of courtyard ∪ pads. A through-hole part on the other side takes only its pads (like KiCad's DRC, which
   compares courtyards side by side: F2). Pads of the same net of two parts touching is not an overlap (F11).
 - Copper closer than 0.5 mm to the edge; passives with their courtyard inside the board (F9). Connectors overhang on
-  purpose (`edge_exempt`).
+  purpose (`edge_exempt`). Each problem gives the distance to the edge in mm, or the area outside the board in mm².
+- Parts not placed yet (F32): after updating the PCB from the schematic, KiCad leaves the new parts outside the board.
+  The two-pad parts lying entirely outside get their own warning and one problem line, so the other problems still
+  fit in the list. The "doubtful outline" warning is left for anchors outside, or parts only partly outside.
 - Pads on vias or tracks of other nets, at the net-class clearance (F3, F25). A part's own routing does not count:
   what leaves its pads along tracks of its net up to the first branch or another part's pad, with the vias on the way.
 - Parts in keepout areas drawn in KiCad (F18): `footprints` forbids the courtyard on its side, `pads` the copper.
@@ -276,3 +279,4 @@ Placing anchors (annealing, several candidates with their score); double-sided p
 | F29 | with only the MCP server, an assistant could not write a barrier: no format in sight, wrong keys ignored | format in the server's instructions; rules checked when read; the refusal gives the exact constraint |
 | F30 | a part placed by a `near` only said "pads towards their net" | the reason gives each `near`, measured where the part ended up |
 | F31 | `apply` put back, without a word, a part moved by hand that the conservative proposal leaves | parts left where they are are checked against KiCad too |
+| F32 | right after updating the PCB from the schematic, `measure` blamed the outline, its 61 edge lines hid the ICs without decoupling, and it gave an area in mm | "not placed yet" warning and one problem line for them; the area outside in mm² |

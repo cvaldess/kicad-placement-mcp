@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from shapely.geometry import box
+from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from .model import Footprint, Pad, Board, is_power, is_ground
@@ -77,8 +78,8 @@ def verify(board: Board, rules: dict | None = None) -> Report:
     from .copper import foreign_copper
     rep.vias, rep.tracks = foreign_copper(board, [h for h in board.footprints if _counts(h)])
     rep.keepouts = in_keepouts(board)
-    from .kicad_pcb import outline_warning          # the reader's speaks of the board as read: measure the current one
-    rep.warnings = [a for a in board.warnings if not a.startswith("doubtful outline")] + outline_warning(board) \
+    from .kicad_pcb import OUTLINE_WARNINGS, outline_warning    # the reader's speak of the board as read: measure the current one
+    rep.warnings = [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \
         + dru_warnings(board, rules) + routed_warning(board) + decoupling_warnings(board, rules)
     return rep
 
@@ -181,9 +182,27 @@ def is_passive(h: Footprint) -> bool:
     return len(h.pads) == 2 and pre is not None and pre.group(0) in PASSIVE_PREFIXES
 
 
+def by_ref(refs) -> list[str]:
+    """References in the order a person reads them: C2 before C10."""
+    return sorted(refs, key=lambda r: (r.rstrip("0123456789"), len(r), r))
+
+
+def unplaced(board: Board, h: Footprint) -> bool:
+    """F32: a part the placer moves lying entirely outside the board is not placed yet (KiCad leaves new parts there
+    after updating the PCB from the schematic): neither a doubtful outline nor an edge problem to list one by one."""
+    from .place import is_movable
+    if board.outline is None or not is_movable(h, {}):
+        return False
+    shape = h.courtyard if h.courtyard is not None else unary_union([p.polygon() for p in h.pads])
+    return not board.outline.intersects(shape)
+
+
 def edge(board: Board, minimum: float, exempt: set[str]) -> list[dict]:
     """Copper closer than `minimum` to the edge (like KiCad's "copper to edge"); for passives, also a courtyard outside
-    the board: the same criterion the placer uses (F9). Connectors stick out on purpose."""
+    the board: the same criterion the placer uses (F9). Connectors stick out on purpose.
+
+    Each entry gives the distance to the edge in `mm` (copper inside the board) or the area outside it in `mm2` (F32:
+    both went in `mm`); a part not placed yet carries only `unplaced`."""
     if board.outline is None:
         return []
     border = board.outline.boundary
@@ -191,19 +210,28 @@ def edge(board: Board, minimum: float, exempt: set[str]) -> list[dict]:
     for h in board.footprints:
         if h.ref in exempt:
             continue
-        if is_passive(h) and h.courtyard is not None and not board.outline.buffer(1e-3).contains(h.courtyard):
-            out.append({"ref": h.ref, "pad": "courtyard", "mm": -round(h.courtyard.difference(board.outline).area, 3)})
+        if unplaced(board, h):
+            out.append({"ref": h.ref, "unplaced": True})
             continue
-        worst = None
+        if is_passive(h) and h.courtyard is not None and not board.outline.buffer(1e-3).contains(h.courtyard):
+            out.append({"ref": h.ref, "pad": "courtyard", "mm2": round(h.courtyard.difference(board.outline).area, 3)})
+            continue
+        worst = None                    # (pad, area outside, distance): the pad most outside, else the closest
         for p in h.pads:
             if not p.copper or not any(c.endswith(".Cu") for c in p.layers):
                 continue
             g = p.polygon()
-            d = border.distance(g) if board.outline.contains(g) else -g.difference(board.outline).area
-            if d < minimum and (worst is None or d < worst[1]):
-                worst = (p.number, d)
+            if board.outline.contains(g):
+                d, a = border.distance(g), 0.0
+                if d >= minimum:
+                    continue
+            else:
+                d, a = 0.0, g.difference(board.outline).area
+            if worst is None or (-a, d) < (-worst[1], worst[2]):
+                worst = (p.number, a, d)
         if worst:
-            out.append({"ref": h.ref, "pad": worst[0], "mm": round(worst[1], 3)})
+            out.append({"ref": h.ref, "pad": worst[0], **({"mm2": round(worst[1], 3)} if worst[1] > 0
+                                                           else {"mm": round(worst[2], 3)})})
     return out
 
 
