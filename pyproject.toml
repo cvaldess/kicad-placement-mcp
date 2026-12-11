@@ -1,6 +1,6 @@
 [project]
 name = "kicad-placement-mcp"
-version = "0.1.0a8"
+version = "0.1.0a9"
 description = "Agent-assisted component placement for KiCad PCB design. Alpha."
 readme = "README.md"
 license = "GPL-3.0-or-later"
