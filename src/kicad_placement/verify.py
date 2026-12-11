@@ -652,9 +652,19 @@ def is_source(h: Footprint) -> bool:
     return kinds <= {"unspecified", ""} and len(power) >= 2
 
 
+_ENABLE = re.compile(r"^(~\{)?N?(EN|ENABLE|ON|ON/OFF|SHDN|SHUTDOWN|CE|INH|RUN|EN/UVLO)\}?(_?N|#)?(_\d+)?$", re.I)
+
+
+def is_enable(p: Pad) -> bool:
+    """F33: an enable pin (EN, ON, SHDN, CE…) tied to a supply takes no capacitor: TLV767, the 1 µF goes on IN and EN
+    is a logic input. Not a decoupling target, even on a regulator, unless the schematic types it as power."""
+    return p.pin_type not in ("power_in", "power_out") and bool(_ENABLE.match(p.function or ""))
+
+
 def _power_pins(net: str, nets, own: Footprint) -> list[tuple[Footprint, Pad]]:
-    """IC pins (not connectors) of a power net: power_in/power_out, or all those of a source."""
-    cand = [(h, p) for h, p in nets.get(net, []) if h is not own and len(h.pads) >= 3 and not is_connector(h)]
+    """IC pins (not connectors) of a power net: power_in/power_out, or all those of a source but its enable (F33)."""
+    cand = [(h, p) for h, p in nets.get(net, [])
+            if h is not own and len(h.pads) >= 3 and not is_connector(h) and not is_enable(p)]
     pw = [(h, p) for h, p in cand if p.pin_type in ("power_in", "power_out") or is_source(h)]
     return pw or cand
 

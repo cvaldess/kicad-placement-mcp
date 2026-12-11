@@ -259,6 +259,24 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
     complied = {r for r in staying if done[r].reason.startswith("stays: already complies")}   # they pay MOVE_PENALTY
     complied |= set(nudged)                    # F26: the same, from where they were
 
+    # F33: the pins a pending capacitor is bound to, by a rule or by its owner in the schematic. A bulk capacitor with a
+    #      doubtful owner does not take them while it has others: on a private board, C22 (U7 or U8) took U8:8, then
+    #      C30 (owner U8) went there too and U7:8 got none
+    claimed: dict[tuple[str, str], set[str]] = {}
+    nets0 = board.nets()
+    for ref, h in pend.items():
+        net = _decoupling_of(h, nets0, assigned)
+        if not net or ref in staying:
+            continue
+        if ref in assigned:
+            keys = [tuple(assigned[ref].split(":", 1))]
+        elif is_bulk(h) and schematic_owner(board, h, net, nets0)[0]:
+            keys = [(x.ref, q.number) for x, q in decoupling_pads(board, h, net, nets0)[0]]
+        else:
+            continue
+        for k in keys:
+            claimed.setdefault(k, set()).add(ref)
+
     # 1) greedy; what finds no room is retried at the end, with everything else already placed
     for _ in range(2):
         rest = []
@@ -269,11 +287,13 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             if conservative:                   # F15: the site of those not placed yet stays reserved
                 already = {h.ref for h in placed}
                 ob = obst.plus([pend[x] for x in pend if x != ref and x not in already])
-            r = _place_one(current, current.nets(), pend[ref], ob, interior, assigned, served, restr, raster)
+            r = _place_one(current, current.nets(), pend[ref], ob, interior, assigned, served, restr, raster,
+                           claimed=claimed)
             if r is None and ref in own:       # does not fit next to the pin without decoupling: next to its own
                 assigned[ref] = own.pop(ref)
                 why[ref] = why[ref].split(";")[0] + f"; does not fit next to the other pin: stays with {assigned[ref]}"
-                r = _place_one(current, current.nets(), pend[ref], ob, interior, assigned, served, restr, raster)
+                r = _place_one(current, current.nets(), pend[ref], ob, interior, assigned, served, restr, raster,
+                               claimed=claimed)
             if r is None:
                 rest.append(ref)
                 continue
@@ -311,6 +331,23 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             continue        # the only one of its pin: better blocked but close than far (a private board: C55 went 5.8 mm from U8:47);
                             # a short, no (F26): as a reserve, or no room
         r = _place_one(current, nets, h, obst, interior, assigned, served, restr, raster, reserve=True)
+        # F33: a reserve that no longer decouples its pin (> DECOUPLING_RADIUS, as `measure` counts it) is worse than
+        #      sharing a pin of its kind that already has one, at a site where it is not blocked (BY1515: C4 went 18 mm
+        #      from U1:4 and U2:8 had room; a reserve 5.5 mm from its pin still decouples it, so it stays)
+        if ref not in assigned and (r is None or _pin_distance(current, [k for k, _ in pins], r[0]) > DECOUPLING_RADIUS):
+            shared = _place_one(current, nets, h, obst, interior, assigned, set(), restr, raster, unblocked=True)
+            if shared is not None:
+                cand, reason, detail, pin, _ = shared
+                assigned[ref] = f"{pin[0]}:{pin[1]}"
+                placed.append(cand)
+                obst.include(cand)
+                raster.put(cand)
+                reason = f"{reason}: no room next to {where}, so it shares the pin"
+                if ref in why:
+                    reason = f"where it was: {why[ref]} → {reason}"
+                done[ref] = Placed(ref, round(cand.x, 3), round(cand.y, 3), cand.angle, reason, detail)
+                pending.remove(ref)
+                continue
         if r is None:
             reasons[ref] = (f"decoupling of {where}: does not fit at ≤ {DECOUPLING_RADIUS - 1:g} mm, nor as a reserve "
                             f"at ≤ {RADII[-1]:g} mm")
@@ -401,7 +438,10 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
         blocked = [d["ref"] for d in decoupling(result, assigned, raster) if d["blocked"] and d["ref"] in rotate]
     if blocked:
         footprints = list(result.footprints)
+        fixed: set[str] = set()
         for ref in blocked:
+            if ref in fixed:
+                continue
             i = next(k for k, h in enumerate(footprints) if h.ref == ref)
             h = footprints[i]
             others = footprints[:i] + footprints[i + 1:]
@@ -410,6 +450,21 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             r = _place_one(current, current.nets(), h, _Obstacles(others, exempt), interior, assigned, served,
                            constraints(ref, h, others) + surroundings(ref), raster, unblocked=True)
             c = done[ref]
+            if r is None and (swap := _the_other_way_round(
+                    board, footprints, i, assigned, rotate, raster, interior, exempt, served,
+                    lambda x, f, rest: constraints(x, f, rest) + surroundings(x))) is not None:
+                k, rm, rh = swap
+                footprints[k], footprints[i] = rm[0], rh[0]
+                mate = rm[0].ref
+                for who, (cand, reason, detail, _, _), note in (
+                        (mate, rm, f"placed again before {ref}, of the same pin, so that neither blocks the other"),
+                        (ref, rh, f"blocked with everything placed: placed again after {mate}, of the same pin")):
+                    d = done[who]
+                    before = d.reason.split(" → ")[0] + " → " if " → " in d.reason else ""
+                    d.x, d.y, d.angle, d.detail = round(cand.x, 3), round(cand.y, 3), cand.angle, detail
+                    d.reason = f"{before}{reason} ({note})"
+                fixed |= {ref, mate}
+                continue
             if r is None:
                 raster.put(h)
                 c.reason += "; stays blocked: there is no other site where it is not"
@@ -567,13 +622,13 @@ def _score(board: Board, nets: dict, c: Footprint, obst: _Obstacles, pin: tuple 
 
 
 def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interior, assigned: dict,
-               served: set, restr=(), raster=None, reserve: bool = False,
-               unblocked: bool = False) -> tuple[Footprint, str, str, tuple | None, float] | None:
+               served: set, restr=(), raster=None, reserve: bool = False, unblocked: bool = False,
+               claimed: dict | None = None) -> tuple[Footprint, str, str, tuple | None, float] | None:
     """`reserve` (F20): a decoupling capacitor may end up farther from its pin than DECOUPLING_RADIUS - 1. `unblocked`
     (F21): only a site where it is not blocked is valid, measured with everyone's assignment (the rail may be another
-    capacitor)."""
+    capacitor). `claimed` (F33): pins pending capacitors are bound to."""
     power_net = _decoupling_of(h, nets, assigned)
-    pins = _target_pins(board, nets, h, power_net, assigned, served) if power_net else []
+    pins = _target_pins(board, nets, h, power_net, assigned, served, claimed) if power_net else []
     if power_net and not pins:          # capacitor without an IC pin on its net (e.g. an input one): a normal passive
         power_net = None
     dests = _destinations(nets, h, power_net)
@@ -640,8 +695,61 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
     return None
 
 
-def _target_pins(board, nets, h, net, assigned, served) -> list[tuple[tuple[str, str], tuple[float, float]]]:
-    """Power pins this capacitor may go to: the assigned one, or those that do not have their own yet."""
+def _the_other_way_round(board: Board, footprints: list[Footprint], i: int, assigned: dict, rotate: set, raster,
+                         interior, exempt, served, restr_of):
+    """F33: a capacitor left blocked towards another one of its same pin (its rail), with no other site: both placed
+    again the other way round, the other one first (BY1515: C5, 1 µF, took the site at U2:8 that only fits rotated 90°,
+    and C4, sharing the pin, ended up on the side of its ground pad). Taken only if neither ends up blocked.
+    `raster` comes without footprints[i] and is left that way when nothing changes. → (index of the other, its
+    placement, the placement of footprints[i]) or None."""
+    h = footprints[i]
+    pin = assigned.get(h.ref)
+    for k, m in enumerate(footprints):
+        if k == i or m.ref not in rotate or pin is None or assigned.get(m.ref) != pin:
+            continue
+        rest = [x for j, x in enumerate(footprints) if j not in (i, k)]
+        raster.lift(m)
+        current = replace(board, footprints=rest)
+        rm = _place_one(current, current.nets(), m, _Obstacles(rest, exempt), interior, assigned, served,
+                        restr_of(m.ref, m, rest), raster, unblocked=True)
+        if rm is not None:
+            raster.put(rm[0])
+            current = replace(board, footprints=rest + [rm[0]])
+            rh = _place_one(current, current.nets(), h, _Obstacles(current.footprints, exempt), interior, assigned,
+                            served, restr_of(h.ref, h, current.footprints), raster, unblocked=True)
+            if rh is not None:
+                raster.put(rh[0])
+                for again in (False, True):     # the first one was placed without its rail: once more, with it there
+                    if again:
+                        raster.lift(rm[0])
+                        current = replace(board, footprints=rest + [rh[0]])
+                        r2 = _place_one(current, current.nets(), m, _Obstacles(current.footprints, exempt), interior,
+                                        assigned, served, restr_of(m.ref, m, current.footprints), raster, unblocked=True)
+                        raster.put(r2[0] if r2 is not None else rm[0])
+                        if r2 is None:
+                            break
+                        rm = r2
+                    both = replace(board, footprints=rest + [rm[0], rh[0]])
+                    if not any(d["blocked"] for d in decoupling(both, assigned, raster) if d["ref"] in (h.ref, m.ref)):
+                        return k, rm, rh
+                raster.lift(rh[0])
+            raster.lift(rm[0])
+        raster.put(m)
+    return None
+
+
+def _pin_distance(board: Board, keys: list[tuple[str, str]], h: Footprint) -> float:
+    """From the centre of `h` to the nearest of those pins (pad centres, as `measure` counts decoupling)."""
+    hs = board.by_ref()
+    return min((math.dist((q.x, q.y), (h.x, h.y)) for r, n in keys if r in hs for q in hs[r].pads if q.number == n),
+               default=math.inf)
+
+
+def _target_pins(board, nets, h, net, assigned, served,
+                 claimed: dict | None = None) -> list[tuple[tuple[str, str], tuple[float, float]]]:
+    """Power pins this capacitor may go to: the assigned one, or those that do not have their own yet. F33: "their own"
+    of its kind, bulk or small (PRUEBA_INA: C2, 100 nF, took U2:8 first and the three 1 µF shared U1:8 and U3:8),
+    and a bulk one leaves the pins another pending capacitor is bound to."""
     if h.ref in assigned:
         r, n = assigned[h.ref].split(":", 1)
         ic = board.by_ref().get(r)
@@ -650,6 +758,10 @@ def _target_pins(board, nets, h, net, assigned, served) -> list[tuple[tuple[str,
     # F19: those of its sheet; bulk ones, to their schematic owner or to the sources (bucks with their inductor
     # included); small ones, to the ICs that consume. See verify.decoupling_pads
     akin, pins = decoupling_pads(board, h, net, nets)
+    thick, hs = is_bulk(h), board.by_ref()
+    served = served & {tuple(v.split(":", 1)) for r, v in assigned.items() if r in hs and is_bulk(hs[r]) == thick}
+    if claimed and thick:
+        served = served | {k for k, refs in claimed.items() if refs - {h.ref}}
     free = [(hh, p) for hh, p in akin if (hh.ref, p.number) not in served]
     if not free:
         free = [(hh, p) for hh, p in pins if (hh.ref, p.number) not in served]

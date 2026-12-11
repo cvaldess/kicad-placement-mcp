@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F32 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F33 (and
 improvements M1–M4) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) or in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
@@ -115,9 +115,12 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    then the rest, each time the one with most connections to what is already placed.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
-   all pins of a source (a regulator, or a converter without pin types that touches two power nets). Large capacitors
-   (≥ 1 µF) prefer regulators and converters. A buck converter is recognised by a pin to an inductor whose other pad is
-   a supply; the inductor's output pad is a target for bulk capacitors (F19). The rules can fix any assignment.
+   all pins of a source (a regulator, or a converter without pin types that touches two power nets). An enable pin
+   (EN, ON, SHDN, CE…) tied to the supply is not one, unless the schematic types it as power: it takes no capacitor
+   (F33). Large capacitors (≥ 1 µF) prefer regulators and converters. A buck converter is recognised by a pin to an
+   inductor whose other pad is a supply; the inductor's output pad is a target for bulk capacitors (F19). The rules
+   can fix any assignment. While placing, each capacitor goes to a pin without one of its kind (bulk or small), and a
+   bulk one with a doubtful owner leaves the pins another capacitor is bound to, by a rule or by its owner (F33).
 3. **Owner from the schematic** (F19, bulk capacitors only): the part of its sheet, with a pin on the net, drawn nearest
    to it (IC, connector, buzzer or output inductor). If the second is almost as close (< 1.5×), it is not decided and
    the placer warns, naming the pin it chose and, when it is neither candidate, why (F28). Small capacitors ignore
@@ -127,9 +130,11 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    exit (1 mm in front of its tip) and missing a `near` are penalised (100 per mm: rules beat lengths). The best 10 are
    measured with the local route.
 5. **Improvement**: each part is lifted and placed again with all the others in place (fixes chains the greedy pass
-   leaves wrong). Then an orientation pass, and blocked decoupling is measured again and re-placed (F21).
+   leaves wrong). Then an orientation pass, and blocked decoupling is measured again and re-placed (F21). Two
+   capacitors of the same pin, one blocking the other with no other site, are placed again the other way round (F33).
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
-   and says so. `no_room` always says why.
+   and says so. If that is more than 6 mm from the pin, it no longer decouples it: the capacitor first tries to share a
+   pin of its kind that already has one, at a site where it is not blocked (F33). `no_room` always says why.
 
 On BY1515 (all 47 passives removed and placed again; version 0.1.0a1, the same run as the image in the README):
 
@@ -280,3 +285,4 @@ Placing anchors (annealing, several candidates with their score); double-sided p
 | F30 | a part placed by a `near` only said "pads towards their net" | the reason gives each `near`, measured where the part ended up |
 | F31 | `apply` put back, without a word, a part moved by hand that the conservative proposal leaves | parts left where they are are checked against KiCad too |
 | F32 | right after updating the PCB from the schematic, `measure` blamed the outline, its 61 edge lines hid the ICs without decoupling, and it gave an area in mm | "not placed yet" warning and one problem line for them; the area outside in mm² |
+| F33 | an enable pin tied to the supply taken for a pin to decouple: a regulator's input got no capacitor | enable pins are not targets; served by kind; pins bound to another capacitor left to it; share a pin rather than go far; two capacitors of one pin placed the other way round |

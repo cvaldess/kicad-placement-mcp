@@ -1,4 +1,4 @@
-"""Failures seen while using the tool on real projects (F1–F32, M1–M4; see DESIGN.md), pinned down as tests.
+"""Failures seen while using the tool on real projects (F1–F33, M1–M4; see DESIGN.md), pinned down as tests.
 
 This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
 private boards are kept outside the repository.
@@ -836,3 +836,52 @@ def test_f32_edge_gives_the_distance_in_mm_and_the_area_outside_in_mm2():
         "edge: 1 two-pad part entirely outside the board, not placed yet: R2",
         "edge R1 courtyard: 1.2 mm² outside the board", "edge U1 pad 1: 0.25 mm² outside the board",
         "edge U2 pad 1 at 0.3 mm from the edge"]
+
+
+# ------------------------------------------------------------------ F33
+
+def test_f33_enable_pins():
+    from kicad_placement.verify import is_enable
+    pins = {n: Pad("5", "+12V", 0, 0, 1, 1, 0, "rect", "smd", ("F.Cu",), function=n, pin_type=t)
+            for n, t in (("EN_5", "input"), ("ON_4", "input"), ("~{SHDN}", "input"), ("EN/UVLO", "passive"),
+                         ("IN_8", "power_in"), ("OUT_8", "passive"), ("CHIP_PU", "input"), ("EN", "power_in"))}
+    assert [n for n, p in pins.items() if is_enable(p)] == ["EN_5", "ON_4", "~{SHDN}", "EN/UVLO"]
+
+
+@missing_ina
+def test_f33_each_regulator_input_gets_its_capacitor():
+    """F33 (tutorial "a board from start to finish"): the three TLV767 of PRUEBA_INA have EN tied to +12V, and the
+    placer took EN for a pin to decouple: C3 and C2 went to EN and U3:8 (IN) got no 1 µF. The datasheet asks for the
+    capacitor on IN; EN is a logic input. Also, C2 (100 nF) took U2:8 first, and a pin with a small capacitor counted as
+    served for the 1 µF ones. Now each IN gets one 1 µF, as the designer did, without rules."""
+    from kicad_placement.place import place
+    from kicad_placement.verify import decoupling_pins
+    board = read_board(INA)
+    assert sorted(f"{h.ref}:{p.number}" for h, p in decoupling_pins("+12V", board.nets(), None)) == [
+        "U1:8", "U2:8", "U3:8"]
+    p = _just_updated(board)
+    asg: dict = {}
+    new, placed, no_room = place(p, {}, assignment=asg)
+    reason = {c.ref: c.reason for c in placed}
+    assert {r: reason[r] for r in ("C3", "C5", "C7", "C11")} == {
+        "C3": "decoupling of U1:8", "C5": "decoupling of U3:8", "C7": "decoupling of U2:8", "C11": "decoupling of U4:6"}
+    assert not no_room and not any(f"{u}:5" in r for r in reason.values() for u in ("U1", "U2", "U3"))
+    s = verify(new, {"decoupling": asg}).summary()
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.2)
+
+
+@missing_by
+def test_f33_two_capacitors_of_one_pin():
+    """F33: without EN, C4 and C5 of BY1515 share U2:8 (IN). C5, the smaller one, took first the site at the pin, which
+    only fits rotated 90°; C4 had only U1:4 left, with no room, and went as a reserve 18 mm away. Now it shares the pin
+    instead of going far, and the two are placed again the other way round so that neither blocks the other: the same
+    sites as before F33, when C5 went to EN."""
+    pin = {d["ref"]: f"{d['ic']}:{d['pin']}" for d in verify(read_board(BY)).decoupling}
+    assert pin["C4"] == pin["C5"] == "U2:8"                     # as the designer placed them; C5 was taken to EN
+    res, rep = actions.place(BY, actions.read_rules(RULES_BY))
+    c = {x["ref"]: x for x in res["placed"]}
+    assert (c["C4"]["x"], c["C4"]["y"], c["C4"]["angle"]) == (71.0, 74.5, 270.0)
+    assert (c["C5"]["x"], c["C5"]["y"], c["C5"]["angle"]) == (71.5, 71.0, 180.0)
+    assert c["C4"]["reason"] == ("decoupling of U2:8 (placed again before C5, of the same pin, so that neither "
+                                 "blocks the other)")
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.3
