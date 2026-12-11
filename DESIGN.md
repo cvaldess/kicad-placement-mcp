@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F35 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F36 (and
 improvements M1–M4) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) or in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
@@ -135,6 +135,9 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    measured with the local route. A tie in cost goes to the candidate generated first (a stable sort, on the cost
    rounded to 1e-9), so the result is the same on every machine: before 0.1.0a7, ties fell in an order that depended
    on the CPU, as numpy sorts with AVX-512 where there is one, and the same run scored 41.0, 41.5 or 41.8.
+   Nor does the result depend on where, or with what rotation, the parts lay before placing (F36). A part's pose is
+   computed from its local coordinates rounded to 1 nm, KiCad's unit, so it depends only on where it goes. The local
+   routes use a global grid, whose cells do not move with the extent of the board.
 5. **Improvement**: each part is lifted and placed again with all the others in place (fixes chains the greedy pass
    leaves wrong). Then an orientation pass, and blocked decoupling is measured again and re-placed (F21). Two
    capacitors of the same pin, one blocking the other with no other site, are placed again the other way round (F33).
@@ -294,3 +297,4 @@ Placing anchors (annealing, several candidates with their score); double-sided p
 | F33 | an enable pin tied to the supply taken for a pin to decouple: a regulator's input got no capacitor | enable pins are not targets; served by kind; pins bound to another capacitor left to it; share a pin rather than go far; two capacitors of one pin placed the other way round |
 | F34 | a capacitor with a `near` to another passive also taken for the decoupling of the nearest pin: it searched only within 5 mm of that pin and broke the `near` | a `near` to something that is not an IC makes it not decoupling, unless a `decoupling` rule says otherwise |
 | F35 | a capacitor tied by a `decoupling` rule to a resistor's pin was placed before the resistor, without its pin: it broke the `near` of another capacitor to that pin, and the rule of the large one went unused without a word | a capacitor tied to a pin of a part placed in the same run waits for that part |
+| F36 | the proposal depended on how the parts lay before placing: from the same pile at 0° or with the rotations of the finished board, 21 parts of PRUEBA_INA ended up a few millimetres apart, with the same score | a pose depends only on where it goes; the route grid is global |

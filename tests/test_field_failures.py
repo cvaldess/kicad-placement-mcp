@@ -1,4 +1,4 @@
-"""Failures seen while using the tool on real projects (F1–F35, M1–M4; see DESIGN.md), pinned down as tests.
+"""Failures seen while using the tool on real projects (F1–F36, M1–M4; see DESIGN.md), pinned down as tests.
 
 This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
 private boards are kept outside the repository.
@@ -867,7 +867,7 @@ def test_f33_each_regulator_input_gets_its_capacitor():
         "C3": "decoupling of U1:8", "C5": "decoupling of U3:8", "C7": "decoupling of U2:8", "C11": "decoupling of U4:6"}
     assert not no_room and not any(f"{u}:5" in r for r in reason.values() for u in ("U1", "U2", "U3"))
     s = verify(new, {"decoupling": asg}).summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.0)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.5)
 
 
 @missing_by
@@ -913,7 +913,7 @@ def test_f34_a_near_to_something_that_is_not_an_ic_rules():
     assert [c["excess"] for c in rep.constraints] == [0, 0]
     assert not {"C1", "C2"} & (set(asg) | {d["ref"] for d in rep.decoupling})
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.0)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.5)
 
 
 # ------------------------------------------------------------------ F35
@@ -937,7 +937,7 @@ def test_f35_a_decoupling_rule_to_a_passive_waits_for_it():
     reason = {c.ref: c.reason.split(";")[0] for c in placed}
     assert (reason["C1"], reason["C2"]) == ("decoupling of R37:2", "decoupling of R37:2")
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.0)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.5)
 
 
 def test_f35_its_pin_without_a_site():
@@ -960,3 +960,43 @@ def test_f35_its_pin_without_a_site():
     _, placed, no_room = place(Board("x", "0", [u1, r1, c1], box(0, 0, 30, 30)), rules, report=report)
     assert not placed and no_room == ["R1", "C1"]           # before F35, C1 went to U1:1 as its decoupling
     assert report["no_room"]["C1"] == "its \"decoupling\" pin R1:2 has no site: R1 is not placed"
+
+
+# ------------------------------------------------------------------ F36
+
+def test_f36_the_route_grid_does_not_depend_on_the_board_extent():
+    """F36: the local routes were measured on a grid that started 2 mm before the leftmost footprint, parts not placed
+    yet included. Rotating those parts shifted it by a fraction of a cell, and the same capacitor at the same site cost
+    1.125 or 1.05 (PRUEBA_INA). Here, R9 far away and not painted changed the route of C1 from 1.875 to 1.8 mm. Now
+    the cells are those of a global grid."""
+    from kicad_placement.local_routing import Raster
+    from kicad_placement.orient import _evaluate, _targets, _window
+
+    def p(n, net, x, y, w=0.6, h=0.6, kind="power_in"):
+        return Pad(n, net, x, y, w, h, 0.0, "rect", "smd", ("F.Cu",), pin_type=kind)
+    u1 = Footprint("U1", "IC", "", 10, 10, 0.0, "F", [p("1", "+3V3", 9.03, 10), p("2", "GND", 10.97, 10),
+                                                      p("3", "A", 10, 11.2, kind="output")], box(8.5, 8.5, 11.5, 11.5))
+    c1 = Footprint("C1", "100n", "", 7.3, 11.1, 90.0, "F", [p("1", "+3V3", 7.3, 10.62, 0.55, 0.5, "passive"),
+                                                           p("2", "GND", 7.3, 11.58, 0.55, 0.5, "passive")],
+                   box(6.9, 10.2, 7.7, 12.0))
+    costs = []
+    for dx in (None, 0.0, 0.005, 0.025):
+        far = [] if dx is None else [_footprint("R9", -7 - dx, 31, [_pad("1", -7.5 - dx, 31, "D"),
+                                                                    _pad("2", -6.5 - dx, 31, "E")])]
+        b = Board("x", "", [u1, c1] + far, box(0, 0, 20, 20))
+        objs, _ = _targets(b, c1, b.nets(), "U1:1")
+        costs.append(round(_evaluate(_window(b, c1, objs, Raster(b, exclude={"C1", "R9"})), c1, objs)[0], 4))
+    assert costs == [1.875] * 4
+
+
+@missing_ina
+def test_f36_the_proposal_does_not_depend_on_how_the_parts_lie():
+    """F36 (tutorial "a board from start to finish"): placing every passive of PRUEBA_INA from the same pile, with the
+    rotations of the finished board or all at 0°, left 21 parts a few millimetres apart, with the same reasons and
+    score; from the pile of KiCad and from that of the tests, R9 and R34. Ties broken by how the parts lay before:
+    now the proposal is the same (from the pile KiCad left too, checked outside the tests)."""
+    from kicad_placement.place import place, is_movable
+    piles = [_just_updated(read_board(INA)), _just_updated(read_board(INA))]
+    piles[1].footprints = [h.move_to(h.x, h.y, 0.0) if is_movable(h, {}) else h for h in piles[1].footprints]
+    proposals = [{c.ref: (c.x, c.y, c.angle, c.reason) for c in place(p)[1]} for p in piles]
+    assert len(proposals[0]) == 61 and proposals[0] == proposals[1]

@@ -24,3 +24,16 @@ def test_round_trip():
     h = h0.move_to(10, 20, 33).move_to(h0.x, h0.y, h0.angle)
     for a, b in zip(h.pads, h0.pads):
         assert abs(a.x - b.x) < 1e-9 and abs(a.y - b.y) < 1e-9
+
+
+def test_the_same_pose_from_anywhere():
+    """F36: a pose depends only on where it goes. Before, the same pose reached from another site or rotation differed
+    by 1e-14 mm, enough to break an exact tie between two sites the other way."""
+    h0 = _c50()
+    ways = [h0.move_to(10, 20, 90), h0.move_to(3.7, -1.3, 0).move_to(10, 20, 90),
+            h0.move_to(55.55, 7.25, 33).move_to(-4.1, 17.3, 270).move_to(10, 20, 90)]
+    for h in ways[1:]:
+        assert [(p.x, p.y, p.angle) for p in h.pads] == [(p.x, p.y, p.angle) for p in ways[0].pads]
+        assert h.courtyard.equals_exact(ways[0].courtyard, 0)
+    back = ways[2].move_to(h0.x, h0.y, h0.angle)
+    assert [(p.x, p.y, p.angle) for p in back.pads] == [(p.x, p.y, p.angle) for p in h0.pads]

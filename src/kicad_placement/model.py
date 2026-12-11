@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+import numpy as np
 from shapely.geometry import Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely import affinity
@@ -97,20 +98,36 @@ class Footprint:
         return {p.net for p in self.pads if p.net}
 
     def move_to(self, x: float, y: float, angle: float | None = None) -> "Footprint":
-        """Copy of the footprint at (x, y) with `angle` (KiCad degrees); pads and courtyard follow (same side)."""
+        """Copy of the footprint at (x, y) with `angle` (KiCad degrees); pads and courtyard follow (same side).
+
+        Through its local coordinates rounded to 1 nm (KiCad's unit), with exact rotations at multiples of 90°: the
+        result depends only on (x, y, angle). Before, the same pose reached from another site or rotation differed by
+        1e-14 mm, enough to break exact ties between sites the other way: the proposal depended on where and how
+        the parts were dropped (PRUEBA_INA from its pile with the library rotations or at 0°)."""
         from dataclasses import replace
+        import shapely
         if angle is None:
             angle = self.angle
-        d = angle - self.angle
+        c0, s0 = _cos_sin(self.angle)
+        c, s = _cos_sin(angle)
+
+        def local(dx, dy):
+            return round(dx * c0 - dy * s0, NM), round(dx * s0 + dy * c0, NM)
 
         def t(px, py):
-            lx, ly = px - self.x, py - self.y
-            return to_absolute(x, y, d, lx, ly)
+            lx, ly = local(px - self.x, py - self.y)
+            return x + lx * c + ly * s, y - lx * s + ly * c
 
-        pads = [replace(p, x=t(p.x, p.y)[0], y=t(p.x, p.y)[1], angle=(p.angle + d) % 360) for p in self.pads]
-        cy = self.courtyard
-        if cy is not None:
-            cy = affinity.translate(affinity.rotate(affinity.translate(cy, -self.x, -self.y), -d, origin=(0, 0)), x, y)
+        def ts(xy):
+            dx, dy = xy[:, 0] - self.x, xy[:, 1] - self.y
+            lx, ly = np.round(dx * c0 - dy * s0, NM), np.round(dx * s0 + dy * c0, NM)
+            return np.stack([x + lx * c + ly * s, y - lx * s + ly * c], axis=1)
+
+        pads = []
+        for p in self.pads:
+            px, py = t(p.x, p.y)
+            pads.append(replace(p, x=px, y=py, angle=(round((p.angle - self.angle) % 360, NM) + angle) % 360))
+        cy = shapely.transform(self.courtyard, ts) if self.courtyard is not None else None
         return replace(self, x=x, y=y, angle=angle % 360, pads=pads, courtyard=cy)
 
     def body(self, margin: float = 0.1) -> BaseGeometry:
@@ -263,6 +280,18 @@ class Board:
                 if p.net and not p.net.startswith("unconnected-"):
                     out.setdefault(p.net, []).append((h, p))
         return out
+
+
+NM = 6                     # decimals of a millimetre: KiCad keeps coordinates in whole nanometres
+
+
+def _cos_sin(angle: float) -> tuple[float, float]:
+    """cos and sin of `angle` degrees, exact at multiples of 90° (math.cos(pi / 2) is 6e-17, not 0)."""
+    a = angle % 360
+    if a in (0, 90, 180, 270):
+        return {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}[a]
+    t = math.radians(a)
+    return math.cos(t), math.sin(t)
 
 
 def to_absolute(x0: float, y0: float, ang: float, lx: float, ly: float) -> tuple[float, float]:

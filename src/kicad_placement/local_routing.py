@@ -45,18 +45,39 @@ def on_front(p) -> bool:
     return any(c in ("F.Cu", "*.Cu") for c in p.layers)
 
 
+def _cell(v: float) -> int:
+    """Global index of the cell holding coordinate `v`."""
+    return math.floor(v / STEP)
+
+
+def _centres(kx: int, ky: int, j0: int, j1: int, i0: int, i1: int):
+    """Centres of the cells [j0, j1) × [i0, i1) of a grid whose first cell is the global (kx, ky): always the same
+    numbers for the same global cell."""
+    return np.meshgrid((kx + np.arange(i0, i1) + 0.5) * STEP, (ky + np.arange(j0, j1) + 0.5) * STEP)
+
+
+def _range(b, kx: int, ky: int, nx: int, ny: int) -> tuple[int, int, int, int]:
+    """Cells (j0, j1, i0, i1) of a grid starting at the global (kx, ky), of nx × ny, that cover the box `b`."""
+    return (max(0, _cell(b[1]) - ky), min(ny, _cell(b[3]) - ky + 2),
+            max(0, _cell(b[0]) - kx), min(nx, _cell(b[2]) - kx + 2))
+
+
 class Raster:
     """Label grid of the whole board (front side), painted once: in each cell, FREE, the index of the net whose copper
-    (inflated by clearance + half track) takes it, or SEVERAL. Removing or adding a part only repaints its area."""
+    (inflated by clearance + half track) takes it, or SEVERAL. Removing or adding a part only repaints its area.
+
+    The cells are those of a global grid: cell n spans [n·STEP, (n+1)·STEP) on each axis, whatever the extent of the
+    board. Before, the grid started 2 mm before the leftmost footprint, so parts not placed yet, lying below the board,
+    shifted it by a fraction of a cell when rotated, and the route lengths and the proposal changed with them."""
 
     def __init__(self, board, exclude: set[str] = frozenset(), edge: float | None = None):
         boxes = [h.body(0).bounds for h in board.footprints if h.pads]
         if board.outline is not None:
             boxes.append(board.outline.bounds)
-        self.x0 = min(b[0] for b in boxes) - 2.0
-        self.y0 = min(b[1] for b in boxes) - 2.0
-        self.nx = int((max(b[2] for b in boxes) + 2.0 - self.x0) / STEP) + 1
-        self.ny = int((max(b[3] for b in boxes) + 2.0 - self.y0) / STEP) + 1
+        self.kx = _cell(min(b[0] for b in boxes) - 2.0)          # global index of the first column and row
+        self.ky = _cell(min(b[1] for b in boxes) - 2.0)
+        self.nx = _cell(max(b[2] for b in boxes) + 2.0) - self.kx + 1
+        self.ny = _cell(max(b[3] for b in boxes) + 2.0) - self.ky + 1
         self.lab = np.full((self.ny, self.nx), FREE, dtype=np.int32)
         self.ids: dict[str, int] = {}
         self.elems: dict[str, list[tuple[int, BaseGeometry, tuple]]] = {}
@@ -82,8 +103,8 @@ class Raster:
         ok = np.ones(len(x0), dtype=bool)
         xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
         for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1), (xm, y0), (xm, y1), (x0, ym), (x1, ym), (xm, ym)):
-            i = ((x - self.x0) / STEP).astype(int)
-            j = ((y - self.y0) / STEP).astype(int)
+            i = np.floor(x / STEP).astype(int) - self.kx
+            j = np.floor(y / STEP).astype(int) - self.ky
             out = (i < 0) | (j < 0) | (i >= self.nx) | (j >= self.ny)
             ok &= ~out
             ok[~out] &= self.edge[j[~out], i[~out]]
@@ -91,16 +112,10 @@ class Raster:
 
     # -- indices and coordinates
     def _xy(self, j0, j1, i0, i1):
-        xs = self.x0 + STEP * (np.arange(i0, i1) + 0.5)
-        ys = self.y0 + STEP * (np.arange(j0, j1) + 0.5)
-        return np.meshgrid(xs, ys)
+        return _centres(self.kx, self.ky, j0, j1, i0, i1)
 
     def _range(self, b) -> tuple[int, int, int, int]:
-        i0 = max(0, int((b[0] - self.x0) / STEP))
-        j0 = max(0, int((b[1] - self.y0) / STEP))
-        i1 = min(self.nx, int((b[2] - self.x0) / STEP) + 2)
-        j1 = min(self.ny, int((b[3] - self.y0) / STEP) + 2)
-        return j0, j1, i0, i1
+        return _range(b, self.kx, self.ky, self.nx, self.ny)
 
     def id(self, net: str) -> int:
         return self.ids.setdefault(net, len(self.ids))
@@ -148,8 +163,7 @@ class Window:
     def __init__(self, r: Raster, j0: int, j1: int, i0: int, i1: int):
         self.r, self.j0, self.i0 = r, j0, i0
         self.ny, self.nx = j1 - j0, i1 - i0
-        self.x0 = r.x0 + STEP * i0
-        self.y0 = r.y0 + STEP * j0
+        self.kx, self.ky = r.kx + i0, r.ky + j0
         self.lab = r.lab[j0:j1, i0:i1]
         self.outside = r.outside[j0:j1, i0:i1]
         self._cache: dict[str, np.ndarray] = {}
@@ -157,16 +171,9 @@ class Window:
     def mask(self, g: BaseGeometry) -> np.ndarray:
         """Cells of the window inside `g` (only the box of `g` is evaluated)."""
         m = np.zeros((self.ny, self.nx), dtype=bool)
-        b = g.bounds
-        i0 = max(0, int((b[0] - self.x0) / STEP))
-        j0 = max(0, int((b[1] - self.y0) / STEP))
-        i1 = min(self.nx, int((b[2] - self.x0) / STEP) + 2)
-        j1 = min(self.ny, int((b[3] - self.y0) / STEP) + 2)
+        j0, j1, i0, i1 = _range(g.bounds, self.kx, self.ky, self.nx, self.ny)
         if i1 > i0 and j1 > j0:
-            xs = self.x0 + STEP * (np.arange(i0, i1) + 0.5)
-            ys = self.y0 + STEP * (np.arange(j0, j1) + 0.5)
-            X, Y = np.meshgrid(xs, ys)
-            m[j0:j1, i0:i1] = shapely.contains_xy(g, X, Y)
+            m[j0:j1, i0:i1] = shapely.contains_xy(g, *_centres(self.kx, self.ky, j0, j1, i0, i1))
         return m
 
     def blocked(self, net: str, extra: list[tuple[str, BaseGeometry]] = ()) -> np.ndarray:
