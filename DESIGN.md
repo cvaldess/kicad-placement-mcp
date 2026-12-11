@@ -130,7 +130,9 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 4. **Where each part goes**: a fast numpy filter (fine grid near, coarse far, × 4 rotations) drops what overlaps, leaves
    the board, steps on foreign copper or a keepout, or breaks a `zone`/`outside`/`barrier`. Stepping on another pin's
    exit (1 mm in front of its tip) and missing a `near` are penalised (100 per mm: rules beat lengths). The best 10 are
-   measured with the local route.
+   measured with the local route. A tie in cost goes to the candidate generated first (a stable sort, on the cost
+   rounded to 1e-9), so the result is the same on every machine: before 0.1.0a7, ties fell in an order that depended
+   on the CPU, as numpy sorts with AVX-512 where there is one, and the same run scored 41.0, 41.5 or 41.8.
 5. **Improvement**: each part is lifted and placed again with all the others in place (fixes chains the greedy pass
    leaves wrong). Then an orientation pass, and blocked decoupling is measured again and re-placed (F21). Two
    capacitors of the same pin, one blocking the other with no other site, are placed again the other way round (F33).

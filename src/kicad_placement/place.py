@@ -672,8 +672,10 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
             continue
         top = TOP_K * 3 if unblocked else TOP_K
         n = min(len(cs), top * 3)
-        best = np.argpartition(cs, n - 1)[:n]
-        best = best[np.argsort(cs[best])]
+        # stable sort, on the cost rounded to 1e-9: an exact tie goes to the candidate generated first. With
+        # argpartition and quicksort, ties fell in an order that depends on the CPU (numpy sorts with AVX-512 where
+        # there is one): on PRUEBA_INA the same placement scored 41.0, 41.5 or 41.8 depending on the machine
+        best = np.argsort(np.round(cs, 9), kind="stable")[:n]
         seen, finalists = set(), []
         for i in best:                                  # drop near-duplicates
             k = (round(xs[i] / 0.5), round(ys[i] / 0.5), int(gs[i]))
@@ -693,7 +695,7 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
                 continue
             cost += EXIT_PENALTY * _steps_on_exits(c, obst) + _exact_constraint_penalty(board, c, restr)   # pin access, rules
             evaluated.append((cost + cs[i] * 0.05, cost, i, c, reason, detail, pin))   # 0.05·quick = tie-break
-        for _, cost, i, c, reason, detail, pin in sorted(evaluated, key=lambda e: e[0]):
+        for _, cost, i, c, reason, detail, pin in sorted(evaluated, key=lambda e: round(e[0], 9)):
             if _valid(board, c, obst, interior, restr):
                 return c, reason, detail, pin, cost
     return None

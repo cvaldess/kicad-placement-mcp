@@ -867,7 +867,7 @@ def test_f33_each_regulator_input_gets_its_capacitor():
         "C3": "decoupling of U1:8", "C5": "decoupling of U3:8", "C7": "decoupling of U2:8", "C11": "decoupling of U4:6"}
     assert not no_room and not any(f"{u}:5" in r for r in reason.values() for u in ("U1", "U2", "U3"))
     s = verify(new, {"decoupling": asg}).summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.2)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.0)
 
 
 @missing_by
@@ -894,7 +894,9 @@ def test_f34_a_near_to_something_that_is_not_an_ic_rules():
     """F34 (tutorial "a board from start to finish"): in PRUEBA_INA, C1 (input, next to the protection diode D1) and C2
     (next to C1) have a "near" with a passive. The placer still took them for the decoupling of the nearest regulator
     pin and searched only within 5 mm of it: C2 ended up 2.3 mm from C1 (max 1), as C1 went as a reserve 8.5 mm from
-    U2:8. Now the "near" rules and they stop being decoupling, unless a "decoupling" rule ties them to a pin."""
+    U2:8. Now the "near" rules and they stop being decoupling, unless a "decoupling" rule ties them to a pin.
+    The score failed on two GitHub runners (41.7): ties among candidates fell in an order that depended on the CPU. Now
+    a tie goes to the candidate generated first, the same on every machine."""
     from kicad_placement.place import place
     from kicad_placement.verify import mark_not_decoupling
     near = [{"type": "near", "a": "C1", "b": "D1", "max": 1}, {"type": "near", "a": "C2", "b": "C1", "max": 1}]
@@ -911,4 +913,4 @@ def test_f34_a_near_to_something_that_is_not_an_ic_rules():
     assert [c["excess"] for c in rep.constraints] == [0, 0]
     assert not {"C1", "C2"} & (set(asg) | {d["ref"] for d in rep.decoupling})
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.5)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.0)
