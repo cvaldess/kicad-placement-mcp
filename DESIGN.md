@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F34 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F35 (and
 improvements M1–M4) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) or in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
@@ -112,7 +112,9 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
 Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 
 1. **Order**: decoupling first, smallest value first; then parts tied to an anchor by a rule, strictest tolerance first;
-   then the rest, each time the one with most connections to what is already placed.
+   then the rest, each time the one with most connections to what is already placed. A capacitor that a `decoupling`
+   rule ties to a pin of a part placed in the same run (the output of a filter resistor or an inductor) waits for that
+   part. If the part finds no site, the capacitor has none either, and says why (F35).
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). An enable pin
@@ -291,3 +293,4 @@ Placing anchors (annealing, several candidates with their score); double-sided p
 | F32 | right after updating the PCB from the schematic, `measure` blamed the outline, its 61 edge lines hid the ICs without decoupling, and it gave an area in mm | "not placed yet" warning and one problem line for them; the area outside in mm² |
 | F33 | an enable pin tied to the supply taken for a pin to decouple: a regulator's input got no capacitor | enable pins are not targets; served by kind; pins bound to another capacitor left to it; share a pin rather than go far; two capacitors of one pin placed the other way round |
 | F34 | a capacitor with a `near` to another passive also taken for the decoupling of the nearest pin: it searched only within 5 mm of that pin and broke the `near` | a `near` to something that is not an IC makes it not decoupling, unless a `decoupling` rule says otherwise |
+| F35 | a capacitor tied by a `decoupling` rule to a resistor's pin was placed before the resistor, without its pin: it broke the `near` of another capacitor to that pin, and the rule of the large one went unused without a word | a capacitor tied to a pin of a part placed in the same run waits for that part |

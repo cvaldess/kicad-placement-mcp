@@ -130,6 +130,7 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
 
     pending = _order(board, pend, placed, assigned, rules)
     tied = set(assigned)                       # by the rules
+    waits = _waits(pend, assigned)             # F35: their "decoupling" pin is on a part placed in this run
 
     # 0) conservative: what already complies where it is stays (with its decoupling assignment). What only breaks a
     #    "near" also stays, for now: it is reviewed afterwards, one at a time (F4).
@@ -283,6 +284,9 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
     for _ in range(2):
         rest = []
         for ref in pending:
+            if ref in waits and waits[ref] not in {h.ref for h in placed}:     # F35: its pin has no site yet
+                rest.append(ref)
+                continue
             current = replace(board, footprints=placed)
             restr = constraints(ref, pend[ref], placed) + surroundings(ref)
             ob = obst
@@ -326,7 +330,8 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
         pins = _target_pins(current, nets, h, net, assigned, served) if net else []
         restr = constraints(ref, h, placed) + surroundings(ref)
         if not pins:
-            reasons[ref] = _why(current, nets, h, restr)
+            reasons[ref] = (f"its \"decoupling\" pin {assigned[ref]} has no site: {waits[ref]} is not placed"
+                            if ref in waits else _why(current, nets, h, restr))
             continue
         where = ", ".join(f"{k[0]}:{k[1]}" for k, _ in pins)
         if conservative and any(k not in served for k, _ in pins) and ref not in shorted:
@@ -531,21 +536,30 @@ def _decoupling_of(h: Footprint, all_nets: dict, assigned: dict | None = None) -
     return pv.net if not h.not_decoupling and decoupling_net(pv.net, all_nets) else None   # F34
 
 
+def _waits(pend: dict, assigned: dict) -> dict[str, str]:
+    """F35: capacitor → the part its "decoupling" rule names, when that part is placed in this run too."""
+    return {r: t for r in pend if r in assigned and (t := assigned[r].split(":", 1)[0]) in pend and t != r}
+
+
 def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, rules: dict) -> list[str]:
     """1) The parts tied by a "near" to an anchor, from the strictest tolerance to the loosest (in a tight gap, what has
     the least margin chooses first). 2) The rest of the decoupling with an IC pin, from lowest to highest value.
     3) The rest: each time the one tied to something already placed and, if none, the one with the most connections to
-    what is already placed."""
+    what is already placed.
+    F35: a capacitor that a "decoupling" rule ties to a pin of a part placed in this run waits for that part, with the
+    rest (PRUEBA_INA: C2, tied to R37:2, went before R37 without its pin, as the decoupling of U3:8, and R37 came after
+    it and broke the "near" of C1 to R37:2)."""
     nets = board.nets()
     anchors = {h.ref for h in placed}
+    waits = _waits(pend, assigned)
 
     def tolerance(r):
         ts = [x[3] for x in _constraints_of(r, rules) if x[0] == "near" and x[2].split(":")[0] in anchors]
         return min(ts) if ts else None
 
-    tied = sorted((r for r in pend if tolerance(r) is not None),
+    tied = sorted((r for r in pend if r not in waits and tolerance(r) is not None),
                   key=lambda r: (tolerance(r), _farads(pend[r].value), r))
-    dec = sorted((r for r, h in pend.items() if r not in tied and _decoupling_of(h, nets, assigned)
+    dec = sorted((r for r, h in pend.items() if r not in tied and r not in waits and _decoupling_of(h, nets, assigned)
                   and (r in assigned or decoupling_pads(board, h, _decoupling_of(h, nets, assigned), nets)[1])),
                  key=lambda r: (_farads(pend[r].value), r))
     order = tied + dec
@@ -553,13 +567,14 @@ def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, ru
     placed_refs = anchors | set(order)
     placed_nets = {p.net for h in placed for p in h.pads if p.net}
     placed_nets |= {p.net for r in order for p in pend[r].pads if p.net}
-    partners = {r: {x[2].split(":")[0] for x in _constraints_of(r, rules) if x[0] == "near"} for r in rest}
+    partners = {r: {x[2].split(":")[0] for x in _constraints_of(r, rules) if x[0] == "near"} | {waits.get(r)} - {None}
+                for r in rest}
     while rest:
         def key(r):
             is_tied = bool(partners[r] & placed_refs)
             con = sum(1 for p in pend[r].pads if p.net and not is_ground(p.net) and p.net in placed_nets)
             return (is_tied, con, -len(r), r)
-        r = max(rest, key=key)
+        r = max([r for r in rest if waits.get(r) not in rest] or rest, key=key)
         order.append(r)
         rest.remove(r)
         placed_refs.add(r)

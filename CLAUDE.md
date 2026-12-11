@@ -1,6 +1,6 @@
 # kicad-placement-mcp — instructions for Claude
 
-Read [DESIGN.md](DESIGN.md) first: decisions, what real boards taught the tool, and the field failures F1–F34.
+Read [DESIGN.md](DESIGN.md) first: decisions, what real boards taught the tool, and the field failures F1–F35.
 
 ## Project rules
 

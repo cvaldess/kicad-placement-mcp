@@ -1,4 +1,4 @@
-"""Failures seen while using the tool on real projects (F1–F34, M1–M4; see DESIGN.md), pinned down as tests.
+"""Failures seen while using the tool on real projects (F1–F35, M1–M4; see DESIGN.md), pinned down as tests.
 
 This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
 private boards are kept outside the repository.
@@ -914,3 +914,49 @@ def test_f34_a_near_to_something_that_is_not_an_ic_rules():
     assert not {"C1", "C2"} & (set(asg) | {d["ref"] for d in rep.decoupling})
     s = rep.summary()
     assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.0)
+
+
+# ------------------------------------------------------------------ F35
+
+@missing_ina
+def test_f35_a_decoupling_rule_to_a_passive_waits_for_it():
+    """F35 (tutorial "a board from start to finish"): in PRUEBA_INA, C1 (470 µF) and C2 (100 nF) are the 12 V input
+    filter after R37. The rules tied both to R37:2 with "decoupling", and C1 to R37:2 with a "near" of at most 3 mm.
+    Decoupling goes first, so C2 and C1 were placed before R37, without their pin (C2 as the decoupling of U3:8), and
+    R37 came after them: C1 ended up 4.66 mm away (score 57.6) and its rule was never used. Without the "decoupling"
+    rules, C1 is at 0.92 mm. Now a capacitor tied to a pin of a part placed in the same run waits for that part."""
+    from kicad_placement.place import place
+    rules = {"decoupling": {"C1": "R37:2", "C2": "R37:2"},
+             "constraints": [{"type": "near", "a": "R37", "b": "D1", "max": 2.0},
+                             {"type": "near", "a": "C1", "b": "R37:2", "max": 3.0},
+                             {"type": "near", "a": "C2", "b": "R37:2", "max": 2.0}]}
+    asg: dict = {}
+    new, placed, no_room = place(_just_updated(read_board(INA)), rules, assignment=asg)
+    rep = verify(new, {**rules, "decoupling": asg})
+    assert [c["excess"] for c in rep.constraints] == [0, 0, 0]
+    reason = {c.ref: c.reason.split(";")[0] for c in placed}
+    assert (reason["C1"], reason["C2"]) == ("decoupling of R37:2", "decoupling of R37:2")
+    s = rep.summary()
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.0)
+
+
+def test_f35_its_pin_without_a_site():
+    """F35: if the part with the pin finds no site, the capacitor tied to it does not go elsewhere as the decoupling of
+    another pin: it has no site either, and says why."""
+    from kicad_placement.place import place
+
+    def p(n, net, x, y, kind="passive"):
+        return Pad(n, net, x, y, 0.6, 0.6, 0.0, "rect", "smd", ("F.Cu",), pin_type=kind)
+
+    def h(ref, x, y, pads):
+        return Footprint(ref, "100n" if ref[0] == "C" else "10R", "", x, y, 0.0, "F", pads,
+                         box(x - 1, y - 0.6, x + 1, y + 0.6))
+    u1 = Footprint("U1", "LDO", "", 10, 10, 0.0, "F", [p("1", "+5V", 9, 10, "power_in"), p("2", "GND", 10, 11, "power_in"),
+                                                       p("3", "+3V3", 11, 10, "power_out")], box(8, 8, 12, 12))
+    r1 = h("R1", 40, 40, [p("1", "+12V", 39.5, 40), p("2", "+5V", 40.5, 40)])
+    c1 = h("C1", 40, 44, [p("1", "+5V", 39.5, 44), p("2", "GND", 40.5, 44)])
+    rules = {"decoupling": {"C1": "R1:2"}, "constraints": [{"type": "zone", "refs": "R1", "rect": [60, 60, 61, 61]}]}
+    report: dict = {}
+    _, placed, no_room = place(Board("x", "0", [u1, r1, c1], box(0, 0, 30, 30)), rules, report=report)
+    assert not placed and no_room == ["R1", "C1"]           # before F35, C1 went to U1:1 as its decoupling
+    assert report["no_room"]["C1"] == "its \"decoupling\" pin R1:2 has no site: R1 is not placed"
