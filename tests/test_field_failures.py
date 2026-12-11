@@ -1,4 +1,4 @@
-"""Failures seen while using the tool on real projects (F1–F33, M1–M4; see DESIGN.md), pinned down as tests.
+"""Failures seen while using the tool on real projects (F1–F34, M1–M4; see DESIGN.md), pinned down as tests.
 
 This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
 private boards are kept outside the repository.
@@ -885,3 +885,30 @@ def test_f33_two_capacitors_of_one_pin():
     assert c["C4"]["reason"] == ("decoupling of U2:8 (placed again before C5, of the same pin, so that neither "
                                  "blocks the other)")
     assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.3
+
+
+# ------------------------------------------------------------------ F34
+
+@missing_ina
+def test_f34_a_near_to_something_that_is_not_an_ic_rules():
+    """F34 (tutorial "a board from start to finish"): in PRUEBA_INA, C1 (input, next to the protection diode D1) and C2
+    (next to C1) have a "near" with a passive. The placer still took them for the decoupling of the nearest regulator
+    pin and searched only within 5 mm of it: C2 ended up 2.3 mm from C1 (max 1), as C1 went as a reserve 8.5 mm from
+    U2:8. Now the "near" rules and they stop being decoupling, unless a "decoupling" rule ties them to a pin."""
+    from kicad_placement.place import place
+    from kicad_placement.verify import mark_not_decoupling
+    near = [{"type": "near", "a": "C1", "b": "D1", "max": 1}, {"type": "near", "a": "C2", "b": "C1", "max": 1}]
+    board = read_board(INA)
+
+    def marked(rules):
+        return {h.ref for h in mark_not_decoupling(board, rules).footprints if h.not_decoupling}
+    assert marked({"constraints": near}) == {"C1", "C2"}
+    assert marked({"constraints": near, "decoupling": {"C1": "U1:8", "C2": "U2:8"}}) == set()
+    assert marked({"constraints": [{"type": "near", "a": "C3", "b": "U1:8", "max": 2}]}) == set()   # an IC pin
+    asg: dict = {}
+    new, placed, no_room = place(_just_updated(board), {"constraints": near}, assignment=asg)
+    rep = verify(new, {"constraints": near, "decoupling": asg})
+    assert [c["excess"] for c in rep.constraints] == [0, 0]
+    assert not {"C1", "C2"} & (set(asg) | {d["ref"] for d in rep.decoupling})
+    s = rep.summary()
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.5)

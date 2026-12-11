@@ -36,7 +36,8 @@ from .orient import ANGLES, WEIGHT, _evaluate, _targets, _tip, _window, orient
 from .local_routing import Raster
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
                      gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
-                     fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone)
+                     fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone,
+                     mark_not_decoupling)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -104,6 +105,7 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
     `report`: if a dict is given, it is filled with `no_room` (ref → why) and `warnings` (doubtful owners in the
     schematic)."""
     rules = rules or {}
+    board = mark_not_decoupling(board, rules)          # F34
     threshold = (CONSERVATIVE_THRESHOLD if conservative else MIN_GAIN) if threshold is None else threshold
     if movable is None:                    # by default the 2-pad passives, plus those the rules ask for
         movable = {h.ref for h in board.footprints if is_movable(h, rules)} | set(rules.get("movable", []))
@@ -524,7 +526,9 @@ def _decoupling_of(h: Footprint, all_nets: dict, assigned: dict | None = None) -
     pv = b if is_ground(a.net) else a
     if not pv.net:
         return None
-    return pv.net if (assigned and h.ref in assigned) or decoupling_net(pv.net, all_nets) else None
+    if assigned and h.ref in assigned:
+        return pv.net
+    return pv.net if not h.not_decoupling and decoupling_net(pv.net, all_nets) else None   # F34
 
 
 def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, rules: dict) -> list[str]:

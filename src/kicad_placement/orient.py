@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from .model import Footprint, Pad, Board, is_ground
 from .local_routing import MARGIN, Raster, Window, gap, length, blocks
 from .verify import (EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
+                     mark_not_decoupling,
                      is_connector, is_source, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
                      decoupling_net)
 from .copper import AREA_MIN, BoardCopper
@@ -57,6 +58,7 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
            only: set[str] | None = None) -> tuple[Board, list[Change]]:
     """`only`: limit to these references (the rest is not rotated, but counts as surroundings)."""
     rules = rules or {}
+    board = mark_not_decoupling(board, rules)          # F34
     fixed = set(rules.get("anchors", []))
     assigned = assign_decoupling(board, rules.get("decoupling"))   # the rules' ones rule; the rest, F13
     footprints = {h.ref: h for h in board.footprints}
@@ -152,7 +154,7 @@ def _own_pin(hh: Footprint, net: str, nets: dict) -> tuple[str, str] | None:
     A capacitor's rail does not go towards another one that decouples another pin: each goes to its own and power
     arrives through the plane (a private board: C10 of U8:13 came out "blocked" towards C12, of U8:31). It does go towards another
     one of the same pin (C83 → C85 of U9:5 on a private board: the chain) or towards what is not a capacitor (C6 → R100)."""
-    if len(hh.pads) != 2 or hh.ref[:1] != "C" or is_ground(hh.pads[0].net) == is_ground(hh.pads[1].net):
+    if len(hh.pads) != 2 or hh.ref[:1] != "C" or hh.not_decoupling or is_ground(hh.pads[0].net) == is_ground(hh.pads[1].net):
         return None
     pins = decoupling_pins(net, nets, hh)
     if not pins:
@@ -168,7 +170,7 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
     a, b = (h.pads + [h.pads[0]])[:2] if h.pads else (None, None)
     if len(h.pads) == 2 and is_ground(a.net) != is_ground(b.net) and h.ref[:1] == "C":
         pv = b if is_ground(a.net) else a
-        if pv.net and (assigned or decoupling_net(pv.net, nets)):     # F22: the reset one, or tied by the rules
+        if pv.net and (assigned or (not h.not_decoupling and decoupling_net(pv.net, nets))):   # F22, F34
             ic = pin = None
             warning = ""
             if assigned:

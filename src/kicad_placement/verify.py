@@ -4,7 +4,7 @@ from __future__ import annotations
 import fnmatch
 import math
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from shapely.geometry import box
@@ -66,6 +66,7 @@ class Report:
 
 def verify(board: Board, rules: dict | None = None) -> Report:
     rules = rules or {}
+    board = mark_not_decoupling(board, rules)
     exempt = _expand(board, rules.get("edge_exempt", []))
     rep = Report()
     loose, pairs = overlap_exempt(rules)
@@ -241,6 +242,31 @@ def _is_capacitor(h: Footprint) -> bool:
     return h.ref[:1] == "C" and h.ref[1:2].isdigit() and len(h.pads) == 2
 
 
+def mark_not_decoupling(board: Board, rules: dict | None) -> Board:
+    """F34: a capacitor that a "near" ties to something that is not an IC (another capacitor, a diode, a resistor, a
+    connector) is there for that: the input capacitor next to the protection diode, the second one next to the first.
+    The "near" rules and it stops being decoupling, unless a "decoupling" rule ties it to a pin. Before, it was also
+    taken as the decoupling of the nearest regulator pin and only searched within 5 mm of it: C2, "near" C1 at most
+    1 mm, ended up 2.3 mm away because C1 went as a reserve 8.5 mm from that pin."""
+    rules = rules or {}
+    fixed = rules.get("decoupling", {}) or {}
+    hs = board.by_ref()
+    refs = set()
+    for r in rules.get("constraints", []):
+        if r.get("type") != "near":
+            continue
+        a, b = (str(r.get(k, "")).split(":", 1)[0] for k in ("a", "b"))
+        for c, o in ((a, b), (b, a)):
+            h, other = hs.get(c), hs.get(o)
+            if h is not None and other is not None and c not in fixed and _is_capacitor(h) \
+                    and (len(other.pads) <= 2 or is_connector(other)):
+                refs.add(c)
+    if not refs or all(hs[r].not_decoupling for r in refs):
+        return board
+    return replace(board, footprints=[replace(h, not_decoupling=True) if h.ref in refs else h
+                                      for h in board.footprints])
+
+
 def decoupling(board: Board, assigned: dict | None = None, raster=None) -> list[dict]:
     """Each decoupling capacitor (≤ DECOUPLING_RADIUS from its pin): route pin → capacitor → rail and whether the part
     itself blocks that path. Same criterion as the orientation step (orient.py). `raster`: one already painted with
@@ -273,7 +299,7 @@ def _pins_and_caps(board: Board):
     nets = board.nets()
     caps: dict[str, list[Footprint]] = {}
     for h in board.footprints:
-        if _is_capacitor(h):
+        if _is_capacitor(h) and not h.not_decoupling:
             pv = next(p for p in h.pads if not is_ground(p.net))
             if pv.net and decoupling_net(pv.net, nets):
                 caps.setdefault(pv.net, []).append(h)
@@ -569,7 +595,7 @@ def decoupling_warnings(board: Board, rules: dict | None) -> list[str]:
         out.append(f"\"decoupling\" rule {c} → {dest}: {why_not}")
     seen = set()
     for h in board.footprints:
-        if not _is_capacitor(h) or h.ref in fixed or is_ground(h.pads[0].net) == is_ground(h.pads[1].net):
+        if not _is_capacitor(h) or h.ref in fixed or h.not_decoupling or is_ground(h.pads[0].net) == is_ground(h.pads[1].net):
             continue
         pv = next(p for p in h.pads if not is_ground(p.net))
         ps = reset_pins(pv.net, nets)

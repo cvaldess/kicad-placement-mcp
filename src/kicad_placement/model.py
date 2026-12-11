@@ -89,6 +89,7 @@ class Footprint:
     no_courtyard: bool = False   # the courtyard was replaced by the box around the pads
     sheet: str = ""              # schematic sheetname ("/power_1/"; on repeated sheets, one per instance)
     sheet_file: str = ""         # sheetfile: the .kicad_sch holding its symbol (schematic.py)
+    not_decoupling: bool = field(default=False, compare=False)   # F34: a "near" ties it to something else (verify)
     _boxes: dict = field(default_factory=dict, init=False, repr=False, compare=False)   # cache per margin
 
     @property
