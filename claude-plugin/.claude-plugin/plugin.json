@@ -5,7 +5,7 @@
   "description": "Agent-assisted component placement for KiCad PCB design. Alpha.",
   "author": {
     "name": "CValdesS",
-    "url": "https://github.com/cvaldess"
+    "url": "https://www.cvaldess.com/"
   },
   "homepage": "https://github.com/cvaldess/kicad-placement-mcp",
   "repository": "https://github.com/cvaldess/kicad-placement-mcp",
@@ -19,7 +19,7 @@
   ],
   "documentationUrl": "https://github.com/cvaldess/kicad-placement-mcp#readme",
   "supportUrl": "https://github.com/cvaldess/kicad-placement-mcp/issues",
-  "privacyPolicyUrl": "https://github.com/cvaldess/kicad-placement-mcp/blob/master/claude-plugin/README.md#privacy",
+  "privacyPolicyUrl": "https://www.cvaldess.com/kicad-placement/privacy",
   "network": {
     "hosts": [
       "pypi.org",

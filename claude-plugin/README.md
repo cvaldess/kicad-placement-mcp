@@ -74,7 +74,9 @@ conversation, like any other tool result. Anthropic's privacy policy covers that
 service the plugin uses is PyPI, through uv, to download the packages in uv.lock; PyPI's own privacy policy covers
 those downloads.
 
-Questions or problems: [open an issue](https://github.com/cvaldess/kicad-placement-mcp/issues).
+The full privacy policy, in English and Spanish, is at
+[www.cvaldess.com/kicad-placement/privacy](https://www.cvaldess.com/kicad-placement/privacy). Questions or
+problems: [open an issue](https://github.com/cvaldess/kicad-placement-mcp/issues).
 
 ## License
 
