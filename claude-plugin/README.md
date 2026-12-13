@@ -31,6 +31,18 @@ you before running it.
 - KiCad 9 or newer, only for `apply`, with its API turned on: **Preferences → Plugins → Enable KiCad API**, and the
   board open in the **PCB editor**.
 
+## Install
+
+Type these two lines in Claude Code:
+
+```
+/plugin marketplace add cvaldess/kicad-placement-mcp
+/plugin install kicad-placement@kicad-placement
+```
+
+The first line adds the main repository to the places Claude Code installs plugins from (its *marketplaces*). The
+second installs the plugin.
+
 ## What the plugin runs, reads, writes and sends
 
 - **Runs**: `uv run` on [server.py](server.py), a three-line file that starts the tool. The tool is the

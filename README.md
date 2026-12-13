@@ -122,6 +122,22 @@ Python where you installed it: `"command": "C:\\path\\to\\.venv\\Scripts\\python
 `apply` tells the assistant that it changes your board, so assistants ask you before running it. In Claude Code you
 can make sure with `"permissions": {"ask": ["mcp__kicad-placement__apply"]}` in `~/.claude/settings.json`.
 
+### Or install it as a Claude Code plugin
+
+Claude Code can also install the tool as a plugin: a package that adds it in one step, with no `pip install` and no
+`claude mcp add`. The plugin needs [uv](https://docs.astral.sh/uv/), a Python package manager, and Python 3.12 or
+newer. Type these two lines in Claude Code:
+
+```
+/plugin marketplace add cvaldess/kicad-placement-mcp
+/plugin install kicad-placement@kicad-placement
+```
+
+The first line adds this repository to the places Claude Code installs plugins from (its *marketplaces*). The second
+installs the plugin. It also works in Cowork when it runs on your computer. The plugin's
+[README](https://github.com/cvaldess/kicad-placement-mcp/blob/master/claude-plugin/README.md) says what it runs,
+reads, writes and sends.
+
 ### Let it talk to KiCad (only for `apply`)
 
 `apply` works through KiCad's API (its IPC API), the official way for other programs to change the board open in
