@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thank you: each failure with its board becomes a regression test. If you use an assistant (Claude…), you can
-        ask it to fill this in from the JSON it produced.
+        ask it to fill this in from the JSON it produced. You can write in English or in Spanish.
   - type: input
     id: version
     attributes:

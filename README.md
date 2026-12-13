@@ -308,6 +308,8 @@ make. Please open an [issue](https://github.com/cvaldess/kicad-placement-mcp/iss
 Crashes and wrong measurements go in a **Bug report**. If you use the assistant, ask it to draft the issue: it has the
 JSON at hand.
 
+You can write the issue in English or in Spanish.
+
 ## Development
 
 ```

@@ -26,5 +26,5 @@ it is how every criterion in [DESIGN.md](DESIGN.md) came to be.
    relaxes a tolerance to make a test pass.
 6. `python -m pytest -q` must pass. Tests that need KiCad run in Docker and are skipped without the image.
 
-Code, comments and messages are in English. By contributing you agree that your contribution is licensed under
+Code, comments and commit messages are in English. By contributing you agree that your contribution is licensed under
 GPL-3.0-or-later.

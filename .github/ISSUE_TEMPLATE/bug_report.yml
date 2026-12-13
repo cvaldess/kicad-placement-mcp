@@ -2,6 +2,9 @@ name: Bug report
 description: A crash, an error message, a wrong measurement, or apply reporting ok false.
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: You can write in English or in Spanish.
   - type: input
     id: version
     attributes:
