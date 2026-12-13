@@ -40,6 +40,10 @@ Applies to the README, DESIGN, CONTRIBUTING, `docs/`, issue forms, release notes
 - If the tag does not match those versions, `publish.yml` stops before publishing anything.
 - The PyPI step always waits for the maintainer's approval (environment `pypi`: required reviewer, only `v*` tags).
   After it, the image goes to ghcr.io and the entry to the MCP Registry.
+- Once the new version is on PyPI, bring the Claude plugin to it: `version` in
+  `claude-plugin/.claude-plugin/plugin.json` and `claude-plugin/pyproject.toml`, and the `kicad-placement-mcp==`
+  pin in the latter. Then `uv lock` inside `claude-plugin/`, and `claude plugin validate ./claude-plugin` from the
+  repo root. Pushing to `master` sends it to the Claude directory for review.
 
 ## Environment
 

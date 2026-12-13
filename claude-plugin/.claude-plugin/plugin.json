@@ -1,0 +1,29 @@
+{
+  "name": "kicad-placement",
+  "displayName": "KiCad placement",
+  "version": "0.1.0a9",
+  "description": "Agent-assisted component placement for KiCad PCB design. Alpha.",
+  "author": {
+    "name": "CValdesS",
+    "url": "https://github.com/cvaldess"
+  },
+  "homepage": "https://github.com/cvaldess/kicad-placement-mcp",
+  "repository": "https://github.com/cvaldess/kicad-placement-mcp",
+  "license": "GPL-3.0-or-later",
+  "keywords": [
+    "kicad",
+    "pcb",
+    "placement",
+    "decoupling",
+    "eda"
+  ],
+  "documentationUrl": "https://github.com/cvaldess/kicad-placement-mcp#readme",
+  "supportUrl": "https://github.com/cvaldess/kicad-placement-mcp/issues",
+  "privacyPolicyUrl": "https://github.com/cvaldess/kicad-placement-mcp/blob/master/claude-plugin/README.md#privacy",
+  "network": {
+    "hosts": [
+      "pypi.org",
+      "files.pythonhosted.org"
+    ]
+  }
+}
