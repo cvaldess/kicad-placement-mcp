@@ -76,6 +76,12 @@ The series so far:
    ([English](https://www.youtube.com/watch?v=ekAAtTtCilQ), [español](https://www.youtube.com/watch?v=U8nx27GWUvc))
 5. Before it touches your board: how kicad-placement-mcp applies changes in KiCad
    ([English](https://www.youtube.com/watch?v=fwfsrsnu1D4), [español](https://www.youtube.com/watch?v=kBnTsWkq714))
+6. 61 passives in place: one board from start to finish with kicad-placement-mcp
+   ([English](https://www.youtube.com/watch?v=dQaELU71nwk), [español](https://www.youtube.com/watch?v=MvGirSYd_mI))
+7. From failure to test: how kicad-placement-mcp is built with Claude Code
+   ([English](https://www.youtube.com/watch?v=mL9maBKbhQI), [español](https://www.youtube.com/watch?v=KSkoy9eypLY))
+8. kicad-placement-mcp in two lines: installing it as a Claude Code plugin
+   ([English](https://www.youtube.com/watch?v=pp5P6VrhBLM), [español](https://www.youtube.com/watch?v=UrhOoqdPk88))
 
 All the videos, with their thumbnails:
 [docs/TUTORIALS.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/docs/TUTORIALS.md).
