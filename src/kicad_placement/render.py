@@ -1,6 +1,8 @@
 """PNG preview from the model: outline, courtyards, pads by net type, signal ratsnest and warnings."""
 from __future__ import annotations
 
+import functools
+import logging
 import math
 from pathlib import Path
 
@@ -8,6 +10,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .model import Board, is_ground
 from .verify import Report, _is_power_net
+
+log = logging.getLogger(__name__)
 
 BACKGROUND, BOARD_COLOR, CRT_F, CRT_B = (18, 18, 22), (28, 58, 40), (200, 200, 200), (110, 160, 230)
 COL = {"ground": (120, 120, 120), "power": (215, 70, 60), "signal": (225, 185, 60), "none": (80, 80, 80)}
@@ -106,9 +110,19 @@ def _tree(pts):
 
 
 def _font(size: int):
+    """The first font this machine has: the labels in the PNG look different with each one."""
     for name in ("arial.ttf", "DejaVuSans.ttf"):
         try:
-            return ImageFont.truetype(name, size)
+            font = ImageFont.truetype(name, size)
         except OSError:
-            pass
+            continue                                         # not installed: try the next one
+        _font_used(name)
+        return font
+    _font_used("Pillow's default (neither arial.ttf nor DejaVuSans.ttf found)")
     return ImageFont.load_default(size=size)
+
+
+@functools.cache
+def _font_used(name: str) -> None:
+    """Says once per process which font the labels use (the MCP server sends it to its log)."""
+    log.info("PNG labels: %s", name)
