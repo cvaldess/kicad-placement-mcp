@@ -12,11 +12,21 @@ Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: savi
    unconnected (BY1515, already routed: the placer moved 47 parts with no warning at all).
 2. The footprints are moved and rotated in a single commit. Locked ones are not touched. Rotations that are not a
    multiple of 90° (a part next to an IC turned 45°): kipy turns the footprint's rectangles (courtyard, Fab) into
-   polygons of the same shape. With kipy 0.9.2 KiCad received those polygons empty and lost
-   them on saving (tested with 10.99, 30-11-2026; the read-back check did not see it); 0.9.3 sends them whole, hence
-   `kicad-python>=0.9.3`. Tested with 10.99 on 16-12-2026: the 39 0603 parts of BY1515 turned 45°, 45° and back, and
-   45° and then 90°, keep their courtyard, Fab and 3D models in the saved board, and the DRC finds none of them
-   different from the library (it does catch a 1 nm change in the library).
+   polygons of the same shape, as KiCad does. With kipy 0.9.2 KiCad received those polygons empty and lost them on
+   saving (tested with 10.99, 30-11-2026; the read-back check did not see it); 0.9.3 sends them whole, hence
+   `kicad-python>=0.9.3`. All 177 footprints of the two public boards, turned 45°, 45° and back, 45° and then 90°, and
+   30° and back, keep their graphics and 3D models in the saved board (10.99, 16-12-2026).
+   What is left is the check against the library (`library_mismatch_risk`). The API takes the footprint's points in
+   board coordinates, already turned and rounded to the nm; at 45°, about 1 point in 6 has no point in board coordinates
+   that turns back exactly to where it was in the footprint, and keeps 1 nm off. KiCad compares each point with the
+   library within 10 nm, but first sorts the graphics by their exact coordinates to pair them, so 1 nm can pair a line
+   with the wrong one (as in F27). Measured with the DRC on those 177 footprints: KiCad 10.0.8 and 10.0.9 find none
+   different at 45°, some (diodes, SOT-23, connectors) once turned back to a multiple of 90°, and nearly all after 30°
+   and back. KiCad 11 (10.99) keeps the graphics in the footprint's own coordinates and its editor turns them exactly,
+   but through the API it flags diodes, SOT-23, connectors and ICs at 45° (not chip resistors and capacitors); sending
+   only the new angle does not help (it leaves the pads where they were). Hence every part turned to or from an angle
+   that is not a multiple of 90° is listed: if the DRC flags it, Update Footprints from Library (without ticking any
+   "Reset") puts the library back exactly.
 3. Read-back check: the pads of the moved footprints are read again through the API and compared with the model
    (`Footprint.move_to`), which is what confirms that position and rotation are interpreted the same on both sides; and
    each footprint has to keep its graphics, layer by layer, and its 3D models. An empty polygon counts as lost: that is
@@ -76,6 +86,7 @@ class Report:
     routed: list[str] = field(default_factory=list)             # parts that change and have tracks connected
     lost_models: list[str] = field(default_factory=list)        # without their 3D models after the commit (F17)
     changed_footprints: list[str] = field(default_factory=list)  # the footprint, seen from the part, is not the same (F27)
+    library_mismatch_risk: list[str] = field(default_factory=list)  # turned to or from a non-90° angle: point 2
     warnings: list[str] = field(default_factory=list)
     commit: str = ""
     max_deviation_um: float = 0.0                               # read-back check, pad by pad
@@ -146,6 +157,12 @@ def _quarters(degrees: float) -> int | None:
     """Rotation in quarter turns (0-3), or None if it is not a multiple of 90°."""
     q = degrees / 90
     return round(q) % 4 if abs(q - round(q)) < 1e-9 else None
+
+
+def _off_90(before: float, after: float) -> bool:
+    """A rotation to or from an angle that is not a multiple of 90°: the DRC may then flag the part as different from
+    the library (point 2 of the docstring)."""
+    return _quarters(before) is None or _quarters(after) is None
 
 
 def _rotate(dx: int, dy: int, k: int) -> tuple[int, int]:
@@ -324,11 +341,15 @@ def apply(board: Board, moves: list[Move], kboard, force: bool = False,
         models[m.ref] = len(f.definition.models)
         shapes[m.ref] = _shape(f)
         f.position = Vector2.from_xy(round(x * 1e6), round(y * 1e6))     # position first: the rotation is about it
-        if _angle_diff(m.angle, f.orientation.degrees) > TOL_DEG and (n := _set_rotation(f, m.angle)):
+        before = f.orientation.degrees
+        turned = _angle_diff(m.angle, before) > TOL_DEG
+        if turned and (n := _set_rotation(f, m.angle)):
             rep.warnings.append(f"{m.ref}: not touched, kipy loses {n} items of the footprint when rotating it")
             continue                                         # only the local copy was changed: it is not sent
         changed.append(f)
         expected[m.ref] = new
+        if turned and _off_90(before, m.angle):
+            rep.library_mismatch_risk.append(f"{m.ref}: {before % 360:g}° → {m.angle % 360:g}°")
     if not changed:
         return rep
     c = kboard.begin_commit()

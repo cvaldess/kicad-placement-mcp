@@ -267,6 +267,9 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
 - Anchors are not placed: connectors, ICs, crystals and anything that is not a two-pad part stay where you put them.
 - Test points move only if a rule says so.
 - Silkscreen is not considered: after applying, move the reference texts that the DRC flags.
+- Parts turned to or from 45° (next to an IC turned 45°) may come out 1 nm off their library footprint when applied
+  through KiCad's API, and the DRC may then say they differ from the library. `apply` lists them; if the DRC flags
+  them, run Update Footprints from Library on them, without ticking any "Reset".
 - Notes that depend on routing (keep away from a trace, Kelvin connections, differential pairs) are not modelled.
 - Decoupling capacitors are matched to their pins by position and pin type, and bulk capacitors also by the
   schematic. When the match is ambiguous, the tool says so and you need a `decoupling` rule.
@@ -287,7 +290,7 @@ would not put it, a check that missed a problem, an `apply` that lost the 3D mod
 failure, F1 to F36 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 95 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 96 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
 - 23 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11

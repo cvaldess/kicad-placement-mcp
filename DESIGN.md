@@ -51,11 +51,26 @@ usually goes wrong: the orientation of the passives and the decoupling.
 - The IPC server needs the **PCB editor** open; with only the project manager there is no `GetOpenDocuments`.
 - `kicad-cli api-server --socket` wants a path (`/tmp/api.sock`); the client, `ipc:///tmp/api.sock`.
 - Rotations that are not a multiple of 90° (a part next to an IC turned 45°): kipy turns footprint rectangles
-  (courtyard, Fab) into polygons of the same shape. kipy 0.9.2 sent them empty, and KiCad **lost them when saving**;
-  0.9.3 sends them whole, so the package requires it. Tested on 10.99: BY1515's 39 0603 parts turned 45°, 45° and
-  back, and 45° then 90° keep courtyard, Fab and 3D models in the saved board, and the DRC finds none of them different
-  from the library (it does flag a 1 nm change in the library). An empty polygon read back counts as a lost graphic
-  (`failures`, `ok: false`): with 0.9.2, `apply` said ok.
+  (courtyard, Fab) into polygons of the same shape, as KiCad does. kipy 0.9.2 sent them empty, and KiCad **lost them
+  when saving**; 0.9.3 sends them whole, so the package requires it. On 10.99, all 177 footprints of the two public
+  boards turned 45°, 45° and back, 45° then 90°, and 30° and back keep their graphics and 3D models in the saved
+  board. An empty polygon read back counts as a lost graphic (`failures`, `ok: false`): with 0.9.2, `apply` said ok.
+- **The library check after a turn that is not a multiple of 90°.** The API takes the footprint's points in board
+  coordinates, already turned and rounded to the nm. At 45°, about 1 point in 6 has no point in board coordinates that
+  turns back exactly to where it was in the footprint: it keeps 1 nm off. KiCad's library check (`FootprintNeedsUpdate`)
+  allows 10 nm per point, but first sorts the graphics by their exact coordinates to pair them, so 1 nm can pair a line
+  with the wrong one (F27 was that). Measured with the DRC on those 177 footprints: KiCad 10.0.8 and 10.0.9 find none
+  different at 45°, some (diodes, SOT-23, connectors) once turned back to a multiple of 90°, and nearly all after 30°
+  and back. KiCad 10's own editor does the same: a SOT-23 turned 45° and back in Footprint Properties (10.0.9) is saved
+  with exactly the coordinates `apply` gives, and the DRC flags the one at 180° and not the one at −90°, both with the
+  same points; an R_0603 turned 30° and back keeps its courtyard as a polygon 1 nm off square, no longer a rectangle.
+  KiCad 11 (10.99) keeps a footprint's graphics in its own coordinates, so its editor turns them exactly;
+  through the API it flags diodes, SOT-23, connectors and ICs at 45°, not chip resistors and capacitors. Sending only
+  the new angle does not help: 10.99 leaves the pads where they were. `apply` lists the parts turned to or from such an
+  angle (`library_mismatch_risk`, `ok` unaffected); if the DRC flags them, Update Footprints from Library, without
+  ticking any "Reset", puts the library back exactly. Reported to KiCad on 2026-12-17: the check reacting to 1 nm
+  ([#26312](https://gitlab.com/kicad/code/kicad/-/work_items/26312)) and the API's rounding
+  ([#26313](https://gitlab.com/kicad/code/kicad/-/work_items/26313)).
 - **F17**: kipy's `orientation` setter (0.9.2 and 0.9.3) rebuilds the footprint items without the 3D models, even when
   the angle does not change. Fixed in kipy's main branch, not in the 0.9.3 release. `apply` only sets the rotation
   when it changes, puts the models back if they are missing, and counts them afterwards (`lost_models`, `ok: false`).

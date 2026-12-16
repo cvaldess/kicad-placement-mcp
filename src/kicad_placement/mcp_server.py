@@ -156,6 +156,10 @@ def apply(board: str, proposal: str, force: bool = False) -> dict:
     `orient`. force: apply even if one of those two things happens (only if the user asks for it knowingly).
     Returns the report: applied, mismatched (if it refused), locked_refs, read-back check pad by pad. Parts turned 45°
     (next to an IC turned 45°) are applied too; their courtyard and Fab rectangles become polygons of the same shape.
+    library_mismatch_risk: parts turned to or from an angle that is not a multiple of 90° (ok is not affected). KiCad's
+    API rounds their points to the nm and the DRC may then flag them as different from the library
+    (lib_footprint_mismatch); tell the user to run the DRC and, if it flags them, Update Footprints from Library on
+    those parts without ticking any "Reset".
     lost_models: parts left without their 3D models (ok: false; fix in KiCad: Update Footprints from Library, only
     "Reset 3D models"). changed_footprints: parts whose footprint, seen from the part itself, did not stay identical
     (ok: false; the DRC would flag them as different from the library; fix in KiCad: Update Footprints from Library

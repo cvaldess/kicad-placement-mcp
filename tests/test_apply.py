@@ -38,12 +38,14 @@ def test_cli_says_what_it_applied(tmp_path, capsys):
                                                {"ref": "C9", "x": 3, "y": 4, "angle": 0}],
                                     "rotations": [{"ref": "R5", "angle_after": 180}]}), encoding="utf-8")
     rep = Report(applied=["C8", "R5"], unchanged=["C9"] * 44, locked_refs=["C7"], commit="placement: 2 parts",
-                 max_deviation_um=0.001)
+                 max_deviation_um=0.001, library_mismatch_risk=["C8: 225° → 270°"])
     _applied(rep, proposal)
     assert capsys.readouterr().out.splitlines() == [
         "C8       (   1.000,    2.500)   270°",
         "R5         180°",
         "locked in KiCad, not touched: C7",
+        "turned to or from a non-90° angle, check the DRC (Update Footprints from Library if it differs): "
+        "C8: 225° → 270°",
         "applied 2, unchanged 44; commit \"placement: 2 parts\", not saved; max deviation 0.001 µm; ok"]
     _applied(Report(mismatched=["Q4: in KiCad (92.500, 58.000) 180°, in the file (90.500, 58.000) 180°"]), proposal)
     assert capsys.readouterr().out.splitlines() == [
@@ -144,6 +146,15 @@ def test_f27_rotation_at_45_rounds_like_kicad():
     assert local(fp)[0] == (-1_479_999, -729_999)
 
 
+def test_turning_to_or_from_45_is_listed_for_the_drc():
+    """Through KiCad's API a part turned to or from an angle that is not a multiple of 90° may keep 1 nm off the
+    library, and the DRC may flag it (BY1515 and PRUEBA_INA, 16-12-2026: KiCad 10.0.8 and 10.0.9 flagged diodes,
+    SOT-23 and connectors turned 45° and back; 10.99 flagged them at 45°). `apply` lists them; 90° steps are exact."""
+    from kicad_placement.apply import _off_90
+    assert _off_90(90, 45) and _off_90(45, 0) and _off_90(45, 135) and _off_90(0, 30)
+    assert not _off_90(90, 180) and not _off_90(0, 270) and not _off_90(-90, 90)
+
+
 def test_an_empty_polygon_is_a_lost_graphic():
     """kipy 0.9.2 sent the rectangles of a part turned 45° as empty polygons; KiCad lost them on saving and the
     read-back check, which only counted graphics per layer, said ok."""
@@ -224,6 +235,7 @@ def test_apply_in_headless_kicad(tmp_path):
     rep = json.loads((tmp_path / "rep1.json").read_text(encoding="utf-8"))
     assert (tmp_path / "rc1").read_text().strip() == "0" and rep["ok"], rep
     assert rep["applied"] == ["C10", "C8", "J2", "R11", "R5"] and rep["not_found"] == ["X99"]
+    assert rep["library_mismatch_risk"] == ["C10: 90° → 45°"]        # the others stay in 90° steps
     assert not rep["mismatched"] and not rep["failures"] and rep["max_deviation_um"] <= 1.0
     assert not rep["lost_models"]               # F17: kipy dropped them when rotating (C8, R11, J2 and R5: 1 → 0)
     assert {r.split(":")[0] for r in rep["routed"]} == {"C10", "C8", "J2", "R11", "R5"}  # reported even when forced
