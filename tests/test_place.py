@@ -52,3 +52,20 @@ def test_zone_constraint():
     done, _, _ = place(_board(), rules, improvements=1)
     x0, y0, x1, y1 = done.by_ref()["R1"].body(0).bounds
     assert x0 >= 10 and y0 >= 25 and x1 <= 16 and y1 <= 31
+
+
+def test_ic_turned_45_degrees():
+    """The IC turned 45° (an RF chip facing its antenna): its capacitors line up with its sides and sit next to their
+    pins. The quick filter compared boxes, and the box of a part turned 45° doubles its area: its empty corners are
+    where the capacitors go, so they ended up beyond them (mean route 1.6 mm; upright, 0.65)."""
+    from dataclasses import replace
+    from kicad_placement.model import frame
+    b = _board()
+    b = replace(b, footprints=[h.move_to(20, 20, 45) if h.ref == "U1" else h for h in b.footprints])
+    done, placed, no_room = place(b, improvements=1)
+    assert no_room == []
+    hs = done.by_ref()
+    assert {frame(hs[r].angle) for r in ("C1", "C2")} == {45.0}
+    r = verify(done).summary()
+    assert r["overlaps"] == 0 and r["decoupling_blocked"] == 0
+    assert r["decoupling_route_mean"] < 0.8

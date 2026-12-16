@@ -1,7 +1,7 @@
 """Moving and rotating in the model has to give what KiCad gave (IPC test of 30-11-2026: C50 +5 mm and +90°)."""
 from shapely.geometry import box
 
-from kicad_placement.model import Footprint, Pad
+from kicad_placement.model import Footprint, Pad, frame
 
 
 def _c50():
@@ -37,3 +37,10 @@ def test_the_same_pose_from_anywhere():
         assert h.courtyard.equals_exact(ways[0].courtyard, 0)
     back = ways[2].move_to(h0.x, h0.y, h0.angle)
     assert [(p.x, p.y, p.angle) for p in back.pads] == [(p.x, p.y, p.angle) for p in h0.pads]
+
+
+def test_frame():
+    """Where the axes of a footprint point: 0 at the 90° steps, 45 for a chip turned towards its antenna."""
+    assert {frame(a) for a in (0, 90, 180, 270, 360, -90, 89.9999)} == {0.0}
+    assert frame(45) == frame(135) == frame(315) == 45.0
+    assert frame(30) == frame(120) == 30.0

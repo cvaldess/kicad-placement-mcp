@@ -3,9 +3,10 @@
 Order: decoupling first (each capacitor to a power pin that does not have its own yet, from lowest to highest value),
 then the rest, always the one with the most connections to what is already placed.
 For each part:
-  1) quick filter in numpy: grid of positions × 4 rotations; out goes what overlaps (courtyard box ∪ pads), what does
-     not fit inside the edge and what steps on the exit of a pin of another net ("pin access"); cost = weighted
-     distances;
+  1) quick filter in numpy: grid of positions × 4 rotations (those of the part it serves: `orient.rotations`); out goes
+     what overlaps (courtyard box ∪ pads; with the real shapes where a part is turned off the 90° steps, since its box
+     is much larger than itself), what does not fit inside the edge and what steps on the exit of a pin of another net
+     ("pin access"); cost = weighted distances;
   2) the best candidates are measured with local routing (the same "eyes" as the orientation) and the lowest cost wins;
   3) exact overlap check with polygons before taking it as placed.
 The rules rule: "zone" and "outside" (rectangles or courtyards), "near" (penalises) and "barrier" (isolated domains: see
@@ -30,9 +31,9 @@ from shapely.geometry import LineString
 from shapely.strtree import STRtree
 
 from .barriers import Barrier, barriers_of, free_centers, intrusion
-from .model import AREA_MIN_MM2, Footprint, Pad, Board, is_ground
+from .model import AREA_MIN_MM2, Footprint, Pad, Board, frame, is_ground
 from .copper import AREA_MIN, BoardCopper
-from .orient import ANGLES, WEIGHT, _evaluate, _targets, _tip, _window, orient
+from .orient import WEIGHT, _evaluate, _targets, _tip, _window, orient, rotations
 from .local_routing import Raster
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
                      gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
@@ -590,8 +591,10 @@ class _Obstacles:
         self.sides: list[set] = []
         self.refs: list[str] = []
         self.footprints: list[Footprint] = []
+        self.tilted: list[bool] = []                     # off the 90° steps: its box is not its shape
         self.exits: list[tuple[str, object]] = []        # (net, stretch) in front of each IC pin
-        self._tree = None
+        self._tree = self._tilt = None
+        self._pieces: dict[int, list] = {}
         for h in placed:
             self.include(h, is_exempt=h.ref in exempt)
 
@@ -599,8 +602,7 @@ class _Obstacles:
         """Copy with `extra` added (without recomputing what is already there)."""
         o = _Obstacles([], set())
         o.bodies, o.sides, o.refs, o.footprints = list(self.bodies), list(self.sides), list(self.refs), list(self.footprints)
-        o.exits = list(self.exits)
-        o._tree = None
+        o.tilted, o.exits = list(self.tilted), list(self.exits)
         for h in extra:
             o.include(h)
         return o
@@ -612,6 +614,7 @@ class _Obstacles:
                 self.sides.append({side})
                 self.refs.append(h.ref)
                 self.footprints.append(h)
+                self.tilted.append(bool(frame(h.angle)))
         if len(h.pads) >= 3:
             for p in h.pads:
                 if p.net and p.copper and abs(p.width - p.height) > 1e-6:
@@ -620,7 +623,7 @@ class _Obstacles:
                     n = math.hypot(ux, uy) or 1.0
                     seg = LineString([(tx, ty), (tx + ux / n * EXIT_MM, ty + uy / n * EXIT_MM)])
                     self.exits.append((p.net, seg.buffer(0.1)))
-        self._tree = None
+        self._tree = self._tilt = None
 
     @property
     def arrays(self):
@@ -628,6 +631,20 @@ class _Obstacles:
             b = np.array([c.bounds for c in self.bodies]) if self.bodies else np.zeros((0, 4))
             self._tree = (b, STRtree([g for _, g in self.exits]) if self.exits else None)
         return self._tree
+
+    @property
+    def tilt(self) -> np.ndarray:
+        """Which bodies are tilted, for `_filter`."""
+        if self._tilt is None:
+            self._tilt = np.array(self.tilted, dtype=bool)
+        return self._tilt
+
+    def pieces(self, i: int) -> list:
+        """Convex pieces of body `i` for `_real_hits`: (vertices, normals, box) of its convex hull, or of each of its
+        parts if it has several (the through-hole pads of a part on the other side, F2)."""
+        if i not in self._pieces:
+            self._pieces[i] = [_piece(p) for p in getattr(self.bodies[i], "geoms", [self.bodies[i]]) if not p.is_empty]
+        return self._pieces[i]
 
 
 # ------------------------------------------------------------------ placing one part
@@ -662,7 +679,10 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
                 centres.append((c.x, c.y))
     if not centres:                     # only rules and its partner is not placed yet: later
         return None
-    rel = {g: h.move_to(0.0, 0.0, g) for g in ANGLES}
+    hs = board.by_ref()
+    ics = [hs[k[0]] for k, _ in pins if k[0] in hs]
+    tied = [hs[r[2].split(":")[0]] for r in restr if r[0] == "near" and r[2].split(":")[0] in hs]
+    rel = {g: h.move_to(0.0, 0.0, g) for g in rotations(board, h, nets, ics, tied)}
     # all radii at once (fine close by, coarse far away): room close by does not hide a better site farther away
     parts = [_candidates(centres, radius) for radius in RADII]
     for r in restr:                     # next to what a "near" demands, a fine grid: the gap is usually tight
@@ -861,9 +881,12 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
     use = [i for i, c in enumerate(obst.sides) if c & sides]
     if use:
         ob = b[use]
-        ovl = ((bx0[:, None] < ob[None, :, 2]) & (bx1[:, None] > ob[None, :, 0]) &
-               (by0[:, None] < ob[None, :, 3]) & (by1[:, None] > ob[None, :, 1])).any(axis=1)
-        ok &= ~ovl
+        hit = ((bx0[:, None] < ob[None, :, 2]) & (bx1[:, None] > ob[None, :, 0]) &
+               (by0[:, None] < ob[None, :, 3]) & (by1[:, None] > ob[None, :, 1]))
+        real = np.ones(len(use), dtype=bool) if frame(g) else obst.tilt[use]     # where the box is not the shape
+        if real.any():
+            hit = _real_hits(hit, real, hr, X, Y, obst, use, ok)
+        ok &= ~hit.any(axis=1)
     if raster is not None and raster.edge is not None and ok.any():        # edge (F9): pads with the raster...
         cx0, cy0, cx1, cy1 = shapely.union_all([p.polygon() for p in hr.pads if p.copper]).bounds
         ok &= raster.inside(X + cx0, Y + cy0, X + cx1, Y + cy1)
@@ -924,6 +947,65 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
             d = np.min(np.stack([np.hypot(px - tx, py - ty) for _, (tx, ty) in lst], axis=1), axis=1)
             cost += lst[0][0] * d
     return X, Y, np.full(len(X), g, dtype=float), cost, ip
+
+
+def _real_hits(hit: np.ndarray, real: np.ndarray, hr: Footprint, X, Y, obst: _Obstacles, use: list[int],
+               ok) -> np.ndarray:
+    """`hit` (candidate × obstacle `use[j]`: their boxes overlap), with the pairs of the `real` columns measured with
+    the shapes. A part turned 45° fills half of its box: its corners are empty, and they are just where the decoupling
+    capacitors of its sides go (with the boxes, they ended up beyond the corners of the box, 1.6 mm from their pins
+    instead of 0.65). Only the candidates still valid and not already hit by an upright obstacle are measured.
+    With separating axes, in numpy: two convex shapes do not overlap if, along the normal of a side of one of them,
+    their projections do not overlap. A body (courtyard ∪ pads) is convex in practice, and measured by its convex hull,
+    which never takes more than its box; each through-hole pad on the other side, on its own (F2). With shapely, pair
+    by pair, a board turned 45° took 12 times longer to place (BY1515: 168 of 199 s)."""
+    hit = hit.copy()
+    rows = ok & ~(hit & ~real[None, :]).any(axis=1)
+    ii, jj = np.nonzero(hit & real[None, :] & rows[:, None])
+    if not len(ii):
+        return hit
+    body = hr.body()
+    mine = _piece(body.convex_hull)
+    bx0, by0, bx1, by1 = body.bounds
+    clash = np.zeros(len(ii), dtype=bool)
+    order = np.argsort(jj, kind="stable")
+    starts = np.flatnonzero(np.r_[True, jj[order][1:] != jj[order][:-1]])
+    for a, b in zip(starts, np.r_[starts[1:], len(order)]):
+        k = order[a:b]
+        tx, ty = X[ii[k]], Y[ii[k]]
+        for piece in obst.pieces(use[jj[k[0]]]):
+            px0, py0, px1, py1 = piece[2]
+            m = ~clash[k] & (tx + bx0 < px1) & (tx + bx1 > px0) & (ty + by0 < py1) & (ty + by1 > py0)
+            if m.any():
+                clash[k[m]] = _overlap_sat(mine, piece, tx[m], ty[m])
+    hit[ii, jj] = clash
+    return hit
+
+
+def _piece(g) -> tuple[np.ndarray, np.ndarray, tuple]:
+    """(vertices, unit normals of its sides without repeating directions, box) of the convex hull of `g` (a point or a
+    line, if `g` is degenerate, as a tiny square)."""
+    hull = g.convex_hull
+    if hull.geom_type != "Polygon":
+        x0, y0, x1, y1 = hull.bounds
+        hull = shapely.box(x0 - 1e-6, y0 - 1e-6, x1 + 1e-6, y1 + 1e-6)
+    v = np.asarray(hull.exterior.coords)[:-1]
+    e = np.roll(v, -1, axis=0) - v
+    n = np.column_stack([-e[:, 1], e[:, 0]])
+    length = np.hypot(n[:, 0], n[:, 1])
+    n = n[length > 1e-12] / length[length > 1e-12, None]
+    _, first = np.unique(np.round(np.arctan2(n[:, 1], n[:, 0]) % np.pi, 9), return_index=True)
+    return v, n[np.sort(first)], g.bounds
+
+
+def _overlap_sat(a: tuple, b: tuple, tx: np.ndarray, ty: np.ndarray, eps: float = 1e-4) -> np.ndarray:
+    """Whether convex piece `a`, moved by each (tx, ty), overlaps convex piece `b` (pieces from `_piece`). Touching, or
+    overlapping by less than `eps` mm, is not overlapping (as `_clashes_with`, which lets 1e-3 mm² through)."""
+    axes = np.concatenate([a[1], b[1]])
+    pa, pb = a[0] @ axes.T, b[0] @ axes.T                     # projections on each axis (vertices × axes)
+    shift = np.outer(tx, axes[:, 0]) + np.outer(ty, axes[:, 1])  # candidates × axes
+    return ((pa.min(axis=0) + shift < pb.max(axis=0) - eps)
+            & (pa.max(axis=0) + shift > pb.min(axis=0) + eps)).all(axis=1)
 
 
 # ------------------------------------------------------------------ design constraints (set by Claude / the designer)

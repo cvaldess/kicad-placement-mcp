@@ -1,5 +1,8 @@
 """Orientation step: each 2-pad passive tries its 4 rotations in place and keeps the one with the lowest cost.
 
+The 4 rotations follow the part it serves (`rotations`): 0, 90, 180 and 270° next to an upright IC; 45, 135, 225 and
+315° next to an IC turned 45° (an RF chip whose RF pin faces the antenna), so that it lines up with its side.
+
 The cost looks at what a designer sees, not straight-line distances (see DESIGN.md, "what we learned with C8"):
   - decoupling: route from the IC power pin to the power pad, and from that pad to the next pad of the rail
     (the power path goes THROUGH the capacitor);
@@ -13,7 +16,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 
-from .model import Footprint, Pad, Board, is_ground
+from .model import Footprint, Pad, Board, frame, is_ground
 from .local_routing import MARGIN, Raster, Window, gap, length, blocks
 from .verify import (EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
                      mark_not_decoupling,
@@ -21,7 +24,7 @@ from .verify import (EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net,
                      decoupling_net)
 from .copper import AREA_MIN, BoardCopper
 
-ANGLES = (0, 90, 180, 270)
+ANGLES = (0, 90, 180, 270)      # in the board's frame; see `rotations`
 MIN_GAIN = 0.2             # mm of cost; below it the current rotation is kept…
 REL_GAIN = 0.05            # …and also if it improves by less than this fraction (noise not worth reviewing)
 WEIGHT = {"pin": 1.5, "rail": 1.0, "signal": 1.0, "power": 0.7, "on_path": 0.5,
@@ -52,6 +55,45 @@ class Target:
     weight: float
     name: str              # for explaining: "pin U3:16", "rail C12", "net X → R5"
     exit: tuple[float, float] | None = None     # tip where the track leaves the pin (only for "pin")
+    ic: Footprint | None = None                 # the IC of that pin (only for "pin")
+
+
+def served(nets: dict, h: Footprint, ics=()) -> list[Footprint]:
+    """The parts `h` serves, whose frame its rotations follow: the ICs of its decoupling pins (`ics`); otherwise, the
+    part of its FB or control pin, or the parts on its signal nets; with only power and ground nets, the parts on those.
+    Power nets do not count next to a signal net: they reach every IC on the board, and a pull-up next to an upright
+    MCU would get diagonal rotations because the RF chip is on +3V3 too."""
+    if ics:
+        return list(ics)
+    signal, power = [], []
+    for p in h.pads:
+        if not p.net or is_ground(p.net):
+            continue
+        fb = fb_pin(p.net, nets)
+        if fb is not None and fb[0].ref != h.ref:
+            signal.append(fb[0])
+            continue
+        gp = gate_pin(h, p, nets)
+        if gp is not None:
+            signal.append(gp[0])
+            continue
+        others = [hh for hh, _ in nets.get(p.net, []) if hh.ref != h.ref]
+        (power if _is_power_net(p.net, nets) else signal).extend(others)
+    return signal or power
+
+
+def rotations(board: Board, h: Footprint, nets: dict, ics=(), also=(), own: float | None = None) -> tuple[float, ...]:
+    """The rotations to try for `h`: the four quarter turns of the frame of each part it serves (`served`), of the
+    parts in `also` (those a "near" ties it to) and of `own` (its current rotation, in `orient`). On a board where every
+    part is at 0, 90, 180 or 270°, always ANGLES. Next to an IC turned 45°, 45, 135, 225 and 315; serving parts in two
+    frames, the eight. Serving none, the board's frame."""
+    if own is None or not frame(own):
+        if not any(frame(f.angle) for f in board.footprints):
+            return ANGLES
+    parts = served(nets, h, ics) + list(also)
+    frames = {frame(f.angle) for f in parts} | ({frame(own)} if own is not None else set())
+    out = {round((f + q) % 360, 3) for f in (frames or {0.0}) for q in ANGLES}
+    return tuple(sorted(int(a) if a == int(a) else a for a in out))
 
 
 def orient(board: Board, rules: dict | None = None, passes: int = 3,
@@ -88,7 +130,7 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
             neighbours = [g for o in current.footprints if o.ref != ref and o.ref in bodies
                           for c, g in o.occupancy() if c in sides]
             best, cm, dm = h, c0, d0
-            for g in ANGLES:
+            for g in rotations(current, h, nets, [o.ic for o in objs if o.ic is not None], own=h.angle):
                 if abs(((g - h.angle) + 180) % 360 - 180) < 0.1:
                     continue
                 cand = h.move_to(h.x, h.y, g)
@@ -188,7 +230,8 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
             # with an assigned pin it is its decoupling even if it leaves the radius: otherwise, moving 0.3 mm away was
             # a way for its blocked route to stop counting (a private board: C55 of U8:47, from 5.72 to 6.07 mm)
             if pin is not None and (assigned or math.dist((pin.x, pin.y), (h.x, h.y)) <= DECOUPLING_RADIUS):
-                objs = [Target(pv.number, pin, WEIGHT["pin"], f"pin {ic.ref}:{pin.number}", exit=_tip(pin, ic))]
+                objs = [Target(pv.number, pin, WEIGHT["pin"], f"pin {ic.ref}:{pin.number}", exit=_tip(pin, ic),
+                               ic=ic)]
                 rail = _rail(board, h, pv.net, nets, (ic.ref, pin.number), assignment)
                 if rail:
                     hh, p = min(rail, key=lambda q: math.dist((q[1].x, q[1].y), (h.x, h.y)))

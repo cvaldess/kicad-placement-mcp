@@ -18,6 +18,7 @@ the tedious, error-prone part, and gives the same result every time for the same
 - `place` places the two-pad parts (resistors, capacitors, inductors, diodes, LEDs, ferrite beads, fuses) around the
   anchors. In *conservative* mode it keeps a placement done by hand and fixes only what is wrong.
 - `orient` only rotates them, in 90° steps, so that their pads face the nets they connect to and do not block routes.
+  Next to an IC turned 45°, the steps start at 45°, so that the parts line up with its sides.
 - `apply` moves the parts on the board open in KiCad, as one change you can undo.
 
 The assistant uses these actions through MCP (Model Context Protocol), the standard way to give an AI assistant
@@ -265,7 +266,8 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
 - One side only: parts stay on the side they are on, and nothing is flipped.
 - Anchors are not placed: connectors, ICs, crystals and anything that is not a two-pad part stay where you put them.
 - Test points move only if a rule says so.
-- Rotations in 90° steps only.
+- Parts turned 45° (next to an IC turned 45°) cannot be applied through KiCad's API yet: the footprint would lose its
+  courtyard when the board is saved. `apply` leaves them as they are and says so; turn them by hand in KiCad.
 - Silkscreen is not considered: after applying, move the reference texts that the DRC flags.
 - Notes that depend on routing (keep away from a trace, Kelvin connections, differential pairs) are not modelled.
 - Decoupling capacitors are matched to their pins by position and pin type, and bulk capacitors also by the
@@ -287,7 +289,7 @@ would not put it, a check that missed a problem, an `apply` that lost the 3D mod
 failure, F1 to F36 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 88 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 93 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
 - 23 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11

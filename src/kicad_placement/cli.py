@@ -89,7 +89,8 @@ def _run(a) -> int:
 
 
 APPLY_LISTS = {"mismatched": "does not match the file", "routed": "tracks connected",
-               "locked_refs": "locked in KiCad, not touched", "rotation_not_90": "rotation not in 90° steps, not touched",
+               "locked_refs": "locked in KiCad, not touched",
+               "rotation_not_90": "rotation not in 90° steps, not touched: turn it by hand in KiCad",
                "not_found": "not on the board", "duplicated": "repeated reference, not touched",
                "failures": "read-back check", "lost_models": "3D models lost",
                "changed_footprints": "footprint changed"}

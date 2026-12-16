@@ -50,7 +50,8 @@ usually goes wrong: the orientation of the passives and the decoupling.
 - The IPC server needs the **PCB editor** open; with only the project manager there is no `GetOpenDocuments`.
 - `kicad-cli api-server --socket` wants a path (`/tmp/api.sock`); the client, `ipc:///tmp/api.sock`.
 - Rotations that are not a multiple of 90°: kipy turns footprint rectangles into polygons, KiCad accepts them and
-  **loses them when saving**. The tool only rotates in 90° steps, and `apply` refuses other angles.
+  **loses them when saving**. `apply` refuses them (`rotation_not_90`). A part that `place` or `orient` turns to 45°,
+  next to an IC turned 45°, has to be turned by hand in KiCad.
 - **F17**: kipy 0.9.2's `orientation` setter rebuilds the footprint items without the 3D models, even when the angle
   does not change. Fixed in kipy's main branch, not in the 0.9.2 release. `apply` only sets the rotation when it
   changes, puts the models back if they are missing, and counts them afterwards (`lost_models`, `ok: false`).
@@ -106,6 +107,19 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
   IC that receives it) and transistor control pins (F24: G/GATE/B/BASE, for a resistor to ground, supply or source)
   are targets with extra weight, like a decoupling pin.
 - Vision (the assistant looking at the render) is only a second opinion for doubtful cases: it missed C8 too.
+- **The rotations follow the part served** (`orient.rotations`). An RF chip is sometimes turned 45° so that its RF pin
+  faces the antenna, and its capacitors then go along its sides, at 45° too. Each passive tries the four quarter turns
+  of the part it serves: the IC of its decoupling pin; otherwise the part of its FB or control pin, or the parts on its
+  signal nets; only with power and ground nets, the parts on those. A power net reaches every IC: next to a signal
+  net it does not count, or a pull-up next to an upright microcontroller would get diagonal rotations because the RF
+  chip is on +3V3 too. `orient` also tries the quarter turns of the part's own rotation. On a board where every part
+  is at 0, 90, 180 or 270°, these are the usual four rotations, and nothing changes: the 9 comparison boards come out
+  identical, in the same time.
+- Measured by turning whole boards 45° and placing all their passives again, which should come out as well as upright.
+  PRUEBA_INA upright scores 42.3. Turned, it scored 628.4 with only the 90° steps (2 parts without a site, mean
+  decoupling route 0.94 → 2.39 mm, signal length +53 %), and now 43.6 (route 0.96 mm, signal +3 %). BY1515: 59.1
+  upright, 60.9 turned. Placing takes about 1.5 times longer on a board turned entirely (BY1515 from scratch: 25 → 38
+  s); a board with one turned chip pays only around it.
 
 ## Placement (`place`)
 
@@ -129,15 +143,18 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    to it (IC, connector, buzzer or output inductor). If the second is almost as close (< 1.5×), it is not decided and
    the placer warns, naming the pin it chose and, when it is neither candidate, why (F28). Small capacitors ignore
    the schematic: they are usually drawn in blocks far from their IC.
-4. **Where each part goes**: a fast numpy filter (fine grid near, coarse far, × 4 rotations) drops what overlaps, leaves
-   the board, steps on foreign copper or a keepout, or breaks a `zone`/`outside`/`barrier`. Stepping on another pin's
-   exit (1 mm in front of its tip) and missing a `near` are penalised (100 per mm: rules beat lengths). The best 10 are
-   measured with the local route. A tie in cost goes to the candidate generated first (a stable sort, on the cost
-   rounded to 1e-9), so the result is the same on every machine: before 0.1.0a7, ties fell in an order that depended
-   on the CPU, as numpy sorts with AVX-512 where there is one, and the same run scored 41.0, 41.5 or 41.8.
-   Nor does the result depend on where, or with what rotation, the parts lay before placing (F36). A part's pose is
-   computed from its local coordinates rounded to 1 nm, KiCad's unit, so it depends only on where it goes. The local
-   routes use a global grid, whose cells do not move with the extent of the board.
+4. **Where each part goes**: a fast numpy filter (fine grid near, coarse far, × the 4 rotations of the part it serves)
+   drops what overlaps, leaves the board, steps on foreign copper or a keepout, or breaks a `zone`/`outside`/`barrier`.
+   Stepping on another pin's exit (1 mm in front of its tip) and missing a `near` are penalised (100 per mm: rules beat
+   lengths). The best 10 are measured with the local route. The overlap test compares boxes, but the box of a part
+   turned 45° is twice its area, and its empty corners are just where the capacitors of its sides go: where either part
+   is turned off the 90° steps, the pairs whose boxes touch are measured with the real shapes. A tie in cost goes to the
+   candidate generated first (a stable sort, on the cost rounded to 1e-9), so the result is the same on every machine:
+   before 0.1.0a7, ties fell in an order that depended on the CPU, as numpy sorts with AVX-512 where there is one, and
+   the same run scored 41.0, 41.5 or 41.8. Nor does the result depend on where, or with what rotation, the parts lay
+   before placing (F36). A part's pose is computed from its local coordinates rounded to 1 nm, KiCad's unit, so it
+   depends only on where it goes. The local routes use a global grid, whose cells do not move with the extent of the
+   board.
 5. **Improvement**: each part is lifted and placed again with all the others in place (fixes chains the greedy pass
    leaves wrong). Then an orientation pass, and blocked decoupling is measured again and re-placed (F21). Two
    capacitors of the same pin, one blocking the other with no other site, are placed again the other way round (F33).
@@ -238,6 +255,9 @@ Measured with cProfile before each change, and results checked identical afterwa
   once on a label grid (free, net N, several nets). Lifting or placing a part repaints only its area; each routing
   window is a slice of it.
 - Wavefront limited to its box; the fast filter uses `argpartition` and integer keys on a global grid.
+- Parts turned off the 90° steps: the pairs whose boxes touch are measured with separating axes in numpy (two convex
+  shapes do not overlap if their projections on the normal of some side do not), each piece first against the
+  candidate's box. With shapely, pair by pair, BY1515 turned 45° took 199 s to place, 168 of them there; now 38.
 - Foreign copper: a tree of enlarged boxes (one query per part), then a bounded distance in numpy between each pad's box
   and its "cross" (the box without corners), with vias and straight tracks as segments; shapely only between the two
   bounds and for arcs.
@@ -253,6 +273,8 @@ times including reading the board.)
 - Input RC filters have no criterion of their own, only the `decoupling` rule. An automatic one ("to the only IC pin
   that receives the net") would take crystal capacitors next to the microcontroller instead of the crystal.
 - One side; anchors are not placed; flipping through IPC is untested.
+- A passive turned off the 90° steps is still measured with its box against the board edge, keepout areas, zones and
+  barriers, which is larger than the part: it may lose a valid site next to them.
 
 ## Out of scope (for now)
 

@@ -294,6 +294,13 @@ def _cos_sin(angle: float) -> tuple[float, float]:
     return math.cos(t), math.sin(t)
 
 
+def frame(angle: float) -> float:
+    """Where a footprint's axes point, as an angle in [0, 90): 0 for 0, 90, 180 and 270°; 45 for a part turned 45°
+    (an RF chip whose RF pin faces the antenna). Parts in the same frame line up with each other."""
+    a = round(angle % 90, 3)
+    return 0.0 if a in (0.0, 90.0) else a
+
+
 def to_absolute(x0: float, y0: float, ang: float, lx: float, ly: float) -> tuple[float, float]:
     """Local point of a footprint (at (x0, y0) rotated `ang` degrees the KiCad way) → board coordinates."""
     t = math.radians(ang)
