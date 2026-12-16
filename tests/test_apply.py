@@ -3,6 +3,7 @@ Docker or the test image): see docker/test.Dockerfile.
 """
 import json
 import math
+import os
 import shutil
 import subprocess
 from collections import Counter
@@ -15,7 +16,7 @@ from kicad_placement.kicad_pcb import read_board
 from boards import BY1515
 
 ROOT = Path(__file__).parent.parent
-IMAGE = "kicad-placement-test:nightly-20261027"
+IMAGE = os.environ.get("KICAD_PLACEMENT_TEST_IMAGE", "kicad-placement-test:nightly-20261027")   # or another to try
 
 
 def test_read_moves():
@@ -196,6 +197,29 @@ def _local_graphics(path: Path, refs: list[str]) -> dict[str, Counter]:
     return out
 
 
+def _unmatched(before: Counter, after: Counter, tol: int = 1) -> list:
+    """Graphics (from `_local_graphics`) with no partner on the same layer whose points are all within `tol` nm, from
+    both sides. Paired by distance, not by sorting, so 1 nm cannot swap partners (what KiCad's library check does,
+    #26312). A rectangle turned 45° comes back as a polygon with the same 4 corners."""
+    def pts(kind, b) -> list[tuple[int, int]]:
+        return [(b[0], b[1]), (b[0], b[3]), (b[2], b[1]), (b[2], b[3])] if kind == "fp_rect" else list(b)
+
+    def near(p, q) -> bool:
+        return all(any(max(abs(u - x), abs(v - y)) <= tol for x, y in q) for u, v in p)
+
+    left = [(layer, pts(kind, b), (kind, layer, b)) for kind, layer, b in after.elements()]
+    out = []
+    for kind, layer, b in before.elements():
+        p = pts(kind, b)
+        i = next((i for i, (m, q, _) in enumerate(left)
+                  if m == layer and len(q) == len(p) and near(p, q) and near(q, p)), None)
+        if i is None:
+            out.append(("before", kind, layer, b))
+        else:
+            left.pop(i)
+    return out + [("after", *g) for _, _, g in left]
+
+
 def _docker_ready() -> bool:
     if shutil.which("docker") is None:
         return False
@@ -222,8 +246,12 @@ def test_apply_in_headless_kicad(tmp_path):
     for ext in (".kicad_pcb", ".kicad_pro"):
         shutil.copy(BY1515.with_suffix(ext), tmp_path / f"board{ext}")
     board = read_board(tmp_path / "board.kicad_pcb").by_ref()
-    # 0°/270°/90° with an offset, J2 on the B side (38 pads), rotation only (R5), 45° (C10) and one that is missing
-    shift = {"C8": (0.5, -0.3, 0), "R11": (-1.25, 0.7, 270), "J2": (2, 3, 90), "C10": (0.1, 0.1, 45)}
+    # 0°/270°/90° with an offset, J2 on the B side (38 pads), rotation only (R5), one that is missing, and 45° turns:
+    # a chip capacitor (C10), a SOT-23 (Q3), a part with an arc and circles (U6) and one on the B side with 38 THT pads
+    # (J1)
+    shift = {"C8": (0.5, -0.3, 0), "R11": (-1.25, 0.7, 270), "J2": (2, 3, 90), "C10": (0.1, 0.1, 45),
+             "Q3": (0.2, -0.1, 225), "U6": (-0.3, 0.2, 135), "J1": (0.5, 0.5, 225)}
+    at_45 = ["C10", "Q3", "U6", "J1"]
     placed = [{"ref": r, "x": board[r].x + dx, "y": board[r].y + dy, "angle": a} for r, (dx, dy, a) in shift.items()]
     placed.append({"ref": "X99", "x": 1, "y": 1, "angle": 0})
     moves_json = {"placed": placed, "rotations": [{"ref": "R5", "angle_after": (board["R5"].angle + 180) % 360}]}
@@ -234,13 +262,14 @@ def test_apply_in_headless_kicad(tmp_path):
 
     rep = json.loads((tmp_path / "rep1.json").read_text(encoding="utf-8"))
     assert (tmp_path / "rc1").read_text().strip() == "0" and rep["ok"], rep
-    assert rep["applied"] == ["C10", "C8", "J2", "R11", "R5"] and rep["not_found"] == ["X99"]
-    assert rep["library_mismatch_risk"] == ["C10: 90° → 45°"]        # the others stay in 90° steps
+    assert rep["applied"] == sorted([*shift, "R5"]) and rep["not_found"] == ["X99"]
+    assert rep["library_mismatch_risk"] == ["C10: 90° → 45°", "Q3: 180° → 225°", "U6: 180° → 135°",
+                                            "J1: 180° → 225°"]          # the others stay in 90° steps
     assert not rep["mismatched"] and not rep["failures"] and rep["max_deviation_um"] <= 1.0
     assert not rep["lost_models"]               # F17: kipy dropped them when rotating (C8, R11, J2 and R5: 1 → 0)
-    assert {r.split(":")[0] for r in rep["routed"]} == {"C10", "C8", "J2", "R11", "R5"}  # reported even when forced
+    assert {r.split(":")[0] for r in rep["routed"]} == set(rep["applied"])                # reported even when forced
     out = (tmp_path / "out1.txt").read_text(encoding="utf-8").splitlines()
-    assert [x.split()[0] for x in out[:5]] == rep["applied"] and out[-1].endswith("; ok"), out
+    assert [x.split()[0] for x in out[:len(rep["applied"])]] == rep["applied"] and out[-1].endswith("; ok"), out
 
     # independent check: the board KiCad saved (format 11), read with the parser, pad by pad
     saved = read_board(tmp_path / "saved.kicad_pcb").by_ref()
@@ -258,21 +287,18 @@ def test_apply_in_headless_kicad(tmp_path):
     # F27: what KiCad compares with the library, the graphics in local coordinates, stays the same to the nm
     assert not rep["changed_footprints"]
     before, after = (_local_graphics(tmp_path / f, rep["applied"]) for f in ("board.kicad_pcb", "saved.kicad_pcb"))
-    upright = [r for r in rep["applied"] if r != "C10"]
+    upright = [r for r in rep["applied"] if r not in at_45]
     assert all(before[r] for r in rep["applied"]) and all(before[r] == after[r] for r in upright)
 
-    # at 45° the courtyard and Fab rectangles are polygons with the same corners (kipy 0.9.2: lost on saving); rounding
-    # twice, on turning and on saving, may leave a point 1 nm off, as in KiCad itself
-    def corners(g) -> tuple[str, list[tuple[int, int]]]:
-        kind, layer, b = g
-        return layer, sorted(((b[0], b[1]), (b[0], b[3]), (b[2], b[1]), (b[2], b[3]))) if kind == "fp_rect" else list(b)
-
+    # at 45° every graphic keeps its points within 1 nm (rounding twice, on turning and on saving, as in KiCad itself),
+    # arcs and circles included, also on the B side; the courtyard and Fab rectangles are polygons with the same corners
+    # (kipy 0.9.2: lost on saving)
     assert {(k, l) for k, l, _ in after["C10"]} == {("fp_line", "F.SilkS"), ("fp_poly", "F.CrtYd"),
                                                     ("fp_poly", "F.Fab")}
-    b10, a10 = (sorted(corners(g) for g in x["C10"].elements()) for x in (before, after))
-    assert [layer for layer, _ in b10] == [layer for layer, _ in a10]
-    assert all(len(p) == len(q) and max(abs(u - v) for s, t in zip(p, q) for u, v in zip(s, t)) <= 1
-               for (_, p), (_, q) in zip(b10, a10)), (b10, a10)
+    assert {k for k, _, _ in before["U6"]} >= {"fp_arc", "fp_circle"} and {l for _, l, _ in before["J1"]} >= {"B.SilkS"}
+    for r in at_45:
+        assert sum(after[r].values()) == sum(before[r].values()) and not _unmatched(before[r], after[r]), \
+            (r, _unmatched(before[r], after[r]))
 
     rep2 = json.loads((tmp_path / "rep2.json").read_text(encoding="utf-8"))
     assert (tmp_path / "rc2").read_text().strip() == "1" and not rep2["ok"] and not rep2["commit"]

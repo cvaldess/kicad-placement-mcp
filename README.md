@@ -337,7 +337,7 @@ docker build -t kicad-placement-kicad:nightly-YYYYMMDD -f docker/kicad-nightly.D
 docker build -t kicad-placement-test:nightly-YYYYMMDD -f docker/test.Dockerfile docker
 ```
 
-(Set `IMAGE` in `tests/test_apply.py` to your tag.) Read [CONTRIBUTING.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/CONTRIBUTING.md) before a pull request:
+(Give your tag in the `KICAD_PLACEMENT_TEST_IMAGE` environment variable.) Read [CONTRIBUTING.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/CONTRIBUTING.md) before a pull request:
 every change of criterion comes with a test on a real board.
 
 ## License

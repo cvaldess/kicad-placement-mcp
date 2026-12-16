@@ -41,7 +41,10 @@ usually goes wrong: the orientation of the passives and the decoupling.
 - **Preview**: its own PNG render from the model (courtyards, ratsnest, problems marked).
 - **KiCad 11 tests**: a Docker image with the nightly from the official PPA ([docker/](docker/)). The PPA keeps only the
   latest build, so the built image is the pinned version. KiCad 10 cannot open a board saved by 10.99; `kicad-cli pcb
-  downgrade` converts it.
+  downgrade` converts it. On 2026-12-17 the PPA still served the build of 2026-10-27. On that image with kicad-python's
+  main branch (0.10.0.dev0, its next release), every `apply` test passes: its setter keeps the 3D models and rounds as
+  KiCad does, so the two patches of `apply` (F17, F27) are not needed with it and do no harm (the F27 tests skip
+  themselves).
 
 ### IPC API, what was learned
 
@@ -248,9 +251,11 @@ did not know.
    graphics, pads and 3D models (F17, F27).
 
 Tested in Docker against KiCad 10.99 headless (`tests/test_apply.py`: 0°, 90°, 270°, rotation only, a part on the back
-side; deviation 1 nm; the saved file read back matches pad by pad; applying an `orient` proposal twice is refused,
-because the rotated part no longer matches the file; a `place` proposal applied twice changes nothing the second
-time) and in the KiCad 10 GUI (the 47-part placement of BY1515 in one commit, undone by one Ctrl+Z).
+side; 45° on a chip capacitor, a SOT-23, a part with an arc and circles and a connector on the back side with 38
+through-hole pads, every graphic within 1 nm of where it was in the footprint; deviation 1 nm; the saved file read back
+matches pad by pad; applying an `orient` proposal twice is refused, because the rotated part no longer matches the file;
+a `place` proposal applied twice changes nothing the second time) and in the KiCad 10 GUI (the 47-part placement of
+BY1515 in one commit, undone by one Ctrl+Z).
 
 ## MCP server
 
