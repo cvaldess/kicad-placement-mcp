@@ -45,20 +45,27 @@ usually goes wrong: the orientation of the passives and the decoupling.
 
 ### IPC API, what was learned
 
-- `kipy` 0.9.2 (built against 10.0.x) works with 10.99 without `check_version()`. Reading 210 footprints takes 0.2 s.
+- `kipy` 0.9.2 and 0.9.3 (built against 10.0.x) work with 10.99 without `check_version()`. Reading 210 footprints
+  takes 0.2 s.
 - Move and rotate: `begin_commit` → `fp.position` / `fp.orientation` → `update_items` → `push_commit`.
 - The IPC server needs the **PCB editor** open; with only the project manager there is no `GetOpenDocuments`.
 - `kicad-cli api-server --socket` wants a path (`/tmp/api.sock`); the client, `ipc:///tmp/api.sock`.
-- Rotations that are not a multiple of 90°: kipy turns footprint rectangles into polygons, KiCad accepts them and
-  **loses them when saving**. `apply` refuses them (`rotation_not_90`). A part that `place` or `orient` turns to 45°,
-  next to an IC turned 45°, has to be turned by hand in KiCad.
-- **F17**: kipy 0.9.2's `orientation` setter rebuilds the footprint items without the 3D models, even when the angle
-  does not change. Fixed in kipy's main branch, not in the 0.9.2 release. `apply` only sets the rotation when it
-  changes, puts the models back if they are missing, and counts them afterwards (`lost_models`, `ok: false`).
+- Rotations that are not a multiple of 90° (a part next to an IC turned 45°): kipy turns footprint rectangles
+  (courtyard, Fab) into polygons of the same shape. kipy 0.9.2 sent them empty, and KiCad **lost them when saving**;
+  0.9.3 sends them whole, so the package requires it. Tested on 10.99: BY1515's 39 0603 parts turned 45°, 45° and
+  back, and 45° then 90° keep courtyard, Fab and 3D models in the saved board, and the DRC finds none of them different
+  from the library (it does flag a 1 nm change in the library). An empty polygon read back counts as a lost graphic
+  (`failures`, `ok: false`): with 0.9.2, `apply` said ok.
+- **F17**: kipy's `orientation` setter (0.9.2 and 0.9.3) rebuilds the footprint items without the 3D models, even when
+  the angle does not change. Fixed in kipy's main branch, not in the 0.9.3 release. `apply` only sets the rotation
+  when it changes, puts the models back if they are missing, and counts them afterwards (`lost_models`, `ok: false`).
 - **F27**: the same setter rotates each point in floating point and truncates (`int(y·sin + x·cos)`, with cos 90° =
   6e-17): some points end 1 nm short, and KiCad's DRC reports `lib_footprint_mismatch`. While kipy rotates, `apply`
   makes multiples of 90° exact with integers, as KiCad does, and compares every footprint's graphics and pads, seen
-  from the footprint, before and after (`changed_footprints`, `ok: false`).
+  from the footprint, before and after (`changed_footprints`, `ok: false`). At other angles KiCad rounds each point
+  to the nearest nm (KiROUND) and kipy 0.9.3 truncates: BY1515's 0603 parts turned 45° and back ended 1 or 2 nm off at
+  every point. `apply` rounds as KiCad does (kipy's main branch too); turned and turned back, only 1 nm on the
+  silkscreen of the C_0603 is left, from rounding twice. The nm comparison is made only at multiples of 90°.
 
 ## Model
 
@@ -310,7 +317,7 @@ Placing anchors (annealing, several candidates with their score); double-sided p
 | F24 | gate pull-down far from the gate | control pin as target |
 | F25 | pads placed on tracks of other nets | tracks at the class clearance; own routing excluded |
 | F26 | conservative: a short lost its site or stayed | minimal nudge first; a short never stays |
-| F27 | applied rotations differed from the library by 1 nm (kipy) | exact 90° rotations; footprint shape checked |
+| F27 | applied rotations differed from the library by 1 nm (kipy) | exact 90° rotations, KiCad's rounding at other angles; footprint shape checked |
 | F28 | the doubtful-owner warning did not say where the capacitor went | chosen pin and why in the warning |
 | F29 | with only the MCP server, an assistant could not write a barrier: no format in sight, wrong keys ignored | format in the server's instructions; rules checked when read; the refusal gives the exact constraint |
 | F30 | a part placed by a `near` only said "pads towards their net" | the reason gives each `near`, measured where the part ended up |

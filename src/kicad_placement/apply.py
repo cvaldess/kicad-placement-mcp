@@ -10,18 +10,22 @@ Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: savi
    without a word.
    Nothing is applied either (unless `force`) if a part that changes has tracks connected: they would be left
    unconnected (BY1515, already routed: the placer moved 47 parts with no warning at all).
-2. The footprints are moved and rotated in a single commit. Locked ones are not touched, nor those that would need a
-   rotation that is not a multiple of 90°: kipy 0.9.2 then turns the footprint's rectangles (courtyard, Fab) into
-   polygons, KiCad accepts them and loses them on saving (tested with 10.99, 30-11-2026; the read-back check does not
-   see it).
+2. The footprints are moved and rotated in a single commit. Locked ones are not touched. Rotations that are not a
+   multiple of 90° (a part next to an IC turned 45°): kipy turns the footprint's rectangles (courtyard, Fab) into
+   polygons of the same shape. With kipy 0.9.2 KiCad received those polygons empty and lost
+   them on saving (tested with 10.99, 30-11-2026; the read-back check did not see it); 0.9.3 sends them whole, hence
+   `kicad-python>=0.9.3`. Tested with 10.99 on 16-12-2026: the 39 0603 parts of BY1515 turned 45°, 45° and back, and
+   45° and then 90°, keep their courtyard, Fab and 3D models in the saved board, and the DRC finds none of them
+   different from the library (it does catch a 1 nm change in the library).
 3. Read-back check: the pads of the moved footprints are read again through the API and compared with the model
    (`Footprint.move_to`), which is what confirms that position and rotation are interpreted the same on both sides; and
-   each footprint has to keep its graphics, layer by layer, and its 3D models.
-4. 3D models (F17): the setter of `FootprintInstance.orientation` in kipy 0.9.2 rebuilds `definition.items` only with
+   each footprint has to keep its graphics, layer by layer, and its 3D models. An empty polygon counts as lost: that is
+   how KiCad had the rectangles that kipy 0.9.2 sent (point 2).
+4. 3D models (F17): the setter of `FootprintInstance.orientation` in kipy 0.9.3 rebuilds `definition.items` only with
    fields, pads, texts, zones and graphics, so it drops the 3D models (and anything else it cannot rotate), even if the
    angle does not change; KiCad receives the footprint without them and saves it that way (a private board, 01-12: 196 → 192; on
    03-11, with a script of our own, 196 → 1). It happens with any KiCad (tested on 10.99). It is fixed on kipy's main
-   branch (ca8af42f, 18-09-2026), but not on stable, where 0.9.2 comes from. Hence: the rotation is only touched if it
+   branch (ca8af42f, 18-09-2026), but not in 0.9.3, the latest release. Hence: the rotation is only touched if it
    changes; if models are missing after rotating, they are put back (they are relative to the footprint; with a fixed
    kipy this is not needed and they are not duplicated); and if kipy loses anything else when rotating, the footprint
    is not touched (`warnings`). If a model is missing after the commit: `lost_models` and `ok: false` (fix in KiCad:
@@ -29,9 +33,12 @@ Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: savi
 5. Exact rotation (F27): the same setter rotates each point with `Vector2.rotate`, which computes int(y·sin + x·cos)
    in floating point: at 90°, cos = 6e-17 and int truncates, so some point ends up 1 nm short and KiCad considers the
    footprint different from the library (`lib_footprint_mismatch` in the DRC; a private board, 03-12: R204 and R88). KiCad
-   rotates multiples of 90° without floating point (RotatePoint); here, while kipy rotates, the same. And in the
-   read-back check, each footprint seen from the part itself (graphics and pads) has to stay identical, nm by nm: if
-   not, `changed_footprints` and `ok: false`.
+   rotates multiples of 90° without floating point (RotatePoint); here, while kipy rotates, the same. At other angles
+   KiCad rotates in floating point and rounds to the nearest nm (KiROUND), where kipy 0.9.3 truncates: turned 45° and
+   back, every point of a 0603 ended 1 or 2 nm off (courtyard at −1.479999). Here they are rounded as KiCad does (as
+   kipy's main branch already does); then only what rounding twice cannot avoid is left (1 nm on the silkscreen of the
+   C_0603, as in KiCad itself). And in the read-back check, each footprint at a multiple of 90° seen from the part
+   itself (graphics and pads) has to stay identical, nm by nm: if not, `changed_footprints` and `ok: false`.
 
 kipy is only imported in here: the rest of the package does not depend on KiCad.
 """
@@ -48,7 +55,6 @@ from .model import Footprint, Board
 
 TOL_MM = 0.001          # 1 µm
 TOL_DEG = 0.01
-ONLY_90 = True          # see point 2 of the docstring
 
 
 @dataclass
@@ -65,7 +71,6 @@ class Report:
     unchanged: list[str] = field(default_factory=list)
     not_found: list[str] = field(default_factory=list)
     locked_refs: list[str] = field(default_factory=list)
-    rotation_not_90: list[str] = field(default_factory=list)    # not applied: see the docstring
     duplicated: list[str] = field(default_factory=list)         # reference repeated in KiCad or in the file
     mismatched: list[str] = field(default_factory=list)         # the open board does not match the file
     routed: list[str] = field(default_factory=list)             # parts that change and have tracks connected
@@ -116,12 +121,16 @@ def _mm(v) -> tuple[float, float]:
 
 
 def _graphics(fp) -> Counter:
-    return Counter(s.layer for s in fp.definition.shapes)
+    """Graphics per layer, only those with something in them: kipy 0.9.2 sent the polygons it makes from the rectangles
+    of a part turned 45° empty, KiCad took them so and lost them on saving (16-12-2026, 10.99)."""
+    from kipy.board_types import BoardPolygon, to_concrete_board_shape
+    return Counter(s.layer for s in map(to_concrete_board_shape, fp.definition.shapes)
+                   if not isinstance(s, BoardPolygon) or any(p.outline.nodes for p in s.polygons))
 
 
 def _set_rotation(fp, angle: float) -> int:
     """Rotates with kipy (F17) and returns how many items of the footprint are lost (0 = none). The 3D models that the
-    kipy 0.9.2 setter drops are put back (they need no rotating: they are relative to the footprint); the rest, no."""
+    kipy 0.9.3 setter drops are put back (they need no rotating: they are relative to the footprint); the rest, no."""
     from kipy.board_types import Footprint3DModel
     from kipy.geometry import Angle
     models = [Footprint3DModel(proto=m.proto) for m in fp.definition.models]
@@ -144,16 +153,30 @@ def _rotate(dx: int, dy: int, k: int) -> tuple[int, int]:
     return ((dx, dy), (dy, -dx), (-dx, -dy), (-dy, dx))[k]
 
 
+def _round_half_away(v: float) -> int:
+    """KiCad's KiROUND (and kipy's main branch): to the nearest integer, halves away from zero."""
+    return int(math.copysign(math.floor(abs(v) + 0.5), v))
+
+
+def _rotate_point(dx: int, dy: int, degrees: float) -> tuple[int, int]:
+    """(dx, dy) rotated like KiCad's RotatePoint: quarter turns without floating point; other angles, normalised to
+    [0, 360), in floating point and rounded with KiROUND."""
+    if (k := _quarters(degrees)) is not None:
+        return _rotate(dx, dy, k)
+    a = math.radians(degrees % 360)
+    s, c = math.sin(a), math.cos(a)
+    return _round_half_away(dy * s + dx * c), _round_half_away(dy * c - dx * s)
+
+
 @contextmanager
 def _exact_rotation():
-    """F27: while it lasts, kipy's `Vector2.rotate` rotates multiples of 90° exactly (see point 5 of the docstring)."""
+    """F27: while it lasts, kipy's `Vector2.rotate` rotates as KiCad does (see point 5 of the docstring)."""
     from kipy.geometry import Vector2
     original = Vector2.rotate
 
     def rotate(v, angle, centre):
-        if (k := _quarters(angle.degrees)) is None:
-            return original(v, angle, centre)
-        v.x, v.y = (a + b for a, b in zip((centre.x, centre.y), _rotate(v.x - centre.x, v.y - centre.y, k)))
+        v.x, v.y = (a + b for a, b in zip((centre.x, centre.y),
+                                          _rotate_point(v.x - centre.x, v.y - centre.y, angle.degrees)))
         return v
 
     Vector2.rotate = rotate
@@ -166,7 +189,8 @@ def _exact_rotation():
 def _shape(fp) -> Counter | None:
     """F27: graphics and pads of the footprint seen from the part itself (without its position or rotation), in nm: what
     KiCad compares with the library. None if the footprint is not at a multiple of 90°: then KiCad also rotates in
-    floating point. Rectangles, as a box: KiCad may save them rotated with the other diagonal, and does not mind."""
+    floating point, and a part turned and turned back may keep 1 nm off, which its DRC lets pass. Rectangles, as a box:
+    KiCad may save them rotated with the other diagonal, and does not mind."""
     from kipy.board_types import (BoardArc, BoardBezier, BoardCircle, BoardPolygon, BoardRectangle, BoardSegment,
                                   to_concrete_board_shape)
     if (k := _quarters(fp.orientation.degrees)) is None:
@@ -274,8 +298,6 @@ def apply(board: Board, moves: list[Move], kboard, force: bool = False,
         h = model.get(m.ref)
         if h is None or _stays(m, h):
             continue
-        if ONLY_90 and TOL_DEG < (m.angle - h.angle) % 90 < 90 - TOL_DEG:
-            continue                                         # will not be applied (rotation_not_90)
         if n := connected_tracks(board, h):
             rep.routed.append(f"{m.ref}: {n} track segments")
     if (rep.mismatched or rep.routed) and not force:
@@ -297,9 +319,6 @@ def apply(board: Board, moves: list[Move], kboard, force: bool = False,
         new = h.move_to(x, y, m.angle)
         if _mismatch(f, new) is None:
             rep.unchanged.append(m.ref)
-            continue
-        if ONLY_90 and TOL_DEG < (m.angle - f.orientation.degrees) % 90 < 90 - TOL_DEG:
-            rep.rotation_not_90.append(m.ref)
             continue
         graphics[m.ref] = _graphics(f)
         models[m.ref] = len(f.definition.models)

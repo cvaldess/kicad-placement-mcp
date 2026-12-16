@@ -108,6 +108,56 @@ def test_f27_exact_rotation():
     assert _shape_changes(before, _shape(fp)) == "2 different items (F_SilkS)"
 
 
+def test_f27_rotation_at_45_rounds_like_kicad():
+    """At angles that are not multiples of 90°, KiCad rounds each point to the nearest nm (KiROUND) and kipy 0.9.3
+    truncates. BY1515 in Docker (16-12-2026): its 0603 parts turned 45° and back ended 1 or 2 nm off at every point;
+    the courtyard corner (−1.48, −0.73) at (−1.479999, −0.729999)."""
+    pytest.importorskip("kipy")
+    from kipy.board_types import BoardLayer, BoardSegment, FootprintInstance
+    from kipy.geometry import Angle, Vector2
+    from kicad_placement.apply import _set_rotation
+
+    o = (100_000_000, 80_000_000)
+
+    def courtyard_edge():
+        fp = FootprintInstance()
+        fp.position = Vector2.from_xy(*o)
+        seg = BoardSegment()
+        seg.layer = BoardLayer.BL_F_CrtYd
+        seg.start, seg.end = (Vector2.from_xy(o[0] + x, o[1] - 730_000) for x in (-1_480_000, 1_480_000))
+        fp.definition.add_item(seg)
+        return fp
+
+    def local(fp) -> list[tuple[int, int]]:
+        return [(v.x - o[0], v.y - o[1]) for s in fp.definition.shapes for v in (s.start, s.end)]
+
+    fp = courtyard_edge()
+    assert _set_rotation(fp, 45) == 0
+    assert local(fp)[0] == (-1_562_706, 530_330)            # −1 562 705.986…: rounded, not truncated
+    assert _set_rotation(fp, 0) == 0 and local(fp) == [(-1_480_000, -730_000), (1_480_000, -730_000)]
+
+    fp = courtyard_edge()                       # kipy's rotation, as is
+    fp.orientation = Angle.from_degrees(45)
+    fp.orientation = Angle.from_degrees(0)
+    if local(fp)[0] == (-1_480_000, -730_000):
+        pytest.skip("this kipy already rounds like KiCad: _exact_rotation is not needed at 45° (F27)")
+    assert local(fp)[0] == (-1_479_999, -729_999)
+
+
+def test_an_empty_polygon_is_a_lost_graphic():
+    """kipy 0.9.2 sent the rectangles of a part turned 45° as empty polygons; KiCad lost them on saving and the
+    read-back check, which only counted graphics per layer, said ok."""
+    pytest.importorskip("kipy")
+    from kipy.board_types import BoardLayer, BoardPolygon, BoardRectangle, FootprintInstance
+    from kicad_placement.apply import _graphics
+    fp = FootprintInstance()
+    for kind in (BoardRectangle, BoardPolygon):
+        s = kind()
+        s.layer = BoardLayer.BL_F_CrtYd
+        fp.definition.add_item(s)
+    assert _graphics(fp) == {BoardLayer.BL_F_CrtYd: 1}
+
+
 def _local_graphics(path: Path, refs: list[str]) -> dict[str, Counter]:
     """F27: graphics of each footprint (`fp_line`, `fp_rect`…) in local coordinates, as KiCad saves them, in nm."""
     from kicad_placement import sexpr as sx
@@ -161,7 +211,7 @@ def test_apply_in_headless_kicad(tmp_path):
     for ext in (".kicad_pcb", ".kicad_pro"):
         shutil.copy(BY1515.with_suffix(ext), tmp_path / f"board{ext}")
     board = read_board(tmp_path / "board.kicad_pcb").by_ref()
-    # 0°/270°/90° with an offset, J2 on the B side (38 pads), rotation only (R5), 45° (refused) and one that is missing
+    # 0°/270°/90° with an offset, J2 on the B side (38 pads), rotation only (R5), 45° (C10) and one that is missing
     shift = {"C8": (0.5, -0.3, 0), "R11": (-1.25, 0.7, 270), "J2": (2, 3, 90), "C10": (0.1, 0.1, 45)}
     placed = [{"ref": r, "x": board[r].x + dx, "y": board[r].y + dy, "angle": a} for r, (dx, dy, a) in shift.items()]
     placed.append({"ref": "X99", "x": 1, "y": 1, "angle": 0})
@@ -173,13 +223,12 @@ def test_apply_in_headless_kicad(tmp_path):
 
     rep = json.loads((tmp_path / "rep1.json").read_text(encoding="utf-8"))
     assert (tmp_path / "rc1").read_text().strip() == "0" and rep["ok"], rep
-    assert rep["applied"] == ["C8", "J2", "R11", "R5"]
-    assert rep["rotation_not_90"] == ["C10"] and rep["not_found"] == ["X99"]
+    assert rep["applied"] == ["C10", "C8", "J2", "R11", "R5"] and rep["not_found"] == ["X99"]
     assert not rep["mismatched"] and not rep["failures"] and rep["max_deviation_um"] <= 1.0
     assert not rep["lost_models"]               # F17: kipy dropped them when rotating (C8, R11, J2 and R5: 1 → 0)
-    assert {r.split(":")[0] for r in rep["routed"]} == {"C8", "J2", "R11", "R5"}     # reported even when forced
+    assert {r.split(":")[0] for r in rep["routed"]} == {"C10", "C8", "J2", "R11", "R5"}  # reported even when forced
     out = (tmp_path / "out1.txt").read_text(encoding="utf-8").splitlines()
-    assert [x.split()[0] for x in out[:4]] == rep["applied"] and out[-1].endswith("; ok"), out
+    assert [x.split()[0] for x in out[:5]] == rep["applied"] and out[-1].endswith("; ok"), out
 
     # independent check: the board KiCad saved (format 11), read with the parser, pad by pad
     saved = read_board(tmp_path / "saved.kicad_pcb").by_ref()
@@ -197,7 +246,21 @@ def test_apply_in_headless_kicad(tmp_path):
     # F27: what KiCad compares with the library, the graphics in local coordinates, stays the same to the nm
     assert not rep["changed_footprints"]
     before, after = (_local_graphics(tmp_path / f, rep["applied"]) for f in ("board.kicad_pcb", "saved.kicad_pcb"))
-    assert all(before[r] for r in rep["applied"]) and before == after
+    upright = [r for r in rep["applied"] if r != "C10"]
+    assert all(before[r] for r in rep["applied"]) and all(before[r] == after[r] for r in upright)
+
+    # at 45° the courtyard and Fab rectangles are polygons with the same corners (kipy 0.9.2: lost on saving); rounding
+    # twice, on turning and on saving, may leave a point 1 nm off, as in KiCad itself
+    def corners(g) -> tuple[str, list[tuple[int, int]]]:
+        kind, layer, b = g
+        return layer, sorted(((b[0], b[1]), (b[0], b[3]), (b[2], b[1]), (b[2], b[3]))) if kind == "fp_rect" else list(b)
+
+    assert {(k, l) for k, l, _ in after["C10"]} == {("fp_line", "F.SilkS"), ("fp_poly", "F.CrtYd"),
+                                                    ("fp_poly", "F.Fab")}
+    b10, a10 = (sorted(corners(g) for g in x["C10"].elements()) for x in (before, after))
+    assert [layer for layer, _ in b10] == [layer for layer, _ in a10]
+    assert all(len(p) == len(q) and max(abs(u - v) for s, t in zip(p, q) for u, v in zip(s, t)) <= 1
+               for (_, p), (_, q) in zip(b10, a10)), (b10, a10)
 
     rep2 = json.loads((tmp_path / "rep2.json").read_text(encoding="utf-8"))
     assert (tmp_path / "rc2").read_text().strip() == "1" and not rep2["ok"] and not rep2["commit"]

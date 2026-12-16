@@ -10,6 +10,6 @@ RUN apt-get update \
  && apt-cache policy kicad-nightly kicad-nightly-cli kicad 2>/dev/null | head -20 \
  && apt-get install -y --no-install-recommends kicad-nightly xvfb xauth python3 python3-venv \
  && rm -rf /var/lib/apt/lists/*
-RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir kicad-python==0.9.2
+RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir kicad-python==0.9.3
 ENV PATH=/opt/venv/bin:$PATH
 WORKDIR /work

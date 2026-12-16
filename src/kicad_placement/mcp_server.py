@@ -154,9 +154,8 @@ def apply(board: str, proposal: str, force: bool = False) -> dict:
     (`mismatched`) or if a part that changes has tracks connected (`routed`: they would be left unconnected).
     board: the .kicad_pcb that was measured (the same one KiCad has open). proposal: the JSON returned by `place` or
     `orient`. force: apply even if one of those two things happens (only if the user asks for it knowingly).
-    Returns the report: applied, mismatched (if it refused), locked_refs, rotation_not_90 (parts turned 45°, next to an
-    IC turned 45°: not touched, because kipy would make them lose their courtyard when saving; the user turns them by
-    hand in KiCad), read-back check pad by pad.
+    Returns the report: applied, mismatched (if it refused), locked_refs, read-back check pad by pad. Parts turned 45°
+    (next to an IC turned 45°) are applied too; their courtyard and Fab rectangles become polygons of the same shape.
     lost_models: parts left without their 3D models (ok: false; fix in KiCad: Update Footprints from Library, only
     "Reset 3D models"). changed_footprints: parts whose footprint, seen from the part itself, did not stay identical
     (ok: false; the DRC would flag them as different from the library; fix in KiCad: Update Footprints from Library
