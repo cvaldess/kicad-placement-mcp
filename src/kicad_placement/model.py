@@ -90,12 +90,18 @@ class Footprint:
     no_courtyard: bool = False   # the courtyard was replaced by the box around the pads
     sheet: str = ""              # schematic sheetname ("/power_1/"; on repeated sheets, one per instance)
     sheet_file: str = ""         # sheetfile: the .kicad_sch holding its symbol (schematic.py)
+    path: str = ""               # sheet instances / symbol ("/5E5AB76A/5E6BF56D"): on repeated sheets, the same symbol
     not_decoupling: bool = field(default=False, compare=False)   # F34: a "near" ties it to something else (verify)
     _boxes: dict = field(default_factory=dict, init=False, repr=False, compare=False)   # cache per margin
 
     @property
     def nets(self) -> set[str]:
         return {p.net for p in self.pads if p.net}
+
+    @property
+    def sheet_instance(self) -> str:
+        """Its sheet: the sheetname (KiCad 6+) or, without one (KiCad 5), the sheet part of its path; "" at the top."""
+        return self.sheet or (self.path.rsplit("/", 1)[0] if self.path.count("/") >= 2 else "")
 
     def move_to(self, x: float, y: float, angle: float | None = None) -> "Footprint":
         """Copy of the footprint at (x, y) with `angle` (KiCad degrees); pads and courtyard follow (same side).

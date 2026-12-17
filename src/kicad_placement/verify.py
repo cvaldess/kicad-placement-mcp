@@ -641,8 +641,8 @@ def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tu
         every = every + switched_outputs(net, nets)
     if not every:       # without an IC or buck on the net it is not decoupling: a normal passive, even if the schematic
         return [], []   # draws it next to a connector (BY1515: C19, an input one, goes with its "near" to D3, not 5 mm from J6:1)
-    if h.sheet:
-        every = [x for x in every if x[0].sheet == h.sheet] or every
+    if mine := h.sheet_instance:      # M8: in KiCad 5, by the path (4ch-RF-FE: a 100 nF of channel 0 went to channel 1)
+        every = [x for x in every if x[0].sheet_instance == mine] or every
     if thick:
         owner, _ = schematic_owner(board, h, net, nets)
         if owner:

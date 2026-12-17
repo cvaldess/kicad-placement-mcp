@@ -1,11 +1,12 @@
 # Design of kicad-placement-mcp
 
 How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F40 (and
-improvements M1–M7) in the order they were found; each one is pinned by a test in
-[tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 in [tests/test_rf.py](tests/test_rf.py)) or
+improvements M1–M8) in the order they were found; each one is pinned by a test in
+[tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 in [tests/test_rf.py](tests/test_rf.py), M8 in
+[tests/test_sheets.py](tests/test_sheets.py)) or
 in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
-cases come from private boards and are described without them, except F37–F40 and M5–M7, found placing the
+cases come from private boards and are described without them, except F37–F40 and M5–M8, found placing the
 passives of [4ch-RF-FE](https://github.com/JohnnyGOX17/4ch-RF-FE), a public RF board (MIT) not included here.
 
 ## Goal
@@ -92,7 +93,7 @@ usually goes wrong: the orientation of the passives and the decoupling.
 - **Board**: outline (Edge.Cuts, endpoints closer than 0.01 mm joined as KiCad does), footprints, nets, net classes
   (with their clearances from the `.kicad_pro`), copper zones, keepout areas, vias and tracks.
 - **Footprint**: reference, value, library footprint, position, angle, side, courtyard, pads, sheet (from the
-  schematic), locked.
+  schematic), path (sheet instances and symbol: the same symbol on every copy of a repeated sheet), locked.
 - **Pad**: number, net, pin function and type, absolute position, shape (rect, roundrect, oval, chamfered; trapezoid and
   custom as their box), layers.
 
@@ -222,6 +223,18 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
    and says so. If that is more than 6 mm from the pin, it no longer decouples it: the capacitor first tries to share a
    pin of its kind that already has one, at a site where it is not blocked (F33). `no_room` always says why.
+7. **Repeated sheets** (M8): a sheet used several times (a channel) gives its parts the same symbol under each sheet
+   instance, in the footprints' paths. The first copy is the one with the lowest reference. Another copy counts as a
+   copy if its fixed parts (at least two) sit where the first copy's do, all moved alike: one translation and one
+   turn, centre and every pad within 0.02 mm, on the same side. At the end, each part placed in this run takes the
+   placement of its twin in the first copy, moved the same way. A copy that does not fit (an overlap, foreign copper,
+   the edge, a rule) leaves its part where it was placed on its own; if that site no longer fits beside the copies,
+   that whole copy of the sheet stays as it was. A capacitor's pin becomes its twin's; parts with rules, and
+   capacitors whose pin is outside the sheet, are not copied. In KiCad 5, which saves no sheetname, the sheet that
+   F19 uses to keep a capacitor on its own sheet comes from the path too. On 4ch-RF-FE (four channels, 116 of its 117
+   passives on them), placed one by one, 18 of the 54 RF parts came out alike in the four channels; the 100 nF ones
+   of channel 0 went to ICs of the others, so even channel 0 could not be copied. Now all 87 twins are copies, with a
+   better score (504.0, against 504.2), and channel 0 is what it was.
 
 On BY1515 (all 47 passives removed and placed again; version 0.1.0a1, the same run as the image in the README):
 
@@ -336,9 +349,11 @@ times including reading the board.)
 - Input RC filters have no criterion of their own, only the `decoupling` rule. An automatic one ("to the only IC pin
   that receives the net") would take crystal capacitors next to the microcontroller instead of the crystal.
 - One side; anchors are not placed; flipping through IPC is untested.
-- RF, after M5–M7: repeated channels are not placed alike. On 4ch-RF-FE, 18 of its 54 RF parts come out the same in
-  the four channels, the rest 0.65 mm apart (median) and up to 6.6 mm. M6 sees a line only when the parts at both
-  ends are placed, and M7 only when both ends of the choke's line stay where they are.
+- RF, after M5–M7: M6 sees a line only when the parts at both ends are placed, and M7 only when both ends of the
+  choke's line stay where they are.
+- Repeated sheets (M8): the first copy is placed without knowing it will be copied, and it is the one with the
+  lowest reference, not the best one. A copy flipped to the other side, or whose fixed parts were not placed alike,
+  is placed part by part. Channels drawn without a repeated sheet (copied by hand in the schematic) are not seen.
 
 ## Out of scope (for now)
 

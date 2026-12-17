@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import defaultdict
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -509,6 +510,10 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             c.x, c.y, c.angle, c.detail = round(cand.x, 3), round(cand.y, 3), cand.angle, detail
             c.reason = f"{before}{reason} (blocked with everything placed: re-placed)"
         result = replace(result, footprints=footprints)
+    # M8: repeated sheets (4ch-RF-FE: its four channels): each copy takes the placement of the first, moved like its
+    #     fixed parts, where it fits
+    result = _replicate(board, result, done, pend, rotate, assigned, rules, exempt, interior,
+                        lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
     if assignment is not None:
         assignment.update(assigned)
     warnings = []               # F19: bulk caps with a doubtful owner in the schematic, among those placed (no rule ties them),
@@ -532,6 +537,118 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             if note := _near_note(result, hs[c.ref], rules):
                 c.reason += f"; {note}"
     return result, listing, no_room
+
+
+# ------------------------------------------------------------------ repeated sheets (M8)
+
+SHEET_TOL = 0.02           # mm: the fixed parts of a copy of a sheet sit where those of the first one do, moved alike
+
+
+def sheet_copies(board: Board, pend) -> list[tuple[dict[str, str], tuple]]:
+    """M8: the copies of each repeated sheet (the same symbols under several sheet instances, by the footprints'
+    paths), each against the first one (the one with the lowest reference), if its fixed parts (those not in `pend`)
+    all moved alike: at least two, a translation and a turn. → [({ref in the first copy: ref in this one}, (f, turn))],
+    `f` mapping a point of the first copy to this one and `turn` the degrees to add to a rotation."""
+    by: dict[str, dict[str, Footprint]] = defaultdict(dict)
+    for h in board.footprints:
+        if h.path.count("/") >= 2:
+            pre, sym = h.path.rsplit("/", 1)
+            by[pre][sym] = h
+    groups: dict[frozenset, list[str]] = defaultdict(list)
+    for pre, syms in by.items():
+        groups[frozenset(syms)].append(pre)
+    out = []
+    for syms, pres in groups.items():
+        if len(pres) < 2 or len(syms) < 2:
+            continue
+        pres.sort(key=lambda pr: min((len(h.ref), h.ref) for h in by[pr].values()))
+        first = by[pres[0]]
+        for pre in pres[1:]:
+            pairs = [(first[k], by[pre][k]) for k in sorted(syms)
+                     if first[k].ref not in pend and by[pre][k].ref not in pend]
+            if (tr := _sheet_transform(pairs)) is not None:
+                out.append(({first[k].ref: by[pre][k].ref for k in syms}, tr))
+    return out
+
+
+def _sheet_transform(pairs) -> tuple | None:
+    """The rigid motion taking each first part of `pairs` onto the second (same side, centre and every pad), or None
+    if they did not all move alike (SHEET_TOL, 0.1°). Turns within 0.01° of a quarter are taken exact."""
+    if len(pairs) < 2:
+        return None
+    a0, b0 = pairs[0]
+    a1, b1 = max(pairs[1:], key=lambda q: math.dist((q[0].x, q[0].y), (a0.x, a0.y)))
+    if math.dist((a1.x, a1.y), (a0.x, a0.y)) < 1.0:
+        return None
+    rot = math.degrees(math.atan2(b1.y - b0.y, b1.x - b0.x) - math.atan2(a1.y - a0.y, a1.x - a0.x))
+    if abs(rot - 90 * round(rot / 90)) < 0.01:
+        rot = 90 * round(rot / 90)
+        c, s = [(1, 0), (0, 1), (-1, 0), (0, -1)][round(rot / 90) % 4]
+    else:
+        c, s = math.cos(math.radians(rot)), math.sin(math.radians(rot))
+    tx, ty = b0.x - (c * a0.x - s * a0.y), b0.y - (s * a0.x + c * a0.y)
+    turn = (b0.angle - a0.angle) % 360
+
+    def f(x, y):
+        return c * x - s * y + tx, s * x + c * y + ty
+    for a, b in pairs:      # pads by number and place: their order in the file may differ (4ch-RF-FE: U12 and U20)
+        if a.side != b.side or abs(((b.angle - a.angle - turn) + 180) % 360 - 180) > 0.1 \
+                or math.dist(f(a.x, a.y), (b.x, b.y)) > SHEET_TOL or len(a.pads) != len(b.pads) \
+                or not all(any(q.number == p.number and math.dist(f(p.x, p.y), (q.x, q.y)) <= SHEET_TOL for q in b.pads)
+                           for p in a.pads):
+            return None
+    return f, turn
+
+
+def _replicate(board: Board, result: Board, done: dict, pend: dict, rotate: set, assigned: dict, rules: dict,
+               exempt: set, interior, restr_of) -> Board:
+    """M8: on each copy of a repeated sheet, the parts placed in this run take the placement of their twin in the
+    first copy (placed in this run too), moved like the sheet's fixed parts. A copy that does not fit leaves its part
+    where it was; if that site no longer fits beside the copies, the whole copy of the sheet stays as it was. Not for
+    parts with rules, nor for capacitors whose pin is outside the sheet. 4ch-RF-FE: the designer copied its four
+    channels; placed one by one, 18 of their 54 RF parts came out alike."""
+    hs = {h.ref: h for h in result.footprints}
+    order = {r: i for i, r in enumerate(done)}
+    for refs, (f, turn) in sheet_copies(board, pend):
+        def pin_of(t):
+            if t not in assigned:
+                return None
+            part, num = assigned[t].split(":", 1)
+            return f"{refs[part]}:{num}" if part in refs else ""
+        mine = sorted(((t, k) for t, k in refs.items() if t in rotate and k in rotate and t in hs and k in hs
+                       and not _constraints_of(t, rules) and not _constraints_of(k, rules)
+                       and pin_of(t) != "" and (pin_of(t) is None) == (k not in assigned)),
+                      key=lambda tk: order[tk[0]])
+        if not mine:
+            continue
+        lifted = {k: hs[k] for _, k in mine}
+        rest = [h for r, h in hs.items() if r not in lifted]
+        taken: dict[str, Footprint] = {}
+        for t, k in mine:
+            c = hs[k].move_to(*f(hs[t].x, hs[t].y), (hs[t].angle + turn) % 360)
+            others = rest + list(taken.values())
+            if _valid(replace(board, footprints=others), c, _Obstacles(others, exempt), interior,
+                      restr_of(k, c, others)):
+                taken[k] = c
+        back: dict[str, Footprint] = {}
+        for k, h in lifted.items():
+            if k in taken:
+                continue
+            others = rest + list(taken.values()) + list(back.values())
+            if not _valid(replace(board, footprints=others), h, _Obstacles(others, exempt), interior,
+                          restr_of(k, h, others)):
+                break
+            back[k] = h
+        else:
+            twin = {k: t for t, k in mine}
+            for k, c in taken.items():
+                hs[k] = c
+                d = done[k]
+                d.x, d.y, d.angle, d.detail = round(c.x, 3), round(c.y, 3), c.angle, ""
+                d.reason = f"as {twin[k]}, its twin in the first copy of the sheet"
+                if (p := pin_of(twin[k])) is not None:
+                    assigned[k] = p
+    return replace(result, footprints=[hs[h.ref] for h in result.footprints])
 
 
 # ------------------------------------------------------------------ order

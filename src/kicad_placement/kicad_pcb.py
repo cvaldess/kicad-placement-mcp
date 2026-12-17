@@ -199,6 +199,7 @@ def _footprint(n: sx.Node) -> Footprint:
         attributes=frozenset(a for a in (attr[1:] if attr else []) if isinstance(a, str)), locked=is_locked, no_courtyard=missing,
         sheet=sx.value(n, "sheetname", "") or props.get("Sheetname", ""),
         sheet_file=sx.value(n, "sheetfile", "") or props.get("Sheetfile", ""),
+        path=str(sx.value(n, "path", "") or ""),
     )
 
 

@@ -186,6 +186,10 @@ Every action writes its result next to the board, in a `placement/` folder: `<bo
 says, for each part, where it was, where it goes, how far it moves and why (*"decoupling of U3:16"*, *"next to the
 control pin Q2:1"*, *"stays: already complies where it is"*…), plus a before/after summary.
 
+If the board uses a sheet more than once (a channel drawn once and repeated), `place` gives every copy the placement
+of the first one, moved like its connectors and ICs, wherever it fits (*"as C40, its twin in the first copy of the
+sheet"*).
+
 Before applying, `apply` checks that the board open in KiCad matches the file that was measured, part by part.
 Afterwards it reads the pads back and checks that every footprint is unchanged except for its position. If anything
 differs, it says so and reports `ok: false`. It refuses to move parts with tracks connected, unless you force it,
@@ -275,8 +279,10 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
   schematic. When the match is ambiguous, the tool says so and you need a `decoupling` rule.
 - Of RF layout it knows three things, taken from one public RF board: the capacitors of an amplifier fed through a
   choke go at the choke, the choke leaves the line as a T with its supply end away from it, and series parts lie
-  along their line, at 45° when the line is diagonal. Matching networks of bare chips, antenna keepouts and repeated
-  channels are not modelled.
+  along their line, at 45° when the line is diagonal. Matching networks of bare chips and antenna keepouts are not
+  modelled.
+- Repeated channels come out alike only if they are copies of one sheet and their connectors and ICs are placed
+  alike; a channel copied by hand in the schematic, or flipped to the other side, is placed part by part.
 - A full placement of a 150-part board takes a few minutes.
 
 See [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md) for how it works and why.
@@ -293,7 +299,7 @@ would not put it, a check that missed a problem, an `apply` that lost the 3D mod
 failure, F1 to F40 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 117 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 122 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
 - 23 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
