@@ -1056,21 +1056,25 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
         d = np.min(np.stack([np.hypot(X - tx, Y - ty) for _, (tx, ty) in pins], axis=1), axis=1)
         ok &= d <= DECOUPLING_RADIUS - 1.0
     b, _ = obst.arrays
-    sides = _sides(h)
-    use = [i for i, c in enumerate(obst.sides) if c & sides]
-    if use:
+    for side, geom in hr.occupancy():    # its body; a through-hole part, on the other side only its pads (F2), as the
+        use = [i for i, c in enumerate(obst.sides) if side in c]       # exact check: with its body, a header threw out
+        if not use or not ok.any():                                    # the sites over parts on the other side
+            continue
         ob = b[use]
-        real = np.ones(len(use), dtype=bool) if tilted or not _fills_box(body, hr._boxes) else obst.not_boxes[use]
+        gx0, gy0, gx1, gy1 = geom.bounds
+        ax0, ay0, ax1, ay1 = X + gx0, Y + gy0, X + gx1, Y + gy1
+        real = np.ones(len(use), dtype=bool) if tilted or not _fills_box(geom, hr._boxes) else obst.not_boxes[use]
 
         def hits(i, o):          # candidates `i` × obstacles `o`: their boxes overlap by TOUCH_MM or more (courtyards
             e = TOUCH_MM         # that just touch overlapped by 1e-14 mm in floating point, and were thrown out)
-            return ((bx0[i, None] < o[None, :, 2] - e) & (bx1[i, None] > o[None, :, 0] + e) &
-                    (by0[i, None] < o[None, :, 3] - e) & (by1[i, None] > o[None, :, 1] + e))
+            return ((ax0[i, None] < o[None, :, 2] - e) & (ax1[i, None] > o[None, :, 0] + e) &
+                    (ay0[i, None] < o[None, :, 3] - e) & (ay1[i, None] > o[None, :, 1] + e))
         if not real.all():                                   # the box is the shape: the box is enough
             ok &= ~hits(slice(None), ob[~real]).any(axis=1)
         if real.any():                                       # the rest by their shapes, where the boxes left a site
             i, cols = np.flatnonzero(ok), np.flatnonzero(real)
-            out = _real_hits(hits(i, ob[cols]), hr, X[i], Y[i], obst, [use[j] for j in cols], np.ones(len(i), bool))
+            out = _real_hits(hits(i, ob[cols]), hr, X[i], Y[i], obst, [use[j] for j in cols], np.ones(len(i), bool),
+                             geom)
             ok[i[out]] = False
     if raster is not None and raster.edge is not None and ok.any():        # edge (F9): pads with the raster...
         copper = _copper(hr)
@@ -1155,7 +1159,7 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
     return X, Y, np.full(len(X), g, dtype=float), cost, ip
 
 
-def _real_hits(hit: np.ndarray, hr: Footprint, X, Y, obst: _Obstacles, use: list[int], ok) -> np.ndarray:
+def _real_hits(hit: np.ndarray, hr: Footprint, X, Y, obst: _Obstacles, use: list[int], ok, body=None) -> np.ndarray:
     """Which candidates still `ok` overlap, with the shapes, an obstacle `use[j]` whose box they overlap (`hit`,
     candidate × obstacle). A part turned 45° fills half of its box: its corners are empty, and they are just where the
     decoupling capacitors of its sides go (with the boxes, they ended up beyond the corners of the box, 1.6 mm from
@@ -1173,7 +1177,7 @@ def _real_hits(hit: np.ndarray, hr: Footprint, X, Y, obst: _Obstacles, use: list
     if not len(pi):
         return blocked
     ii = rows[pi]
-    body = hr.body()
+    body = hr.body() if body is None else body               # or what it takes up on the other side
     bx0, by0, bx1, by1 = body.bounds
     js = np.flatnonzero(np.bincount(jj, minlength=len(use)))   # the obstacles involved, and that of each pair
     at = np.zeros(len(use), dtype=int)

@@ -299,7 +299,7 @@ would not put it, a check that missed a problem, an `apply` that lost the 3D mod
 failure, F1 to F40 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 130 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 131 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
 - 23 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11

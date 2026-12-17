@@ -304,6 +304,45 @@ def test_quick_filter_measures_a_concave_body_by_its_pieces(angle):
             assert (got & in_hull).any()
 
 
+def test_quick_filter_measures_a_through_hole_part_by_its_pads_on_the_other_side():
+    """A through-hole part takes up its body on its own side and only its pads on the other (`occupancy`: KiCad's DRC
+    compares courtyards side by side), and so does the exact check; the quick filter measured its whole body on both
+    sides, and of the parts that fit in 48 boards of one designer it threw out 12 connectors and displays over parts on
+    the back. An axial resistor on the front, with 0402s on the back and one on the front: a site that overlaps them by
+    more than 1e-3 mm² (its body on the front, its pads on the back) is out, one more than 1e-3 mm away is in, and some
+    of those have a 0402 of the back under its body."""
+    import numpy as np
+    import shapely
+    from shapely import affinity
+    from kicad_placement.place import _Obstacles, _filter
+
+    def tht(n, x):
+        return Pad(n, "AB"[int(n) - 1], x, 0, 1.6, 1.6, 0, "circle", "thru_hole", ("*.Cu", "*.Mask"))
+
+    def cap(ref, x, y, side):
+        cu = (f"{side}.Cu",)
+        return Footprint(ref, "100n", "C_0402", x, y, 0, side,
+                         [Pad("1", "+3V3", x - 0.5, y, 0.5, 0.5, 0, "rect", "smd", cu),
+                          Pad("2", "GND", x + 0.5, y, 0.5, 0.5, 0, "rect", "smd", cu)],
+                         box(x - 1, y - 0.4, x + 1, y + 0.4))
+    r = Footprint("R9", "10k", "R_Axial_P7.62mm", 0, 0, 0, "F", [tht("1", -3.81), tht("2", 3.81)],
+                  box(-4.9, -1.4, 4.9, 1.4))
+    placed = [cap("C1", 10.0, 5.0, "B"), cap("C2", 20.0, 5.9, "B"), cap("C3", 30.0, 5.0, "F")]
+    obst = _Obstacles(placed, set())
+    X, Y = (a.ravel() for a in np.meshgrid(np.arange(3.0, 37.0, 0.17), np.arange(1.0, 9.0, 0.17)))
+    hr = r.move_to(0.0, 0.0, 0.0)
+    out = _filter(r, hr, 0.0, np.column_stack([X, Y]), obst, None, [], {}, None)
+    got = np.isin(X + 1j * Y, out[0] + 1j * out[1])
+    occ = dict(hr.occupancy())
+    assert set(occ) == {"F", "B"}
+    mine = {s: np.array([affinity.translate(g, x, y) for x, y in zip(X, Y)]) for s, g in occ.items()}
+    area = sum(shapely.area(shapely.intersection(mine[o.side], o.body())) for o in placed)
+    far = np.min([shapely.distance(mine[o.side], o.body()) for o in placed], axis=0) > 1e-3
+    assert not (got & (area > 1e-3)).any() and got[far].all()
+    under = np.any([shapely.intersects(mine["F"], o.body()) for o in placed if o.side == "B"], axis=0)
+    assert (got & under).any()
+
+
 def test_copper_of_a_turned_pad_as_shapely_measures_it():
     """E: the pads of a part turned off the 90° steps are measured against vias and tracks along their own axes, where
     their box hugs them and their cross fits (along the board's, their box was twice their size with no cross, and on a

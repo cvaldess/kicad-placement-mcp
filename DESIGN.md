@@ -219,8 +219,10 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    resistors in that of an RJ45). Of the parts that fit in 48 boards of the author, the boxes threw 107 out of where
    they had been put; the hulls, 47; the pieces, 25; and 18 with a margin on the boxes: overlapping by less than 1e-4 mm
    is touching, as with the separating axes (courtyards that just touch, side by side, overlapped by 1e-14 mm in
-   floating point at some coordinates). The rest are contacts that only the exact check forgives (pads of the same net,
-   0.0009 mm²) and big through-hole parts over parts on the other side, which the filter measures by their whole body.
+   floating point at some coordinates); and 6 when a through-hole part is measured, as in the exact check, by its body
+   on its own side and only by its pads on the other (it was measured by its whole body on both: connectors and
+   displays over parts on the back). The 6 left are contacts that only the exact check forgives (pads of the same net,
+   0.0009 mm²).
    Against the edge, a barrier or a keepout area, a part turned off the 90° steps is measured with its box along its own
    axes, and against an `outside` zone with its convex hull: with its box, it lost the site between an IC turned 45° and
    a diagonal just beyond it (an antenna keepout, a chamfer). A `zone` is a rectangle, where the box is exact at any
