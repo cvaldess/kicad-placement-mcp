@@ -1,5 +1,5 @@
 """RF criteria taken from the 4ch-RF-FE board (MIT, KiCad 5.1, not in this repository), on synthetic boards:
-M5, the bias-tee of an RF amplifier, and M6, RF series parts along their line."""
+M5, the bias-tee of an RF amplifier; M6, RF series parts along their line; M7, the choke leaves its line as a T."""
 import math
 
 import pytest
@@ -30,12 +30,12 @@ def _axis(h):
     return math.degrees(math.atan2(b.y - a.y, b.x - a.x)) % 180
 
 
-def _bias_tee():
+def _bias_tee(u3=(45, 20)):
     """+12V → U1 (regulator) → +5V → L1 (43 nH) → RFOUT, the output of U2 (an RF amplifier without supply pins, like the
     ADL5611); C1 (330 pF) goes on to U3. On +5V, the ladder of the choke (68 pF, 1.2 nF, 1 µF) and two 10 µF for the
     regulator, all in a pile."""
     parts = [_ic("U1", 8, 20, ("+12V", "GND", "+5V")), _ic("U2", 30, 20, ("RFIN", "GND", "RFOUT")),
-             _ic("U3", 45, 20, ("RF2", "GND", "X")),
+             _ic("U3", *u3, ("RF2", "GND", "X")),
              _two("L1", "43nH", 20, 34, "+5V", "RFOUT"), _two("C1", "330pF", 23, 34, "RFOUT", "RF2")]
     for i, (ref, v) in enumerate((("C2", "68pF"), ("C3", "1.2nF"), ("C4", "1uF"), ("C5", "10uF"), ("C6", "10uF"))):
         parts.append(_two(ref, v, 26 + 3 * i, 34, "+5V", "GND"))
@@ -109,3 +109,35 @@ def test_m6_orient_lays_it_on_its_line_even_if_it_gains_nothing():
     _, changes = orient(b)
     (c,) = changes
     assert c.ref == "C1" and _axis(c1.move_to(15, 25, c.angle_after)) == pytest.approx(45, abs=1e-6)
+
+
+@pytest.mark.parametrize("u3", [(34.4, 34), (38, 33), (31, 34), (45, 30)])
+def test_m7_the_choke_leaves_its_line_as_a_t(u3):
+    """M7 (4ch-RF-FE: the designer's 8 chokes at 65° from the line, the cold pad 1.6 mm farther from it than the RF
+    one): with the line going down from U2:3 through C1 to U3, the choke went upright next to the pin, along the line,
+    its cold pad towards it (5 of the 8 on the RF board). Now its axis is at 45° or more from the line, the RF pad
+    towards it; the ladder stays at its cold pad."""
+    from kicad_placement.verify import rf_line, tee_margin
+    b = _bias_tee(u3)
+    (ic, pin), (far, q) = rf_line(b.by_ref()["L1"], b.nets())
+    assert (ic.ref, pin.number, far.ref, q.number) == ("U2", "3", "U3", "1")       # past C1, the DC block
+    done, placed, no_room = place(b, improvements=1)
+    why = {c.ref: c.reason for c in placed}
+    assert no_room == [] and {why[r] for r in ("C2", "C3", "C4")} == {"decoupling of L1:1"}
+    assert tee_margin(done.by_ref()["L1"], "1", (31.4, 20, u3[0] - 1.4, u3[1])) >= 0.0
+
+
+def test_m7_orient_turns_a_choke_with_its_cold_pad_towards_the_line():
+    """M7: a choke along its line, the cold pad towards it, is turned into the T even if no route gets shorter;
+    without M7, orient left it so."""
+    from kicad_placement.verify import tee_margin
+    parts = [_ic("U2", 30, 20, ("RFIN", "GND", "RFOUT")), _ic("U3", 34.4, 34, ("RF2", "GND", "X")),
+             _two("L1", "43nH", 0, 0, "+5V", "RFOUT").move_to(32.75, 23.5, 90.0),
+             _two("C1", "330pF", 0, 0, "RFOUT", "RF2").move_to(33, 30.75, 270.0),
+             _two("C2", "68pF", 0, 0, "+5V", "GND").move_to(36.5, 22, 90.0)]
+    b = Board("x", "", parts, box(0, 0, 60, 40))
+    seg = (31.4, 20, 33, 34)
+    assert tee_margin(b.by_ref()["L1"], "1", seg) < 0.0
+    _, changes = orient(b)
+    (c,) = [c for c in changes if c.ref == "L1"]
+    assert tee_margin(b.by_ref()["L1"].move_to(32.75, 23.5, c.angle_after), "1", seg) >= 0.0

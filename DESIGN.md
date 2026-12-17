@@ -1,11 +1,11 @@
 # Design of kicad-placement-mcp
 
 How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F40 (and
-improvements M1–M6) in the order they were found; each one is pinned by a test in
-[tests/test_field_failures.py](tests/test_field_failures.py) (M5 and M6 in [tests/test_rf.py](tests/test_rf.py)) or
+improvements M1–M7) in the order they were found; each one is pinned by a test in
+[tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 in [tests/test_rf.py](tests/test_rf.py)) or
 in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
-cases come from private boards and are described without them, except F37–F40, M5 and M6, found placing the
+cases come from private boards and are described without them, except F37–F40 and M5–M7, found placing the
 passives of [4ch-RF-FE](https://github.com/JohnnyGOX17/4ch-RF-FE), a public RF board (MIT) not included here.
 
 ## Goal
@@ -186,6 +186,15 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    source. On 4ch-RF-FE this gives what its designer did: 68 pF, 1.2 nF and 1 µF 1.4–2.5 mm from the cold end of each
    43 nH choke (theirs: 1.7–3.2 mm), and the three 10 µF at the regulator. Before, the ladders went 41–58 mm away to
    the regulator, the only IC pin on the rail, and the amplifier was taken for a buck.
+   **The choke leaves its line as a T** (M7). Its line runs from the pin it feeds, past the series parts on it, to the
+   first part that is not one (`verify.rf_line`). The choke's axis is at 45° or more from that line, with the RF pad
+   towards the line and the cold pad, and its ladder, away from it: the cold pad must be farther from the line than
+   the RF pad by sin 45° × the pitch. With the cold pad towards the line, the RF current runs past the supply side of
+   the choke. If no site fits, the choke is placed as before. `orient` turns a choke into the T even when that gains
+   nothing, and never turns one out of it. On 4ch-RF-FE the designer's 8 chokes are at 65° from the line, the cold
+   pad 1.6 mm farther from it than the RF pad. Before, the tool laid 5 of them along the line (10–23°), four with the
+   cold pad nearer the line than the RF pad. Now all 8 are at 68–89°, the RF pad 0.3–1.4 mm from the line (theirs
+   1.1–1.5) and the cold pad 2.0–3.0 mm (theirs 2.7–3.1).
    A capacitor that a `near` ties to something that is not an IC (another capacitor, a diode, a resistor, a
    connector) is not decoupling: the `near` rules, unless a `decoupling` rule ties it to a pin (F34).
 3. **Owner from the schematic** (F19, bulk capacitors only): the part of its sheet, with a pin on the net, drawn nearest
@@ -327,14 +336,13 @@ times including reading the board.)
 - Input RC filters have no criterion of their own, only the `decoupling` rule. An automatic one ("to the only IC pin
   that receives the net") would take crystal capacitors next to the microcontroller instead of the crystal.
 - One side; anchors are not placed; flipping through IPC is untested.
-- RF, after M5 and M6: no criterion keeps the choke's stub short or the line around a DC block straight; the tool
-  leaves the choke's pad 0.9–1.6 mm from the line, where the designer of 4ch-RF-FE has 1.1–1.5 mm. Repeated channels
-  are not placed alike: 18 of its 54 RF parts come out the same in the four channels, the rest 0.4 mm apart (median)
-  and up to 6.6 mm. M6 sees a line only when the parts at both ends are placed.
+- RF, after M5–M7: repeated channels are not placed alike. On 4ch-RF-FE, 18 of its 54 RF parts come out the same in
+  the four channels, the rest 0.65 mm apart (median) and up to 6.6 mm. M6 sees a line only when the parts at both
+  ends are placed, and M7 only when both ends of the choke's line stay where they are.
 
 ## Out of scope (for now)
 
-Placing anchors (annealing, several candidates with their score); double-sided placement; RF beyond M5 and M6:
+Placing anchors (annealing, several candidates with their score); double-sided placement; RF beyond M5–M7:
 matching networks of bare chips, antenna keepouts, ground via fences.
 
 ## Field failures

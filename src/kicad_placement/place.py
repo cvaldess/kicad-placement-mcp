@@ -39,7 +39,7 @@ from .local_routing import Raster
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
                      gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
                      fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone,
-                     mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor)
+                     mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -132,10 +132,15 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
     vias = BoardCopper(board)                               # vias and tracks already there (F25)
     with_vias = [("via", vias)] if vias else []
     with_keepouts = [("keepout", a) for a in board.keepouts if a.forbids & {"footprints", "pads"}]   # F18: KiCad's
+    nets0 = board.nets()
+    # M7: an RF choke leaves its line as a T; the line from the whole board (its DC block may not be placed yet), if
+    #     both ends stay where they are
+    tees = {ref: [("tee", t[0], t[1])] for ref, h in pend.items()
+            if (t := tee_line(h, nets0)) is not None and not set(t[2]) & set(pend)}
 
     def constraints(ref: str, h: Footprint, others: list[Footprint], still: bool = False) -> list[tuple]:
         bs = still_barriers if still else barriers
-        return _constraints_of(ref, rules) + _forbidden(bs, h, others) + with_vias + with_keepouts
+        return _constraints_of(ref, rules) + _forbidden(bs, h, others) + with_vias + with_keepouts + tees.get(ref, [])
 
     pending = _order(board, pend, placed, assigned, rules)
     tied = set(assigned)                       # by the rules
@@ -275,7 +280,6 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
     #      doubtful owner does not take them while it has others: on a private board, C22 (U7 or U8) took U8:8, then
     #      C30 (owner U8) went there too and U7:8 got none
     claimed: dict[tuple[str, str], set[str]] = {}
-    nets0 = board.nets()
     for ref, h in pend.items():
         net = _decoupling_of(h, nets0, assigned)
         if not net or ref in staying:
@@ -758,6 +762,9 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
         for _, cost, i, c, reason, detail, pin in sorted(evaluated, key=lambda e: round(e[0], 9)):
             if _valid(board, c, obst, interior, restr):
                 return c, reason, detail, pin, cost
+    if any(r[0] == "tee" for r in restr):     # M7: no site where the choke leaves its line as a T: like any other part
+        return _place_one(board, nets, h, obst, interior, assigned, served, [r for r in restr if r[0] != "tee"],
+                          raster, reserve, unblocked, claimed)
     return None
 
 
@@ -993,6 +1000,9 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
         elif r[0] == "via" and ok.any():                     # vias and tracks: the pads against foreign copper
             i = np.flatnonzero(ok)
             ok[i] = r[1].free_at(hr, h.ref, X[i], Y[i])
+        elif r[0] == "tee" and ok.any():                     # M7: an RF choke, the cold pad away from its line
+            i = np.flatnonzero(ok)
+            ok[i] = tee_margin(hr, r[2], r[1], X[i], Y[i]) >= 0.0
     if not ok.any():
         return None
     X, Y = X[ok], Y[ok]

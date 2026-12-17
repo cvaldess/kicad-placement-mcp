@@ -21,7 +21,7 @@ from .local_routing import MARGIN, Raster, Window, gap, length, blocks
 from .verify import (EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
                      mark_not_decoupling,
                      is_connector, is_source, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
-                     decoupling_net, rf_choke, rf_series_ends)
+                     decoupling_net, rf_choke, rf_series_ends, tee_line, tee_margin)
 from .copper import AREA_MIN, BoardCopper
 
 ANGLES = (0, 90, 180, 270)      # in the board's frame; see `rotations`
@@ -156,14 +156,19 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
             sides = _sides(h)                        # what each neighbour takes on my sides (THT: on the other, its pads)
             neighbours = [g for o in current.footprints if o.ref != ref and o.ref in bodies
                           for c, g in o.occupancy() if c in sides]
-            # M6: an RF series part off its line takes the best rotation along it that fits, even if it gains nothing
+            # M6: an RF series part off its line takes the best rotation along it that fits, even if it gains nothing;
+            # M7: the same for an RF choke whose cold pad is towards its line, and none turns it that way
             on = along(h, nets)
             off = bool(on) and all(abs(((g - h.angle) + 180) % 360 - 180) >= 0.1 for g in on)
+            tee = tee_line(h, nets)
+            off = off or (tee is not None and tee_margin(h, tee[1], tee[0]) < 0.0)
             best, cm, dm = h, (math.inf if off else c0), d0
             for g in rotations(current, h, nets, [o.ic for o in objs if o.ic is not None], own=h.angle):
                 if abs(((g - h.angle) + 180) % 360 - 180) < 0.1:
                     continue
                 cand = h.move_to(h.x, h.y, g)
+                if tee is not None and tee_margin(cand, tee[1], tee[0]) < 0.0:
+                    continue
                 if not _fits(cand, h, neighbours, current) or (vias and vias.intrusion(cand) > vias.intrusion(h) + AREA_MIN):
                     continue
                 if any(a.inside(cand) is not None and a.inside(h) is None for a in keepouts):

@@ -495,12 +495,69 @@ def rf_series_ends(h: Footprint, nets) -> tuple[tuple[Footprint, Pad], tuple[Foo
     for p in h.pads:
         if not p.net or is_ground(p.net) or _is_power_net(p.net, nets):
             return None
-        through = [(hh, q) for hh, q in nets.get(p.net, []) if hh.ref != h.ref and not (
-            is_passive(hh) and any(x.net and (is_ground(x.net) or _is_power_net(x.net, nets)) for x in hh.pads))]
+        through = [(hh, q) for hh, q in nets.get(p.net, []) if hh.ref != h.ref and not _shunt(hh, nets)]
         if len(through) != 1:
             return None
         ends.append(through[0])
     return ends[0], ends[1]
+
+
+def _shunt(h: Footprint, nets) -> bool:
+    """A passive to ground or to a supply: on an RF line it hangs off it (a choke, a matching capacitor)."""
+    return is_passive(h) and any(x.net and (is_ground(x.net) or _is_power_net(x.net, nets)) for x in h.pads)
+
+
+TEE = math.sin(math.radians(45.0))   # M7: an RF choke leaves its line at 45° or more (cold pad this × pitch farther)
+
+
+def rf_line(h: Footprint, nets) -> tuple[tuple[Footprint, Pad], tuple[Footprint, Pad]] | None:
+    """M7: the RF line an RF choke hangs off, from the pin it feeds to the far end: past the series parts on it
+    (`rf_series_ends`), the first part that is not one. 4ch-RF-FE: L3 feeds U11:3, and past C40 (the DC block) the
+    line goes on to U15:5. None if it is not an RF choke, or the line branches or ends in nothing."""
+    r = rf_choke(h, nets)
+    if r is None:
+        return None
+    ic, pin, cold = r
+    seen, net = {h.ref, ic.ref}, next(p.net for p in h.pads if p.number != cold.number)
+    for _ in range(16):
+        nxt = [(hh, q) for hh, q in nets.get(net, []) if hh.ref not in seen and not _shunt(hh, nets)]
+        if len(nxt) != 1:
+            return None
+        hh, q = nxt[0]
+        if rf_series_ends(hh, nets) is None:
+            return (ic, pin), (hh, q)
+        seen.add(hh.ref)
+        net = next(x.net for x in hh.pads if x.number != q.number)
+    return None
+
+
+def tee_line(h: Footprint, nets) -> tuple[tuple[float, float, float, float], str, tuple[str, str]] | None:
+    """M7: for an RF choke with a line (`rf_line`): the line as a segment, the number of its cold pad, and the refs of
+    the two ends."""
+    if (ln := rf_line(h, nets)) is None:
+        return None
+    (ic, a), (far, b) = ln
+    return (a.x, a.y, b.x, b.y), rf_choke(h, nets)[2].number, (ic.ref, far.ref)
+
+
+def segment_distance(px, py, ax: float, ay: float, bx: float, by: float):
+    """Distance from the point(s) (px, py) to the segment a-b (floats or numpy arrays)."""
+    dx, dy = bx - ax, by - ay
+    t = ((px - ax) * dx + (py - ay) * dy) / max(dx * dx + dy * dy, 1e-12)
+    t = t.clip(0.0, 1.0) if hasattr(t, "clip") else min(max(t, 0.0), 1.0)
+    return ((px - ax - t * dx) ** 2 + (py - ay - t * dy) ** 2) ** 0.5
+
+
+def tee_margin(h: Footprint, cold: str, seg: tuple[float, float, float, float], dx=0.0, dy=0.0):
+    """M7: how far RF choke `h` (moved by dx, dy) is from leaving its line `seg` as a T: the cold pad (number `cold`)
+    farther from the line than the other one, by TEE × the pitch; ≥ 0 when it does. With the cold pad towards the line
+    the RF current runs past the supply side (4ch-RF-FE: the designer's 8 chokes at 65° from the line, the cold pad
+    1.6 mm farther; the placer had laid 5 of them along it, the cold pad 1.0 mm from the line)."""
+    c = next(p for p in h.pads if p.number == cold)
+    rf = next(p for p in h.pads if p.number != cold)
+    pitch = math.dist((c.x, c.y), (rf.x, rf.y))
+    return (segment_distance(c.x + dx, c.y + dy, *seg) - segment_distance(rf.x + dx, rf.y + dy, *seg)
+            - TEE * pitch)
 
 
 def rf_feeds(net: str, nets) -> list[tuple[Footprint, Pad]]:
