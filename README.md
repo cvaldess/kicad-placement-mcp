@@ -304,7 +304,9 @@ on the private board where it appeared, or on a small board built inside the tes
 - 23 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
   nightly) without a window, inside Docker. It moves and rotates parts through KiCad's API, saves the board and reads
-  it back pad by pad. GitHub skips these tests because it does not build the Docker image; I run them locally.
+  it back pad by pad. GitHub runs them apart, every Monday and on demand, with that week's nightly (the image takes
+  minutes to build:
+  [its workflow](https://github.com/cvaldess/kicad-placement-mcp/blob/master/.github/workflows/kicad-nightly.yml)).
 
 English is not my first language. The tool and its documentation were first written in Spanish; the English version
 was written with Claude and reviewed by me. If a sentence is unclear, please say so in an issue.
@@ -342,8 +344,9 @@ The tests do not need KiCad, except `tests/test_apply.py`, which runs the KiCad 
 the image is missing:
 
 ```
-docker build -t kicad-placement-kicad:nightly-YYYYMMDD -f docker/kicad-nightly.Dockerfile docker
-docker build -t kicad-placement-test:nightly-YYYYMMDD -f docker/test.Dockerfile docker
+docker build --no-cache -t kicad-placement-kicad:nightly-YYYYMMDD -f docker/kicad-nightly.Dockerfile docker
+docker build --build-arg BASE=kicad-placement-kicad:nightly-YYYYMMDD -t kicad-placement-test:nightly-YYYYMMDD \
+  -f docker/test.Dockerfile docker
 ```
 
 (Give your tag in the `KICAD_PLACEMENT_TEST_IMAGE` environment variable.) Read [CONTRIBUTING.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/CONTRIBUTING.md) before a pull request:

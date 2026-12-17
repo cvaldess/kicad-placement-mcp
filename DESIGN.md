@@ -43,11 +43,15 @@ usually goes wrong: the orientation of the passives and the decoupling.
   scale ≠ 1).
 - **Preview**: its own PNG render from the model (courtyards, ratsnest, problems marked).
 - **KiCad 11 tests**: a Docker image with the nightly from the official PPA ([docker/](docker/)). The PPA keeps only the
-  latest build, so the built image is the pinned version. KiCad 10 cannot open a board saved by 10.99; `kicad-cli pcb
-  downgrade` converts it. On 2026-12-17 the PPA still served the build of 2026-10-27. On that image with kicad-python's
-  main branch (0.10.0.dev0, its next release), every `apply` test passes: its setter keeps the 3D models and rounds as
-  KiCad does, so the two patches of `apply` (F17, F27) are not needed with it and do no harm (the F27 tests skip
-  themselves).
+  latest build, so the built image is the pinned version. GitHub builds it again each week and runs
+  `tests/test_apply.py` on it, on Mondays and by hand (`.github/workflows/kicad-nightly.yml`; the image of the week
+  stays in the cache, and the job summary names the nightly). KiCad 10 cannot open a board saved by 10.99; `kicad-cli
+  pcb downgrade` converts it. On the build of 2026-10-27 with kicad-python's main branch (0.10.0.dev0, its next
+  release), every `apply` test passes: its setter keeps the 3D models and rounds as KiCad does, so the two patches of
+  `apply` (F17, F27) are not needed with it and do no harm (the F27 tests skip themselves). They pass too on the build
+  of 2026-12-17 (202612170639+57cae348e7) with kicad-python 0.9.3. Docker reuses the layer of an earlier build with the
+  same Dockerfile: `--no-cache` to get the latest nightly (the image of 2026-12-17 built without it still had the one of
+  2026-10-27).
 
 ### IPC API, what was learned
 

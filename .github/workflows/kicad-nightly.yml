@@ -1,0 +1,60 @@
+name: apply on KiCad nightly
+
+# `apply` against the KiCad nightly (10.99, the coming KiCad 11) without a GUI: tests/test_apply.py in Docker.
+# Apart from `tests`: it builds a 1.8 GB image, and the nightly changes under it. Weekly and by hand (Actions →
+# "apply on KiCad nightly" → Run workflow), not on every push. The PPA only keeps the latest nightly: each week builds
+# the image again with the one of the day; within the week the image comes from the cache, so a failure in a run by
+# hand is the code's and not a new nightly's. GitHub stops scheduled workflows after 60 days without activity in the
+# repository.
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"            # Mondays, 05:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KICAD_PLACEMENT_TEST_IMAGE: kicad-placement-test:ci
+      KICAD_PLACEMENT_REQUIRE_DOCKER: "1"     # a missing image fails instead of skipping
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - id: week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/kicad-placement-test.tar
+          key: kicad-nightly-${{ steps.week.outputs.week }}-${{ hashFiles('docker/*.Dockerfile') }}
+      - name: The image of this week, from the cache
+        if: steps.cache.outputs.cache-hit == 'true'
+        run: docker load -i "$RUNNER_TEMP/kicad-placement-test.tar"
+      - name: The image of this week, built with today's nightly
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          docker build -t kicad-placement-kicad:ci -f docker/kicad-nightly.Dockerfile docker
+          docker build --build-arg BASE=kicad-placement-kicad:ci -t "$KICAD_PLACEMENT_TEST_IMAGE" \
+            -f docker/test.Dockerfile docker
+          docker save "$KICAD_PLACEMENT_TEST_IMAGE" -o "$RUNNER_TEMP/kicad-placement-test.tar"
+      - name: Keep it for the rest of the week (even if the tests fail)
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/kicad-placement-test.tar
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Which KiCad
+        run: |
+          k=$(docker run --rm "$KICAD_PLACEMENT_TEST_IMAGE" dpkg-query -W -f='${Version}' kicad-nightly)
+          p=$(docker run --rm "$KICAD_PLACEMENT_TEST_IMAGE" python -c \
+            "import importlib.metadata as m; print(m.version('kicad-python'))")
+          echo "kicad-nightly $k, kicad-python $p" | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: python -m pip install -e ".[test]"
+      - run: python -X utf8 -m pytest -q -rs tests/test_apply.py

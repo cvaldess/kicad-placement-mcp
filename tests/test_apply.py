@@ -221,6 +221,10 @@ def _unmatched(before: Counter, after: Counter, tol: int = 1) -> list:
 
 
 def _docker_ready() -> bool:
+    """Docker and the test image are there. With KICAD_PLACEMENT_REQUIRE_DOCKER=1 (the kicad-nightly workflow) they
+    have to be: a missing image fails instead of skipping, so a green run means `apply` ran in KiCad."""
+    if os.environ.get("KICAD_PLACEMENT_REQUIRE_DOCKER") == "1":
+        return True
     if shutil.which("docker") is None:
         return False
     r = subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True)

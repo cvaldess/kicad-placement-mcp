@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   test:
-    # The tests that need KiCad (tests/test_apply.py, KiCad 11 in Docker) are skipped here: the image is not built in CI.
+    # The tests that need KiCad (tests/test_apply.py, KiCad 11 in Docker) are skipped here: kicad-nightly.yml builds the
+    # image and runs them weekly and by hand.
     strategy:
       fail-fast: false
       matrix:

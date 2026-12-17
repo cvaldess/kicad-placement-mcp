@@ -1,6 +1,7 @@
 # KiCad nightly (10.99 → 11), isolated, for testing `apply` through the IPC API without a GUI.
-# The PPA only keeps the latest build: the built image IS the pinned version (tag it with the date).
-#   docker build -t kicad-placement-kicad:nightly-YYYYMMDD -f docker/kicad-nightly.Dockerfile docker
+# The PPA only keeps the latest build: the built image IS the pinned version (tag it with the date). Without --no-cache,
+# Docker reuses the layer of an earlier build and keeps that one's nightly.
+#   docker build --no-cache -t kicad-placement-kicad:nightly-YYYYMMDD -f docker/kicad-nightly.Dockerfile docker
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
