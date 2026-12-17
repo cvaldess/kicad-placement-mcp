@@ -168,6 +168,77 @@ def test_quick_filter_all_pairs_at_once_says_what_pair_by_pair_says():
     assert want.any() and (ok & hit.any(axis=1) & ~want).any()     # clashes, and boxes that overlap without them
 
 
+def _test_point(ref, x, y):
+    """A TestPoint_Pad_D1.5mm: a round pad and a round courtyard (radius 1), which fill 79% of their box."""
+    from shapely.geometry import Point
+    return Footprint(ref, "TP", "TestPoint_Pad_D1.5mm", x, y, 0, "F",
+                     [Pad("1", "SIG", x, y, 1.5, 1.5, 0, "circle", "smd", ("F.Cu",))], Point(x, y).buffer(1.0))
+
+
+def test_quick_filter_upright_measures_a_round_body_by_its_shape():
+    """Upright, the quick filter measured every part by its box. A body that does not fill its box (a round test point,
+    the stepped courtyard of a SOT-23, the pads of a header on the other side) kept parts out of where a designer puts
+    them: of the parts that fit in 48 boards of one designer, 107 did not pass the filter where they were; now 47 (most
+    of the rest, in the notches of concave courtyards). A 0402 at the corner of the box of a round test point, 0.13 mm
+    clear of its courtyard: the filter keeps the site, as the exact check does, and the test point beside the 0402 too;
+    moved 0.3 mm towards it, it overlaps, and the filter has to say so."""
+    import numpy as np
+    from kicad_placement.place import _Obstacles, _clashes_with, _filter
+    c1, tp = _board().by_ref()["C1"], _test_point("TP1", 10.0, 10.0)
+    for x, y, fits in ((11.8, 11.2, True), (11.5, 10.9, False)):            # its corner at (10.8, 10.8): 1.13 mm away
+        obst = _Obstacles([tp], set())
+        assert (_clashes_with(c1.move_to(x, y, 0.0), obst) is None) == fits
+        assert (_filter(c1, c1.move_to(0.0, 0.0, 0.0), 0.0, np.array([[x, y]]), obst, None, [], {}, None)
+                is not None) == fits, (x, y)
+        there = _Obstacles([c1.move_to(x, y, 0.0)], set())
+        assert (_filter(tp, tp.move_to(0.0, 0.0, 0.0), 0.0, np.array([[10.0, 10.0]]), there, None, [], {}, None)
+                is not None) == fits, (x, y)
+
+
+def test_quick_filter_upright_says_what_the_separating_axes_say():
+    """Among upright parts at random, round test points, a stepped SOT-23 and a through-hole header on the other side
+    (its pads, in pieces), an upright 0402 and a round test point placed on a grid: the quick filter has to say what the
+    separating axes say pair by pair (`_overlap_sat`), and keep sites that the boxes threw away."""
+    import numpy as np
+    from dataclasses import replace
+    from shapely.geometry import Polygon
+    from kicad_placement.place import _Obstacles, _filter, _overlap_sat, _piece
+    rng = np.random.default_rng(5)
+    b = _board()
+    hs = b.by_ref()
+    cross = Polygon([(-0.7, -1.7), (0.7, -1.7), (0.7, -0.9), (1.7, -0.9), (1.7, 0.9), (0.7, 0.9), (0.7, 1.7),
+                     (-0.7, 1.7), (-0.7, 0.9), (-1.7, 0.9), (-1.7, -0.9), (-0.7, -0.9)])
+    sot = Footprint("U5", "SOT", "SOT-23", 0, 0, 0, "F", [_p("1", "A", -1.1, -0.95, 0.9, 0.6),
+                    _p("2", "B", -1.1, 0.95, 0.9, 0.6), _p("3", "C", 1.1, 0, 0.9, 0.6)], cross)
+    hdr = Footprint("J9", "hdr", "PinHeader_2x05", 10, 10, 0, "B",
+                    [Pad(str(i), "", 8.73 + 2.54 * (i % 2), 4.92 + 2.54 * (i // 2), 1.7, 1.7, 0, "circle", "thru_hole",
+                         ("*.Cu",)) for i in range(10)], box(7.5, 3.8, 12.5, 16.2))
+    kinds = [_test_point("TP", 0, 0), sot, hs["R1"], hs["U1"]]
+    placed = [replace(h.move_to(float(x), float(y), float(a)), ref=f"{h.ref}_{i}") for i, h in enumerate(kinds * 3)
+              for x, y, a in [(*rng.uniform(2, 18, 2), rng.choice([0, 90, 180, 270]))]]
+    placed.append(hdr.move_to(4.0, 12.0, 90))
+    obst = _Obstacles(placed, set())
+    use = [i for i, s in enumerate(obst.sides) if "F" in s]
+    X, Y = (a.ravel() for a in np.meshgrid(np.arange(0, 20, 0.23), np.arange(0, 20, 0.23)))
+    bx = obst.arrays[0][use]
+    for h in (hs["C1"], _test_point("TP9", 0, 0)):
+        hr = h.move_to(0.0, 0.0, 0.0)
+        out = _filter(h, hr, 0.0, np.column_stack([X, Y]), obst, None, [], {}, None)
+        got = np.zeros(len(X), dtype=bool)
+        if out is not None:
+            got[np.flatnonzero(np.isin(X + 1j * Y, out[0] + 1j * out[1]))] = True
+        mine, want = _piece(hr.body()), np.ones(len(X), dtype=bool)
+        for j in use:
+            for p in obst.pieces(j):
+                want &= ~_overlap_sat(mine, p, X, Y)
+        assert np.array_equal(got, want), (h.ref, np.flatnonzero(got != want))
+        x0, y0, x1, y1 = hr.body().bounds
+        hit = ((X[:, None] + x0 < bx[None, :, 2]) & (X[:, None] + x1 > bx[None, :, 0]) &
+               (Y[:, None] + y0 < bx[None, :, 3]) & (Y[:, None] + y1 > bx[None, :, 1])).any(axis=1)
+        assert (~want).any() and (want & hit).any(), h.ref                # clashes, and sites the boxes threw away
+    assert obst.not_boxes[use].any() and not obst.not_boxes[use].all()   # boxes, and bodies that are not
+
+
 def test_copper_of_a_turned_pad_as_shapely_measures_it():
     """E: the pads of a part turned off the 90° steps are measured against vias and tracks along their own axes, where
     their box hugs them and their cross fits (along the board's, their box was twice their size with no cross, and on a

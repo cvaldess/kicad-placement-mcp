@@ -211,16 +211,20 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    Stepping on another pin's exit (1 mm in front of its tip) and missing a `near` are penalised (100 per mm: rules beat
    lengths). The best 10 are measured with the local route. The overlap test compares boxes, but the box of a part
    turned 45° is twice its area, and its empty corners are just where the capacitors of its sides go: where either part
-   is turned off the 90° steps, the pairs whose boxes touch are measured with the real shapes. Against the edge, a
-   barrier or a keepout area, such a part is measured with its box along its own axes, and against an `outside` zone
-   with its convex hull: with its box, it lost the site between an IC turned 45° and a diagonal just beyond it (an
-   antenna keepout, a chamfer). A `zone` is a rectangle, where the box is exact at any angle. A tie in cost goes to the
-   candidate generated first (a stable sort, on the cost rounded to 1e-9), so the result is the same on every machine:
-   before 0.1.0a7, ties fell in an order that depended on the CPU, as numpy sorts with AVX-512 where there is one, and
-   the same run scored 41.0, 41.5 or 41.8. Nor does the result depend on where, or with what rotation, the parts lay
-   before placing (F36). A part's pose is computed from its local coordinates rounded to 1 nm, KiCad's unit, so it
-   depends only on where it goes. The local routes use a global grid, whose cells do not move with the extent of the
-   board.
+   is turned off the 90° steps, the pairs whose boxes touch are measured with the real shapes (convex hulls). The same
+   upright, where either body does not fill its box (each corner of the box more than 1e-4 mm from its hull): a round
+   test point, a stepped courtyard (SOT-23, MSOP, QFN, CP_Elec), the pads of a header on the other side. About a third
+   of the bodies on the boards it is tested with are like that, and of the parts that fit in 48 boards of the author,
+   the boxes threw 107 out of where they had been put; the hulls, 47 (in the notches of concave courtyards, or touching
+   what only the exact check forgives). Against the edge, a barrier or a keepout area, such a part is measured with its
+   box along its own axes, and against an `outside` zone with its convex hull: with its box, it lost the site between an
+   IC turned 45° and a diagonal just beyond it (an antenna keepout, a chamfer). A `zone` is a rectangle, where the box
+   is exact at any angle. A tie in cost goes to the candidate generated first (a stable sort, on the cost rounded to
+   1e-9), so the result is the same on every machine: before 0.1.0a7, ties fell in an order that depended on the CPU, as
+   numpy sorts with AVX-512 where there is one, and the same run scored 41.0, 41.5 or 41.8. Nor does the result depend
+   on where, or with what rotation, the parts lay before placing (F36). A part's pose is computed from its local
+   coordinates rounded to 1 nm, KiCad's unit, so it depends only on where it goes. The local routes use a global grid,
+   whose cells do not move with the extent of the board.
 5. **Improvement**: each part is lifted and placed again with all the others in place (fixes chains the greedy pass
    leaves wrong). Then an orientation pass, and blocked decoupling is measured again and re-placed (F21). Two
    capacitors of the same pin, one blocking the other with no other site, are placed again the other way round (F33).
@@ -335,14 +339,16 @@ Measured with cProfile before each change, and results checked identical afterwa
   once on a label grid (free, net N, several nets). Lifting or placing a part repaints only its area; each routing
   window is a slice of it.
 - Wavefront limited to its box; the fast filter uses `argpartition` and integer keys on a global grid.
-- Parts turned off the 90° steps: the pairs whose boxes touch are measured with separating axes in numpy (two convex
-  shapes do not overlap if their projections on the normal of some side do not), all at once. First along the normals
-  of the part being placed (a capacitor has two, and they leave almost only the pairs that do clash); then, as sure
-  without more, the pairs whose inner circles overlap; the rest along the normals of the obstacle. A site is out at its
-  first clash. Each part keeps its convex pieces, and the pads of a header on the other side are looked for by their
-  left sides instead of trying all 38. With shapely, pair by pair, BY1515 turned 45° took 199 s to place, 168 of them
-  there; obstacle by obstacle, 35 s; now 30 (22 upright). Checked against the separating axes pair by pair and against
-  shapely in `tests/test_place.py`.
+- Parts turned off the 90° steps, and bodies that do not fill their box: the pairs whose boxes touch are measured with
+  separating axes in numpy (two convex shapes do not overlap if their projections on the normal of some side do not),
+  all at once. First along the normals of the part being placed (a capacitor has two, and they leave almost only the
+  pairs that do clash); then, as sure without more, the pairs whose inner circles overlap; the rest along the normals of
+  the obstacle. A site is out at its first clash. Each part keeps its convex pieces, and the pads of a header on the
+  other side are looked for by their left sides instead of trying all 38. With shapely, pair by pair, BY1515 turned 45°
+  took 199 s to place, 168 of them there; obstacle by obstacle, 35 s; now 30 (22 upright). Upright, first the boxes of
+  the bodies that fill them, and the shapes only at the sites that are left: 1–5% more time (BY1515: 13.2 → 13.9 s,
+  PRUEBA_INA: 21.6 → 22.8). Splitting the matrix of sites × obstacles into those two groups by copying its columns
+  cost 15% instead. Checked against the separating axes pair by pair and against shapely in `tests/test_place.py`.
 - Foreign copper: a tree of enlarged boxes (one query per part), then a bounded distance in numpy between each pad's box
   and its "cross" (the box without corners), with vias and straight tracks as segments; shapely only between the two
   bounds and for arcs. A pad turned off the 90° steps is measured in its own axes: along the board's, its box was twice

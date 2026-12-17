@@ -4,10 +4,10 @@ Order: decoupling first (each capacitor to a power pin that does not have its ow
 then the rest, always the one with the most connections to what is already placed.
 For each part:
   1) quick filter in numpy: grid of positions × 4 rotations (those of the part it serves: `orient.rotations`); out goes
-     what overlaps (courtyard box ∪ pads; with the real shapes where a part is turned off the 90° steps, since its box
-     is much larger than itself), what does not fit inside the edge or breaks a rule, a barrier or a keepout area (for
-     a part turned off the 90° steps, with its own shape too: `_filter`) and what steps on the exit of a pin of
-     another net ("pin access"); cost = weighted distances;
+     what overlaps (courtyard box ∪ pads; with the convex hulls where a box is not the shape: a part turned off the 90°
+     steps, a round test point, a stepped SOT-23, the pins of a header on the other side), what does not fit inside the
+     edge or breaks a rule, a barrier or a keepout area (for a part turned off the 90° steps, with its own shape too:
+     `_filter`) and what steps on the exit of a pin of another net ("pin access"); cost = weighted distances;
   2) the best candidates are measured with local routing (the same "eyes" as the orientation) and the lowest cost wins;
   3) exact overlap check with polygons before taking it as placed.
 The rules rule: "zone" and "outside" (rectangles or courtyards), "near" (penalises) and "barrier" (isolated domains: see
@@ -736,9 +736,9 @@ class _Obstacles:
         self.sides: list[set] = []
         self.refs: list[str] = []
         self.footprints: list[Footprint] = []
-        self.tilted: list[bool] = []                     # off the 90° steps: its box is not its shape
+        self.not_box: list[bool] = []                    # its box is not its shape (`_fills_box`)
         self.exits: list[tuple[str, object]] = []        # (net, stretch) in front of each IC pin
-        self._tree = self._tilt = None
+        self._tree = self._not_box = None
         for h in placed:
             self.include(h, is_exempt=h.ref in exempt)
 
@@ -746,7 +746,7 @@ class _Obstacles:
         """Copy with `extra` added (without recomputing what is already there)."""
         o = _Obstacles([], set())
         o.bodies, o.sides, o.refs, o.footprints = list(self.bodies), list(self.sides), list(self.refs), list(self.footprints)
-        o.tilted, o.exits = list(self.tilted), list(self.exits)
+        o.not_box, o.exits = list(self.not_box), list(self.exits)
         for h in extra:
             o.include(h)
         return o
@@ -758,7 +758,7 @@ class _Obstacles:
                 self.sides.append({side})
                 self.refs.append(h.ref)
                 self.footprints.append(h)
-                self.tilted.append(bool(frame(h.angle)))
+                self.not_box.append(bool(frame(h.angle)) or not _fills_box(g, h._boxes))
         if len(h.pads) >= 3:
             for p in h.pads:
                 if p.net and p.copper and abs(p.width - p.height) > 1e-6:
@@ -767,7 +767,7 @@ class _Obstacles:
                     n = math.hypot(ux, uy) or 1.0
                     seg = LineString([(tx, ty), (tx + ux / n * EXIT_MM, ty + uy / n * EXIT_MM)])
                     self.exits.append((p.net, seg.buffer(0.1)))
-        self._tree = self._tilt = None
+        self._tree = self._not_box = None
 
     @property
     def arrays(self):
@@ -777,11 +777,11 @@ class _Obstacles:
         return self._tree
 
     @property
-    def tilt(self) -> np.ndarray:
-        """Which bodies are tilted, for `_filter`."""
-        if self._tilt is None:
-            self._tilt = np.array(self.tilted, dtype=bool)
-        return self._tilt
+    def not_boxes(self) -> np.ndarray:
+        """Which bodies are not their box, for `_filter`."""
+        if self._not_box is None:
+            self._not_box = np.array(self.not_box, dtype=bool)
+        return self._not_box
 
     def pieces(self, i: int) -> list:
         """Convex pieces of body `i` for `_real_hits`: the `_piece` of its convex hull, or of each of its parts if it
@@ -1064,17 +1064,17 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
     use = [i for i, c in enumerate(obst.sides) if c & sides]
     if use:
         ob = b[use]
-        hit = ((bx0[:, None] < ob[None, :, 2]) & (bx1[:, None] > ob[None, :, 0]) &
-               (by0[:, None] < ob[None, :, 3]) & (by1[:, None] > ob[None, :, 1]))
-        real = np.ones(len(use), dtype=bool) if frame(g) else obst.tilt[use]     # where the box is not the shape
-        if real.all():
-            ok &= ~_real_hits(hit, hr, X, Y, obst, use, ok)
-        elif real.any():
-            ok &= ~hit[:, ~real].any(axis=1)
-            cols = np.flatnonzero(real)
-            ok &= ~_real_hits(hit[:, cols], hr, X, Y, obst, [use[j] for j in cols], ok)
-        else:
-            ok &= ~hit.any(axis=1)
+        real = np.ones(len(use), dtype=bool) if tilted or not _fills_box(body, hr._boxes) else obst.not_boxes[use]
+
+        def hits(i, o):                                      # candidates `i` × obstacles `o`: their boxes overlap
+            return ((bx0[i, None] < o[None, :, 2]) & (bx1[i, None] > o[None, :, 0]) &
+                    (by0[i, None] < o[None, :, 3]) & (by1[i, None] > o[None, :, 1]))
+        if not real.all():                                   # the box is the shape: the box is enough
+            ok &= ~hits(slice(None), ob[~real]).any(axis=1)
+        if real.any():                                       # the rest by their shapes, where the boxes left a site
+            i, cols = np.flatnonzero(ok), np.flatnonzero(real)
+            out = _real_hits(hits(i, ob[cols]), hr, X[i], Y[i], obst, [use[j] for j in cols], np.ones(len(i), bool))
+            ok[i[out]] = False
     if raster is not None and raster.edge is not None and ok.any():        # edge (F9): pads with the raster...
         copper = _copper(hr)
         if tilted:
@@ -1163,12 +1163,13 @@ def _real_hits(hit: np.ndarray, hr: Footprint, X, Y, obst: _Obstacles, use: list
     candidate × obstacle). A part turned 45° fills half of its box: its corners are empty, and they are just where the
     decoupling capacitors of its sides go (with the boxes, they ended up beyond the corners of the box, 1.6 mm from
     their pins instead of 0.65). With separating axes, in numpy: two convex shapes do not overlap if, along the normal
-    of a side of one of them, their projections do not overlap. A body (courtyard ∪ pads) is convex in practice, and
-    measured by its convex hull, which never takes more than its box; each through-hole pad on the other side, on its
-    own (F2). With shapely, pair by pair, a board turned 45° took 12 times longer to place (BY1515: 168 of 199 s);
-    obstacle by obstacle, still 70% longer than upright (PRUEBA_INA: 56 s instead of 33). Now all pairs at once
-    (`_sat_pairs`), and a candidate is out at its first clash: half of the pairs of a dense board clash, and most of
-    them are sure without measuring every side of the obstacle."""
+    of a side of one of them, their projections do not overlap. A body (courtyard ∪ pads) is measured by its convex
+    hull, which never takes more than its box; each through-hole pad on the other side, on its own (F2). Upright, the
+    same with every body that does not fill its box (`_fills_box`): a round test point, the stepped courtyard of a
+    SOT-23, the pads of a header on the other side. With shapely, pair by pair, a board turned 45° took 12 times longer
+    to place (BY1515: 168 of 199 s); obstacle by obstacle, still 70% longer than upright (PRUEBA_INA: 56 s instead of
+    33). Now all pairs at once (`_sat_pairs`), and a candidate is out at its first clash: half of the pairs of a dense
+    board clash, and most of them are sure without measuring every side of the obstacle."""
     blocked = np.zeros(len(X), dtype=bool)
     rows = np.flatnonzero(ok)
     pi, jj = np.nonzero(hit[rows])
@@ -1235,6 +1236,20 @@ def _samples(g, angle: float) -> np.ndarray:
     of its sides and its centre (the 9 points of `Raster.inside`, along the part's axes)."""
     v = np.asarray(_own_box(g, angle).exterior.coords)[:-1]
     return np.vstack([v, (v + np.roll(v, -1, axis=0)) / 2, v.mean(axis=0)])
+
+
+def _fills_box(g, cache: dict, eps: float = 1e-4) -> bool:
+    """Whether `g` takes up its whole box: each corner of the box within `eps` of its convex hull, so the separating
+    axes would say what the box says. Round (a test point), with steps (the courtyard of a SOT-23, an MSOP, a CP_Elec)
+    or in pieces (the pads of a header on the other side), it does not, and the box kept parts out of where the
+    designer puts them: a capacitor beside a test point, in the corner of a SOT-23. Kept in `cache` (the `_boxes` of
+    its part, where `g` lives: its id cannot be reused)."""
+    key = ("fills_box", id(g))
+    if key not in cache:
+        x0, y0, x1, y1 = g.bounds
+        corners = shapely.points([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+        cache[key] = bool(shapely.distance(g.convex_hull, corners).max() <= eps)
+    return cache[key]
 
 
 class _Piece(NamedTuple):
