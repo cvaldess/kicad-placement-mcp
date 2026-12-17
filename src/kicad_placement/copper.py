@@ -19,14 +19,16 @@ and `measure` uses the same, so as not to flag in a proposal what the new routin
 """
 from __future__ import annotations
 
+import math
 from collections import defaultdict
+from dataclasses import replace
 
 import numpy as np
 import shapely
 from shapely.geometry import Point
 from shapely.ops import nearest_points
 
-from .model import Footprint, Pad, Board
+from .model import Footprint, Pad, Board, frame
 
 AREA_MIN = 1e-4         # mm²: less is touching, not stepping on
 TOL_MM = 1e-3           # the same distance tolerance in `measure` and when placing (a resistor 0.0999 mm from a via)
@@ -255,7 +257,20 @@ class BoardCopper:
         lower = np.empty(len(j))                                             # bounds of the copper-to-copper distance
         upper = np.full(len(j), np.inf)
         a = np.flatnonzero(self._analytic[j])
-        if len(a):
+        if len(a) and frame(p.angle) and p.shape != "circle":
+            # a pad turned off the 90° steps: the segments in its own axes, where its box hugs it and its cross fits
+            # (along the board's, no cross and a box twice its size: on a board turned 45°, shapely measured 15 times
+            # more pairs, 1.1 million, PRUEBA_INA)
+            s, t = self._seg[j[a]], math.radians(p.angle)
+            c, sn = math.cos(t), math.sin(t)
+            ax, ay = s[:, 0] - (xi[a] + p.x), s[:, 1] - (yi[a] + p.y)
+            bx, by = s[:, 2] - (xi[a] + p.x), s[:, 3] - (yi[a] + p.y)
+            s = np.column_stack([ax * c - ay * sn, ax * sn + ay * c, bx * c - by * sn, bx * sn + by * c])
+            own = replace(p, x=0.0, y=0.0, angle=0.0)
+            lower[a] = _dist_seg_box(s, *own.polygon().bounds) - self._r_ext[j[a]]
+            for box in _cross(own):
+                upper[a] = np.minimum(upper[a], _dist_seg_box(s, *box) - self._r_int[j[a]])
+        elif len(a):
             s, xa, ya = self._seg[j[a]], xi[a], yi[a]
             lower[a] = _dist_seg_box(s, xa + px0, ya + py0, xa + px1, ya + py1) - self._r_ext[j[a]]
             for cx0, cy0, cx1, cy1 in _cross(p):

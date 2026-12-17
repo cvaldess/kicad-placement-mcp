@@ -26,6 +26,7 @@ import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import numpy as np
 import shapely
@@ -738,7 +739,6 @@ class _Obstacles:
         self.tilted: list[bool] = []                     # off the 90° steps: its box is not its shape
         self.exits: list[tuple[str, object]] = []        # (net, stretch) in front of each IC pin
         self._tree = self._tilt = None
-        self._pieces: dict[int, list] = {}
         for h in placed:
             self.include(h, is_exempt=h.ref in exempt)
 
@@ -784,11 +784,15 @@ class _Obstacles:
         return self._tilt
 
     def pieces(self, i: int) -> list:
-        """Convex pieces of body `i` for `_real_hits`: (vertices, normals, box) of its convex hull, or of each of its
-        parts if it has several (the through-hole pads of a part on the other side, F2)."""
-        if i not in self._pieces:
-            self._pieces[i] = [_piece(p) for p in getattr(self.bodies[i], "geoms", [self.bodies[i]]) if not p.is_empty]
-        return self._pieces[i]
+        """Convex pieces of body `i` for `_real_hits`: the `_piece` of its convex hull, or of each of its parts if it
+        has several (the through-hole pads of a part on the other side, F2), from left to right. Kept in the part, with
+        its body: `place` builds the obstacles anew for each part it places, and making them again took 2.5 s of a
+        board turned 45° (PRUEBA_INA)."""
+        g, cache = self.bodies[i], self.footprints[i]._boxes
+        key = ("pieces", id(g))                    # its body lives in the same cache: the id cannot be reused
+        if key not in cache:
+            cache[key] = sorted((_piece(p) for p in getattr(g, "geoms", [g]) if not p.is_empty), key=lambda p: p.box[0])
+        return cache[key]
 
 
 # ------------------------------------------------------------------ placing one part
@@ -1063,9 +1067,14 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
         hit = ((bx0[:, None] < ob[None, :, 2]) & (bx1[:, None] > ob[None, :, 0]) &
                (by0[:, None] < ob[None, :, 3]) & (by1[:, None] > ob[None, :, 1]))
         real = np.ones(len(use), dtype=bool) if frame(g) else obst.tilt[use]     # where the box is not the shape
-        if real.any():
-            hit = _real_hits(hit, real, hr, X, Y, obst, use, ok)
-        ok &= ~hit.any(axis=1)
+        if real.all():
+            ok &= ~_real_hits(hit, hr, X, Y, obst, use, ok)
+        elif real.any():
+            ok &= ~hit[:, ~real].any(axis=1)
+            cols = np.flatnonzero(real)
+            ok &= ~_real_hits(hit[:, cols], hr, X, Y, obst, [use[j] for j in cols], ok)
+        else:
+            ok &= ~hit.any(axis=1)
     if raster is not None and raster.edge is not None and ok.any():        # edge (F9): pads with the raster...
         copper = _copper(hr)
         if tilted:
@@ -1149,37 +1158,57 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
     return X, Y, np.full(len(X), g, dtype=float), cost, ip
 
 
-def _real_hits(hit: np.ndarray, real: np.ndarray, hr: Footprint, X, Y, obst: _Obstacles, use: list[int],
-               ok) -> np.ndarray:
-    """`hit` (candidate × obstacle `use[j]`: their boxes overlap), with the pairs of the `real` columns measured with
-    the shapes. A part turned 45° fills half of its box: its corners are empty, and they are just where the decoupling
-    capacitors of its sides go (with the boxes, they ended up beyond the corners of the box, 1.6 mm from their pins
-    instead of 0.65). Only the candidates still valid and not already hit by an upright obstacle are measured.
-    With separating axes, in numpy: two convex shapes do not overlap if, along the normal of a side of one of them,
-    their projections do not overlap. A body (courtyard ∪ pads) is convex in practice, and measured by its convex hull,
-    which never takes more than its box; each through-hole pad on the other side, on its own (F2). With shapely, pair
-    by pair, a board turned 45° took 12 times longer to place (BY1515: 168 of 199 s)."""
-    hit = hit.copy()
-    rows = ok & ~(hit & ~real[None, :]).any(axis=1)
-    ii, jj = np.nonzero(hit & real[None, :] & rows[:, None])
-    if not len(ii):
-        return hit
+def _real_hits(hit: np.ndarray, hr: Footprint, X, Y, obst: _Obstacles, use: list[int], ok) -> np.ndarray:
+    """Which candidates still `ok` overlap, with the shapes, an obstacle `use[j]` whose box they overlap (`hit`,
+    candidate × obstacle). A part turned 45° fills half of its box: its corners are empty, and they are just where the
+    decoupling capacitors of its sides go (with the boxes, they ended up beyond the corners of the box, 1.6 mm from
+    their pins instead of 0.65). With separating axes, in numpy: two convex shapes do not overlap if, along the normal
+    of a side of one of them, their projections do not overlap. A body (courtyard ∪ pads) is convex in practice, and
+    measured by its convex hull, which never takes more than its box; each through-hole pad on the other side, on its
+    own (F2). With shapely, pair by pair, a board turned 45° took 12 times longer to place (BY1515: 168 of 199 s);
+    obstacle by obstacle, still 70% longer than upright (PRUEBA_INA: 56 s instead of 33). Now all pairs at once
+    (`_sat_pairs`), and a candidate is out at its first clash: half of the pairs of a dense board clash, and most of
+    them are sure without measuring every side of the obstacle."""
+    blocked = np.zeros(len(X), dtype=bool)
+    rows = np.flatnonzero(ok)
+    pi, jj = np.nonzero(hit[rows])
+    if not len(pi):
+        return blocked
+    ii = rows[pi]
     body = hr.body()
-    mine = _piece(body.convex_hull)
     bx0, by0, bx1, by1 = body.bounds
-    clash = np.zeros(len(ii), dtype=bool)
-    order = np.argsort(jj, kind="stable")
-    starts = np.flatnonzero(np.r_[True, jj[order][1:] != jj[order][:-1]])
-    for a, b in zip(starts, np.r_[starts[1:], len(order)]):
-        k = order[a:b]
-        tx, ty = X[ii[k]], Y[ii[k]]
-        for piece in obst.pieces(use[jj[k[0]]]):
-            px0, py0, px1, py1 = piece[2]
-            m = ~clash[k] & (tx + bx0 < px1) & (tx + bx1 > px0) & (ty + by0 < py1) & (ty + by1 > py0)
-            if m.any():
-                clash[k[m]] = _overlap_sat(mine, piece, tx[m], ty[m])
-    hit[ii, jj] = clash
-    return hit
+    js = np.flatnonzero(np.bincount(jj, minlength=len(use)))   # the obstacles involved, and that of each pair
+    at = np.zeros(len(use), dtype=int)
+    at[js] = np.arange(len(js))
+    at = at[jj]
+    lists = [obst.pieces(use[j]) for j in js]
+    flat = [p for ps in lists for p in ps]
+    if not flat:
+        return blocked
+    count = np.array([len(ps) for ps in lists])
+    first = np.cumsum(count) - count
+    # each pair with its piece (k): with an obstacle in one piece, that piece (its box is the obstacle's: `hit`); in
+    # several, those whose box it overlaps, looked for among the left sides within reach (`pieces` sorts them by it):
+    # trying them all, the 38 pads of a header multiplied its pairs by 38, and 1 in 80 was near
+    one = count[at] == 1
+    ks, rs = [first[at[one]]], [ii[one]]
+    box = np.array([p.box for p in flat])
+    for o in np.flatnonzero(count > 1):
+        t = ii[at == o]
+        f, c = first[o], count[o]
+        x0 = box[f:f + c, 0]
+        s = np.searchsorted(x0, X[t] + bx0 - (box[f:f + c, 2] - x0).max() - 1e-9)
+        n = np.searchsorted(x0, X[t] + bx1 + 1e-9, side="right") - s
+        q = np.repeat(t, n)
+        km = f + np.repeat(s - (np.cumsum(n) - n), n) + np.arange(n.sum())
+        tx, ty = X[q], Y[q]
+        near = (tx + bx0 < box[km, 2]) & (tx + bx1 > box[km, 0]) & (ty + by0 < box[km, 3]) & (ty + by1 > box[km, 1])
+        ks.append(km[near])
+        rs.append(q[near])
+    k, row = np.concatenate(ks), np.concatenate(rs)
+    if len(row):
+        blocked[row[_sat_pairs(_piece(body.convex_hull), flat, k, X[row], Y[row], row, len(X))]] = True
+    return blocked
 
 
 def _copper(h: Footprint):
@@ -1208,9 +1237,19 @@ def _samples(g, angle: float) -> np.ndarray:
     return np.vstack([v, (v + np.roll(v, -1, axis=0)) / 2, v.mean(axis=0)])
 
 
-def _piece(g) -> tuple[np.ndarray, np.ndarray, tuple]:
-    """(vertices, unit normals of its sides without repeating directions, box) of the convex hull of `g` (a point or a
-    line, if `g` is degenerate, as a tiny square)."""
+class _Piece(NamedTuple):
+    """A convex piece for the separating axes (`_piece`)."""
+    v: np.ndarray        # vertices
+    n: np.ndarray        # unit normals of its sides, without repeating directions
+    box: tuple
+    lo: np.ndarray       # least and greatest projection of its vertices on each normal
+    hi: np.ndarray
+    c: np.ndarray        # a circle inside it: the mean of its vertices, and how deep that is
+    r: float
+
+
+def _piece(g) -> _Piece:
+    """The convex hull of `g` as a `_Piece` (a point or a line, if `g` is degenerate, as a tiny square)."""
     hull = g.convex_hull
     if hull.geom_type != "Polygon":
         x0, y0, x1, y1 = hull.bounds
@@ -1221,17 +1260,62 @@ def _piece(g) -> tuple[np.ndarray, np.ndarray, tuple]:
     length = np.hypot(n[:, 0], n[:, 1])
     n = n[length > 1e-12] / length[length > 1e-12, None]
     _, first = np.unique(np.round(np.arctan2(n[:, 1], n[:, 0]) % np.pi, 9), return_index=True)
-    return v, n[np.sort(first)], g.bounds
+    n = n[np.sort(first)]
+    p = v @ n.T
+    lo, hi = p.min(axis=0), p.max(axis=0)
+    c = v.mean(axis=0)
+    t = n @ c
+    return _Piece(v, n, g.bounds, lo, hi, c, float(np.min(np.minimum(t - lo, hi - t))))
 
 
-def _overlap_sat(a: tuple, b: tuple, tx: np.ndarray, ty: np.ndarray, eps: float = 1e-4) -> np.ndarray:
-    """Whether convex piece `a`, moved by each (tx, ty), overlaps convex piece `b` (pieces from `_piece`). Touching, or
-    overlapping by less than `eps` mm, is not overlapping (as `_clashes_with`, which lets 1e-3 mm² through)."""
-    axes = np.concatenate([a[1], b[1]])
-    pa, pb = a[0] @ axes.T, b[0] @ axes.T                     # projections on each axis (vertices × axes)
+def _overlap_sat(a: _Piece, b: _Piece, tx: np.ndarray, ty: np.ndarray, eps: float = 1e-4) -> np.ndarray:
+    """Whether convex piece `a`, moved by each (tx, ty), overlaps convex piece `b`. Touching, or overlapping by less
+    than `eps` mm, is not overlapping (as `_clashes_with`, which lets 1e-3 mm² through)."""
+    axes = np.concatenate([a.n, b.n])
+    pa, pb = a.v @ axes.T, b.v @ axes.T                       # projections on each axis (vertices × axes)
     shift = np.outer(tx, axes[:, 0]) + np.outer(ty, axes[:, 1])  # candidates × axes
     return ((pa.min(axis=0) + shift < pb.max(axis=0) - eps)
             & (pa.max(axis=0) + shift > pb.min(axis=0) + eps)).all(axis=1)
+
+
+def _sat_pairs(a: _Piece, pieces: list[_Piece], k: np.ndarray, tx: np.ndarray, ty: np.ndarray, row: np.ndarray,
+               rows: int, eps: float = 1e-4) -> np.ndarray:
+    """`_overlap_sat` of `a`, moved by each (tx, ty), against `pieces[k]`, all at once; a pair whose candidate (`row`,
+    of `rows`) already clashes elsewhere may come out False without being measured. First along the normals of `a`
+    (a capacitor has two: they leave almost only the pairs that do clash); then, sure without more, those whose circles
+    inside overlap by 4·eps (a disk of 2·eps fits inside both: along any axis their projections overlap by 4·eps, and
+    `_overlap_sat` would say yes); the rest along the normals of their piece, grouped by how many it has."""
+    pa = a.v @ a.n.T
+    sizes = np.array([len(p.v) for p in pieces])
+    pb = np.concatenate([p.v for p in pieces]) @ a.n.T        # each piece on the axes of `a`
+    start = np.cumsum(sizes) - sizes
+    bmin, bmax = np.minimum.reduceat(pb, start), np.maximum.reduceat(pb, start)
+    shift = tx[:, None] * a.n[:, 0] + ty[:, None] * a.n[:, 1]
+    over = ((pa.min(axis=0) + shift < bmax[k] - eps) & (pa.max(axis=0) + shift > bmin[k] + eps)).all(axis=1)
+    r = np.flatnonzero(over)
+    if not len(r):
+        return over
+    cb = np.array([p.c for p in pieces])
+    rb = np.array([p.r for p in pieces])
+    kr = k[r]
+    sure = (np.hypot(tx[r] + a.c[0] - cb[kr, 0], ty[r] + a.c[1] - cb[kr, 1]) <= a.r + rb[kr] - 4 * eps) \
+        & (rb[kr] >= 2 * eps) & (a.r >= 2 * eps)
+    done = np.zeros(rows, dtype=bool)
+    done[row[r[sure]]] = True
+    over[r[~sure & done[row[r]]]] = False                     # already out: not measured
+    left = r[~sure & ~done[row[r]]]
+    count = np.array([len(p.n) for p in pieces])
+    for c in np.unique(count[k[left]]):
+        s = left[count[k[left]] == c]
+        ids = np.unique(k[s])
+        nb = np.stack([pieces[i].n for i in ids])             # its pieces with `c` normals: (pieces, c, 2)
+        pm = a.v @ nb.reshape(-1, 2).T                        # `a` on each of them
+        amin, amax = pm.min(axis=0).reshape(len(ids), c), pm.max(axis=0).reshape(len(ids), c)
+        lo, hi = np.stack([pieces[i].lo for i in ids]), np.stack([pieces[i].hi for i in ids])
+        at = np.searchsorted(ids, k[s])
+        shift = tx[s, None] * nb[at, :, 0] + ty[s, None] * nb[at, :, 1]
+        over[s] = ((amin[at] + shift < hi[at] - eps) & (amax[at] + shift > lo[at] + eps)).all(axis=1)
+    return over
 
 
 # ------------------------------------------------------------------ design constraints (set by Claude / the designer)

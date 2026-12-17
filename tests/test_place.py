@@ -128,3 +128,79 @@ def test_quick_filter_measures_a_turned_part_by_its_shape():
             return _filter(c1, hr, 45.0, np.array([[x, y]]), _Obstacles([], set()), None, [], {}, None, b, [r])
         assert at(0.0, 0.0) is not None, name
         assert at(0.4, 0.4) is None, name
+
+
+def test_quick_filter_all_pairs_at_once_says_what_pair_by_pair_says():
+    """E: `_real_hits` measures every site × obstacle pair at once, drops a site at its first clash and takes as sure,
+    without measuring, the pairs whose inner circles overlap (a board turned 45° placed 18% faster). Among parts at
+    random angles, upright and turned, and a through-hole header on the other side (its pads, in pieces), it has to say
+    what the separating axes say pair by pair (`_overlap_sat`)."""
+    import numpy as np
+    from dataclasses import replace
+    from kicad_placement.place import _Obstacles, _overlap_sat, _piece, _real_hits
+    rng = np.random.default_rng(1)
+    b = _board()
+    hs = b.by_ref()
+    placed = [replace(hs[r].move_to(float(x), float(y), float(a)), ref=f"{r}_{i}") for r in ("U1", "R1", "C2", "J1")
+              for i, (x, y, a) in enumerate(rng.uniform([2, 2, 0], [18, 18, 360], size=(3, 3)))]
+    placed += [replace(hs[r].move_to(x, y, 90.0), ref=f"{r}_up") for r, x, y in (("R1", 6.0, 14.0), ("U1", 15.0, 5.0))]
+    hdr = Footprint("J9", "hdr", "PinHeader_2x05", 10, 10, 0, "B",
+                    [Pad(str(i), "", 8.73 + 2.54 * (i % 2), 4.92 + 2.54 * (i // 2), 1.7, 1.7, 0, "circle", "thru_hole",
+                         ("*.Cu",)) for i in range(10)], box(7.5, 3.8, 12.5, 16.2))
+    placed.append(hdr.move_to(10, 10, 30))
+    obst = _Obstacles(placed, set())
+    use = [i for i, s in enumerate(obst.sides) if "F" in s]
+    assert any(len(obst.pieces(i)) > 1 for i in use)              # the header's pads, on this side
+    hr = hs["C1"].move_to(0.0, 0.0, 45)
+    X, Y = (a.ravel() for a in np.meshgrid(np.arange(0, 20, 0.23), np.arange(0, 20, 0.23)))
+    bx = obst.arrays[0][use]
+    x0, y0, x1, y1 = hr.body().bounds
+    hit = ((X[:, None] + x0 < bx[None, :, 2]) & (X[:, None] + x1 > bx[None, :, 0]) &
+           (Y[:, None] + y0 < bx[None, :, 3]) & (Y[:, None] + y1 > bx[None, :, 1]))
+    ok = rng.random(len(X)) < 0.9
+    got = _real_hits(hit, hr, X, Y, obst, use, ok)
+    mine, want = _piece(hr.body().convex_hull), np.zeros(len(X), dtype=bool)
+    for j in use:
+        for p in obst.pieces(j):
+            want |= _overlap_sat(mine, p, X, Y)
+    want &= ok
+    assert np.array_equal(got, want), np.flatnonzero(got != want)
+    assert want.any() and (ok & hit.any(axis=1) & ~want).any()     # clashes, and boxes that overlap without them
+
+
+def test_copper_of_a_turned_pad_as_shapely_measures_it():
+    """E: the pads of a part turned off the 90° steps are measured against vias and tracks along their own axes, where
+    their box hugs them and their cross fits (along the board's, their box was twice their size with no cross, and on a
+    board turned 45° shapely measured 1.1 million pairs instead of 74 thousand). Among vias and tracks of its nets and
+    of another, `free_at` has to say what shapely says, pad by pad."""
+    import numpy as np
+    import shapely
+    from shapely import affinity
+    from shapely.geometry import Point
+    from kicad_placement.copper import QUAD_VIA, TOL_MM, BoardCopper
+    from kicad_placement.model import Track, Via
+    rng = np.random.default_rng(3)
+    pads = [Pad(n, net, x, 0, 0.9, 0.95, 0, "roundrect", "smd", ("F.Cu",), rratio=0.25)
+            for n, net, x in (("1", "+3V3", -0.8), ("2", "GND", 0.8))]
+    c9 = Footprint("C9", "100n", "C_0603", 0, 0, 0, "F", pads, box(-1.5, -0.75, 1.5, 0.75)).move_to(0, 0, 30)
+    nets = ["+3V3", "GND", "SIG"]
+    vias = [Via(float(x), float(y), 0.6, nets[k], loose=bool(k % 2))
+            for x, y, k in zip(*rng.uniform(-4, 4, (2, 14)), rng.integers(0, 3, 14))]
+    tracks = [Track(*map(float, rng.uniform(-4, 4, 4)), float(w), layer, nets[k])
+              for w, k, layer in zip(rng.uniform(0.15, 0.3, 8), rng.integers(0, 3, 8), ["F.Cu"] * 7 + ["B.Cu"])]
+    board = Board("x", "", [], box(-6, -6, 6, 6), vias=vias, tracks=tracks)
+    X, Y = (a.ravel() for a in np.meshgrid(np.arange(-4, 4, 0.13), np.arange(-4, 4, 0.13)))
+    got = BoardCopper(board).free_at(c9, "C9", X, Y)
+    copper = [(Point(v.x, v.y).buffer(v.diameter / 2, quad_segs=QUAD_VIA), 0.0, v.net, True) for v in vias] + \
+        [(t.line(), t.width / 2, t.net, False) for t in tracks if t.layer == "F.Cu"]
+    want = np.ones(len(X), dtype=bool)
+    for p in c9.pads:
+        moved = np.array([affinity.translate(p.polygon(), x, y) for x, y in zip(X, Y)])
+        for g, half, net, via in copper:
+            d = shapely.distance(g, moved) - half
+            if net == p.net:
+                want &= ~(d <= 0) if via else True                  # its net: a via if it touches it; a track, never
+            else:
+                want &= ~(d < max(board.clearance(net), board.clearance(p.net)) - TOL_MM)
+    assert np.array_equal(got, want), np.flatnonzero(got != want)
+    assert want.any() and (~want).any()

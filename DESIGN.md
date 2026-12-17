@@ -154,8 +154,8 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
 - Measured by turning whole boards 45° and placing all their passives again, which should come out as well as upright.
   PRUEBA_INA upright scores 42.3. Turned, it scored 628.4 with only the 90° steps (2 parts without a site, mean
   decoupling route 0.94 → 2.39 mm, signal length +53 %), and now 43.6 (route 0.96 mm, signal +3 %). BY1515: 59.1
-  upright, 60.9 turned. Placing takes about 1.5 times longer on a board turned entirely (BY1515 from scratch: 25 → 38
-  s); a board with one turned chip pays only around it.
+  upright, 60.9 turned. Placing takes about 1.4 times longer on a board turned entirely, outline included (from
+  scratch, BY1515: 22 → 30 s; PRUEBA_INA: 32 → 45 s); a board with one turned chip pays only around it.
 
 ## Placement (`place`)
 
@@ -332,11 +332,17 @@ Measured with cProfile before each change, and results checked identical afterwa
   window is a slice of it.
 - Wavefront limited to its box; the fast filter uses `argpartition` and integer keys on a global grid.
 - Parts turned off the 90° steps: the pairs whose boxes touch are measured with separating axes in numpy (two convex
-  shapes do not overlap if their projections on the normal of some side do not), each piece first against the
-  candidate's box. With shapely, pair by pair, BY1515 turned 45° took 199 s to place, 168 of them there; now 38.
+  shapes do not overlap if their projections on the normal of some side do not), all at once. First along the normals
+  of the part being placed (a capacitor has two, and they leave almost only the pairs that do clash); then, as sure
+  without more, the pairs whose inner circles overlap; the rest along the normals of the obstacle. A site is out at its
+  first clash. Each part keeps its convex pieces, and the pads of a header on the other side are looked for by their
+  left sides instead of trying all 38. With shapely, pair by pair, BY1515 turned 45° took 199 s to place, 168 of them
+  there; obstacle by obstacle, 35 s; now 30 (22 upright). Checked against the separating axes pair by pair and against
+  shapely in `tests/test_place.py`.
 - Foreign copper: a tree of enlarged boxes (one query per part), then a bounded distance in numpy between each pad's box
   and its "cross" (the box without corners), with vias and straight tracks as segments; shapely only between the two
-  bounds and for arcs.
+  bounds and for arcs. A pad turned off the 90° steps is measured in its own axes: along the board's, its box was twice
+  its size and it had no cross, and on PRUEBA_INA turned 45° shapely measured 1.1 million pairs instead of 74,000.
 
 BY1515: full placement ~30 s, orientation ~7 s. A board with 145 passives: ~3 min for a full placement. (0.1.0a1, CLI
 times including reading the board.)
