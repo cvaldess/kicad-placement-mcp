@@ -39,7 +39,7 @@ from .local_routing import Raster
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
                      gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
                      fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone,
-                     mark_not_decoupling, assign_decoupling)
+                     mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -288,6 +288,19 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             continue
         for k in keys:
             claimed.setdefault(k, set()).add(ref)
+    # M5: the smallest bulk capacitors of a rail with RF chokes, one per choke, claim the chokes if the rail has one for
+    #     each choke and each source (4ch-RF-FE: the 1 µF at L3 and L4, the three 10 µF at the regulator)
+    for net in {_decoupling_of(h, nets0, assigned) for h in pend.values()} - {None}:
+        if not (feeds := rf_feeds(net, nets0)):
+            continue
+        bulk = sorted({c.ref: c for c, _ in nets0[net] if _is_capacitor(c) and is_bulk(c)}.values(),
+                      key=lambda c: (_farads(c.value), c.ref))
+        sources = [x for x in decoupling_pads(board, bulk[0], net, nets0)[0] if x not in feeds] if bulk else []
+        if len(bulk) >= len(sources) + len(feeds):
+            for c in bulk[:len(feeds)]:
+                if c.ref in pend and c.ref not in assigned and c.ref not in staying:
+                    for hh, q in feeds:
+                        claimed.setdefault((hh.ref, q.number), set()).add(c.ref)
 
     # 1) greedy; what finds no room is retried at the end, with everything else already placed
     for _ in range(2):
@@ -566,12 +579,14 @@ def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, ru
         ts = [x[3] for x in _constraints_of(r, rules) if x[0] == "near" and x[2].split(":")[0] in anchors]
         return min(ts) if ts else None
 
-    tied = sorted((r for r in pend if r not in waits and tolerance(r) is not None),
+    chokes = [r for r in pend if rf_choke(pend[r], nets) is not None]     # M5: before the capacitors that go to them
+    tied = sorted((r for r in pend if r not in chokes and r not in waits and tolerance(r) is not None),
                   key=lambda r: (tolerance(r), _farads(pend[r].value), r))
-    dec = sorted((r for r, h in pend.items() if r not in tied and r not in waits and _decoupling_of(h, nets, assigned)
+    dec = sorted((r for r, h in pend.items() if r not in tied and r not in chokes and r not in waits
+                  and _decoupling_of(h, nets, assigned)
                   and (r in assigned or decoupling_pads(board, h, _decoupling_of(h, nets, assigned), nets)[1])),
                  key=lambda r: (_farads(pend[r].value), r))
-    order = tied + dec
+    order = chokes + tied + dec
     rest = [r for r in pend if r not in order]
     placed_refs = anchors | set(order)
     placed_nets = {p.net for h in placed for p in h.pads if p.net}
@@ -690,7 +705,9 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
     hs = board.by_ref()
     ics = [hs[k[0]] for k, _ in pins if k[0] in hs]
     tied = [hs[r[2].split(":")[0]] for r in restr if r[0] == "near" and r[2].split(":")[0] in hs]
-    rel = {g: h.move_to(0.0, 0.0, g) for g in rotations(board, h, nets, ics, tied)}
+    rels = [rotations(board, h, nets, ics, tied)]
+    if (plain := rotations(board, h, nets, ics, tied, line=False)) != rels[0]:
+        rels.append(plain)              # M6: along its RF line first; if it does not fit there, like any other part
     # all radii at once (fine close by, coarse far away): room close by does not hide a better site farther away
     parts = [_candidates(centres, radius) for radius in RADII]
     for r in restr:                     # next to what a "near" demands, a fine grid: the gap is usually tight
@@ -698,8 +715,8 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
             other = _other_geom(board, r[2])
             if other is not None:
                 parts.append(_fine_grid(other.bounds, margin=r[3] + 3.0, step=FINE_STEP))
-    all_cand = _dedup(np.concatenate(parts))
-    for cand in (all_cand,):
+    cand = _dedup(np.concatenate(parts))
+    for rel in ({g: h.move_to(0.0, 0.0, g) for g in r} for r in rels):
         rows = []
         for g, hr in rel.items():
             rows.append(_filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board, restr, reserve))
@@ -810,8 +827,21 @@ def _target_pins(board, nets, h, net, assigned, served,
     thick, hs = is_bulk(h), board.by_ref()
     served = served & {tuple(v.split(":", 1)) for r, v in assigned.items() if r in hs and is_bulk(hs[r]) == thick}
     if claimed and thick:
-        served = served | {k for k, refs in claimed.items() if refs - {h.ref}}
+        served = served | {k for k, refs in claimed.items() if refs - {h.ref} and h.ref not in refs}
     free = [(hh, p) for hh, p in akin if (hh.ref, p.number) not in served]
+    feeds = [(hh, p) for hh, p in pins if rf_choke(hh, nets) is not None]
+    if thick and claimed:           # M5: the RF chokes it claims (see `place`), while one of them has no bulk one
+        free = [(hh, p) for hh, p in feeds if h.ref in claimed.get((hh.ref, p.number), ())
+                and (hh.ref, p.number) not in served] or free
+    if not thick and not free and feeds:
+        # M5: with every consumer served, a small one goes on the ladder of the least loaded choke (68 pF, 1.2 nF…),
+        # not to the regulator (4ch-RF-FE: C39, 1.2 nF, went 55 mm away to U1:3)
+        load = {(hh.ref, p.number): 0 for hh, p in feeds}
+        for r, v in assigned.items():
+            k = tuple(v.split(":", 1))
+            if k in load and r in hs and not is_bulk(hs[r]):
+                load[k] += 1
+        free = [(hh, p) for hh, p in feeds if load[(hh.ref, p.number)] == min(load.values())]
     if not free:
         free = [(hh, p) for hh, p in pins if (hh.ref, p.number) not in served]
     # F38: on its own side first. On the other side it can sit right under the pin, and the via is not counted
@@ -835,8 +865,13 @@ def _stretches_fb(nets, before: Footprint, after: Footprint) -> bool:
 
 def _destinations(nets, h, power_net) -> dict[str, list[tuple[float, tuple[float, float]]]]:
     out = {}
+    rf = rf_choke(h, nets)
     for p in h.pads:
         if not p.net or is_ground(p.net) or p.net == power_net:
+            continue
+        if rf is not None:          # M5: the choke next to the pin it feeds; the rail (its far regulator) does not pull
+            if p.number != rf[2].number:
+                out[p.number] = [(WEIGHT["fb"], (rf[1].x, rf[1].y))]
             continue
         fb = fb_pin(p.net, nets)
         if fb is not None and fb[0].ref != h.ref:                     # F8: to its FB pin, with a high weight

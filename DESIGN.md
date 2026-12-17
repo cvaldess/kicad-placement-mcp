@@ -1,11 +1,12 @@
 # Design of kicad-placement-mcp
 
 How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F40 (and
-improvements M1–M4) in the order they were found; each one is pinned by a test in
-[tests/test_field_failures.py](tests/test_field_failures.py) or in private tests on the boards where it appeared.
+improvements M1–M6) in the order they were found; each one is pinned by a test in
+[tests/test_field_failures.py](tests/test_field_failures.py) (M5 and M6 in [tests/test_rf.py](tests/test_rf.py)) or
+in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
-cases come from private boards and are described without them, except F37–F40, found placing the passives of
-[4ch-RF-FE](https://github.com/JohnnyGOX17/4ch-RF-FE), a public RF board (MIT) not included here.
+cases come from private boards and are described without them, except F37–F40, M5 and M6, found placing the
+passives of [4ch-RF-FE](https://github.com/JohnnyGOX17/4ch-RF-FE), a public RF board (MIT) not included here.
 
 ## Goal
 
@@ -141,6 +142,14 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
   chip is on +3V3 too. `orient` also tries the quarter turns of the part's own rotation. On a board where every part
   is at 0, 90, 180 or 270°, these are the usual four rotations, and nothing changes: the 9 comparison boards come out
   identical, in the same time.
+- **RF series parts lie along their line** (M6, `orient.along`). A capacitor below 1 nF or an inductor below 1 µH,
+  with neither pad on a supply or ground, that joins one pin on each side is part of an RF line. Shunts to ground or
+  to a supply, such as a bias-tee choke, do not count. It only tries the two rotations along the line between those
+  pins: on the axis if the line is within 20° of it, otherwise on the diagonal. If it does not fit, it tries the
+  usual ones. `orient` lays it on its line even when that gains no route length. On 4ch-RF-FE the designer laid 56 of
+  the 64 series capacitors on the line rounded to 45°. The other 8, on lines at 112°, are at 135° like their mirror
+  pair at 67°. The 20° threshold explains all 64 (the lines at 16° stay on the axis), but it is fitted to that one
+  designer. The tool now gives all 64 the designer's rotation, and `orient` proposes no change to them.
 - Measured by turning whole boards 45° and placing all their passives again, which should come out as well as upright.
   PRUEBA_INA upright scores 42.3. Turned, it scored 628.4 with only the 90° steps (2 parts without a site, mean
   decoupling route 0.94 → 2.39 mm, signal length +53 %), and now 43.6 (route 0.96 mm, signal +3 %). BY1515: 59.1
@@ -151,7 +160,8 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
 
 Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 
-1. **Order**: decoupling first, smallest value first; then parts tied to an anchor by a rule, strictest tolerance first;
+1. **Order**: the chokes of RF stages first (M5); then decoupling, smallest value first; then parts tied to an anchor
+   by a rule, strictest tolerance first;
    then the rest, each time the one with most connections to what is already placed. A capacitor that a `decoupling`
    rule ties to a pin of a part placed in the same run (the output of a filter resistor or an inductor) waits for that
    part. If the part finds no site, the capacitor has none either, and says why (F35).
@@ -167,6 +177,15 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    A capacitor that does not move already counts as the decoupling of its pin (F37). Among the pins left, a pin on
    the capacitor's own side comes first: on the other side it could sit right under the pin, and the via it needs is
    not counted (F38).
+   **RF chokes** (M5): an inductor below 1 µH from a supply to the pin of one IC is the choke of an RF stage (a
+   bias-tee), not a buck's: a buck's inductor is µH, its output goes back to its IC (VOS or FB), and a bootstrap
+   capacitor joins its switch node to the IC. The choke goes next to the pin it feeds, and the rail does not pull it
+   (its regulator may be 50 mm away). Its supply pad is a target, like a consumer's pin. Once every consumer has its
+   small capacitor, the next small ones go on the ladder of the least loaded choke rather than to the regulator. The
+   smallest bulk capacitors of the rail, one per choke, go to the chokes if the rail has one for each choke and each
+   source. On 4ch-RF-FE this gives what its designer did: 68 pF, 1.2 nF and 1 µF 1.4–2.5 mm from the cold end of each
+   43 nH choke (theirs: 1.7–3.2 mm), and the three 10 µF at the regulator. Before, the ladders went 41–58 mm away to
+   the regulator, the only IC pin on the rail, and the amplifier was taken for a buck.
    A capacitor that a `near` ties to something that is not an IC (another capacitor, a diode, a resistor, a
    connector) is not decoupling: the `near` rules, unless a `decoupling` rule ties it to a pin (F34).
 3. **Owner from the schematic** (F19, bulk capacitors only): the part of its sheet, with a pin on the net, drawn nearest
@@ -308,10 +327,15 @@ times including reading the board.)
 - Input RC filters have no criterion of their own, only the `decoupling` rule. An automatic one ("to the only IC pin
   that receives the net") would take crystal capacitors next to the microcontroller instead of the crystal.
 - One side; anchors are not placed; flipping through IPC is untested.
+- RF, after M5 and M6: no criterion keeps the choke's stub short or the line around a DC block straight; the tool
+  leaves the choke's pad 0.9–1.6 mm from the line, where the designer of 4ch-RF-FE has 1.1–1.5 mm. Repeated channels
+  are not placed alike: 18 of its 54 RF parts come out the same in the four channels, the rest 0.4 mm apart (median)
+  and up to 6.6 mm. M6 sees a line only when the parts at both ends are placed.
 
 ## Out of scope (for now)
 
-Placing anchors (annealing, several candidates with their score); double-sided placement; RF.
+Placing anchors (annealing, several candidates with their score); double-sided placement; RF beyond M5 and M6:
+matching networks of bare chips, antenna keepouts, ground via fences.
 
 ## Field failures
 

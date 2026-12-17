@@ -414,7 +414,7 @@ def switched_outputs(net: str, nets) -> list[tuple[Footprint, Pad]]:
     buck's SW). That is where its output capacitors go, even though it is not an IC pin."""
     out = []
     for hh, p in nets.get(net, []):
-        if _is_inductor(hh):
+        if _is_inductor(hh) and rf_choke(hh, nets) is None:
             other = hh.pads[1] if hh.pads[0] is p else hh.pads[0]
             if other.net != net and _switch_node(other.net, nets):
                 out.append((hh, p))
@@ -429,11 +429,84 @@ def is_switcher(h: Footprint, nets) -> bool:
     for p in h.pads:
         if _switch_node(p.net, nets):
             for hh, q in nets.get(p.net, []):
-                if _is_inductor(hh):
+                if _is_inductor(hh) and rf_choke(hh, nets) is None:
                     other = hh.pads[1] if hh.pads[0] is q else hh.pads[0]
                     if other.net and _is_power_net(other.net, nets):
                         return True
     return False
+
+
+# ------------------------------------------------------------------ the RF choke (M5)
+
+RF_CHOKE_MAX = 1e-6        # H: below this, an inductor from a supply to an RF line is a choke; a buck's is µH
+
+
+def henries(v: str) -> float | None:
+    """An inductor's value in henries: "43nH", "47n", "0.047 µH", "3R3" or "R047" (µH, as printed on inductors).
+    None if it is not a value (a part number)."""
+    s = v.strip().replace(",", ".").replace("µ", "u").replace("μ", "u")
+    if m := re.fullmatch(r"(\d*)R(\d*)(\s*uH?)?", s):
+        return float(f"{m.group(1) or 0}.{m.group(2) or 0}") * 1e-6 if (m.group(1) or m.group(2)) else None
+    m = re.match(r"(\d*\.?\d+)\s*([pnum])H?\b", s)
+    return float(m.group(1)) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3}[m.group(2)] if m else None
+
+
+def rf_choke(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
+    """An RF choke (M5, the bias-tee of an RF amplifier): an inductor below RF_CHOKE_MAX from a supply to the pin of
+    one IC. → (the IC, its pin, the choke's supply pad). 4ch-RF-FE: L3 (43 nH) feeds U11:3, the output of an ADL5611,
+    from +5V_CH0. Not a buck: its inductor is µH, its output goes back to its IC (VOS or FB), and a capacitor goes
+    from the switch node to another pin of the IC (bootstrap). Only by what is there: while placing, the DC block of
+    the line may not be placed yet."""
+    if not _is_inductor(h) or (v := henries(h.value)) is None or v >= RF_CHOKE_MAX:
+        return None
+    a, b = h.pads
+    for line, cold in ((a, b), (b, a)):
+        if not (cold.net and _is_power_net(cold.net, nets)) or not line.net or is_ground(line.net) \
+                or _is_power_net(line.net, nets):
+            continue
+        members = nets.get(line.net, [])
+        ics = [(hh, q) for hh, q in members if len(hh.pads) >= 3 and not is_connector(hh) and not is_resistor_array(hh)]
+        if len(ics) != 1:
+            continue
+        ic = ics[0][0]
+        own = {q.net for q in ic.pads if q.net}
+        if cold.net in own or any(_is_capacitor(c) and ({x.net for x in c.pads} - {line.net}) & own
+                                  for c, _ in members):
+            continue
+        return ic, ics[0][1], cold
+    return None
+
+
+RF_SERIES_C_MAX = 1e-9     # F: below this, a capacitor in series on a line is an RF part (a DC block, a matching one)
+
+
+def rf_series_ends(h: Footprint, nets) -> tuple[tuple[Footprint, Pad], tuple[Footprint, Pad]] | None:
+    """M6: the two pins an RF series part joins, in the order of its pads: a capacitor below 1 nF or an inductor below
+    RF_CHOKE_MAX, neither pad on a supply or ground, and on each side one pin of another part besides shunts (passives
+    to ground or to a supply: the choke of a bias-tee). 4ch-RF-FE: C51 (330 pF) between T1:6 and J4:2."""
+    if len(h.pads) != 2:
+        return None
+    if _is_capacitor(h):
+        if farads(h.value) >= RF_SERIES_C_MAX:
+            return None
+    elif not _is_inductor(h) or (v := henries(h.value)) is None or v >= RF_CHOKE_MAX:
+        return None
+    ends = []
+    for p in h.pads:
+        if not p.net or is_ground(p.net) or _is_power_net(p.net, nets):
+            return None
+        through = [(hh, q) for hh, q in nets.get(p.net, []) if hh.ref != h.ref and not (
+            is_passive(hh) and any(x.net and (is_ground(x.net) or _is_power_net(x.net, nets)) for x in hh.pads))]
+        if len(through) != 1:
+            return None
+        ends.append(through[0])
+    return ends[0], ends[1]
+
+
+def rf_feeds(net: str, nets) -> list[tuple[Footprint, Pad]]:
+    """The supply pads of the RF chokes on `net`: where an RF stage draws its current, a place for its capacitors
+    (M5)."""
+    return [(hh, p) for hh, p in nets.get(net, []) if (r := rf_choke(hh, nets)) is not None and r[2] is p]
 
 
 def schematic_owner(board: Board, h: Footprint, net: str, nets, placed_at: str | None = None) -> tuple[str | None, str]:
@@ -480,7 +553,7 @@ def _schematic_distances(board: Board, h: Footprint, net: str, nets) -> dict[str
     own = [mine[p.number] for p in h.pads if p.net == net and p.number in mine]
     if not own:
         return {}
-    outputs = {id(p) for _, p in switched_outputs(net, nets)}
+    outputs = {id(p) for _, p in switched_outputs(net, nets) + rf_feeds(net, nets)}
     dist: dict[str, float] = {}
     for hh, p in nets.get(net, []):
         if hh is h or hh.sheet != h.sheet or hh.sheet_file != h.sheet_file or hh.ref.startswith("TP"):
@@ -506,7 +579,7 @@ def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tu
     if (r := reset_pin(net, nets)) is not None:         # F22: the reset one, to the pin that receives it
         return ([r], [r]) if r[0] is not h else ([], [])
     thick = is_bulk(h)
-    every = _power_pins(net, nets, h)
+    every = _power_pins(net, nets, h) + rf_feeds(net, nets)          # M5: the choke of an RF stage, a consumer
     if thick:
         every = every + switched_outputs(net, nets)
     if not every:       # without an IC or buck on the net it is not decoupling: a normal passive, even if the schematic
@@ -518,7 +591,8 @@ def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tu
         if owner:
             theirs = [x for x in every if x[0].ref == owner] or [(hh, p) for hh, p in nets.get(net, []) if hh.ref == owner]
             return theirs, theirs
-    source = {id(p) for hh, p in every if _is_inductor(hh) or is_source(hh) or is_switcher(hh, nets)}
+    source = {id(p) for hh, p in every if (_is_inductor(hh) and rf_choke(hh, nets) is None) or is_source(hh)
+              or is_switcher(hh, nets)}
     akin = [x for x in every if (id(x[1]) in source) == thick]
     return akin or every, every
 
@@ -569,7 +643,7 @@ def decoupling_pins(net: str, nets, own: Footprint | None) -> list[tuple[Footpri
     r = reset_pin(net, nets)
     if r is not None:
         return [r] if r[0] is not own else []
-    return _power_pins(net, nets, own)
+    return _power_pins(net, nets, own) + rf_feeds(net, nets)
 
 
 def decoupling_warnings(board: Board, rules: dict | None) -> list[str]:

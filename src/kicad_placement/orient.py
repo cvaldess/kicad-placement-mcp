@@ -21,7 +21,7 @@ from .local_routing import MARGIN, Raster, Window, gap, length, blocks
 from .verify import (EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
                      mark_not_decoupling,
                      is_connector, is_source, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
-                     decoupling_net)
+                     decoupling_net, rf_choke, rf_series_ends)
 from .copper import AREA_MIN, BoardCopper
 
 ANGLES = (0, 90, 180, 270)      # in the board's frame; see `rotations`
@@ -82,11 +82,38 @@ def served(nets: dict, h: Footprint, ics=()) -> list[Footprint]:
     return signal or power
 
 
-def rotations(board: Board, h: Footprint, nets: dict, ics=(), also=(), own: float | None = None) -> tuple[float, ...]:
+STRAIGHT = 20.0            # °: an RF line closer than this to the axes is laid on the axis, farther on the diagonal
+
+
+def along(h: Footprint, nets: dict) -> tuple[float, ...]:
+    """M6: the two rotations of an RF series part along the line between the two pins it joins (`rf_series_ends`),
+    on the axis if the line is within STRAIGHT of it, otherwise on the diagonal; () if it is not one. 4ch-RF-FE: 56 of
+    the 64 series capacitors lie on the line rounded to 45°; the other 8, on lines at 112°, at 135° like their mirror
+    pair at 67°: with 20°, all 64 (the lines at 16° stay on the axis)."""
+    ends = rf_series_ends(h, nets)
+    if ends is None:
+        return ()
+    (_, a), (_, b) = ends
+    t = math.degrees(math.atan2(b.y - a.y, b.x - a.x)) % 180
+    d = t % 90
+    want = round(t / 90) * 90 % 180 if min(d, 90 - d) <= STRAIGHT else (45.0 if t < 90 else 135.0)
+    for g in (0, 45, 90, 135):
+        z = h.move_to(0.0, 0.0, g)
+        axis = math.degrees(math.atan2(z.pads[1].y - z.pads[0].y, z.pads[1].x - z.pads[0].x)) % 180
+        if abs((axis - want + 90) % 180 - 90) < 1e-6:
+            return (g, g + 180)
+    return ()
+
+
+def rotations(board: Board, h: Footprint, nets: dict, ics=(), also=(), own: float | None = None,
+              line: bool = True) -> tuple[float, ...]:
     """The rotations to try for `h`: the four quarter turns of the frame of each part it serves (`served`), of the
     parts in `also` (those a "near" ties it to) and of `own` (its current rotation, in `orient`). On a board where every
     part is at 0, 90, 180 or 270°, always ANGLES. Next to an IC turned 45°, 45, 135, 225 and 315; serving parts in two
-    frames, the eight. Serving none, the board's frame."""
+    frames, the eight. Serving none, the board's frame. M6: an RF series part, only along its line (`along`), unless
+    `line` is False."""
+    if line and (on := along(h, nets)):
+        return on
     if own is None or not frame(own):
         if not any(frame(f.angle) for f in board.footprints):
             return ANGLES
@@ -129,7 +156,10 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
             sides = _sides(h)                        # what each neighbour takes on my sides (THT: on the other, its pads)
             neighbours = [g for o in current.footprints if o.ref != ref and o.ref in bodies
                           for c, g in o.occupancy() if c in sides]
-            best, cm, dm = h, c0, d0
+            # M6: an RF series part off its line takes the best rotation along it that fits, even if it gains nothing
+            on = along(h, nets)
+            off = bool(on) and all(abs(((g - h.angle) + 180) % 360 - 180) >= 0.1 for g in on)
+            best, cm, dm = h, (math.inf if off else c0), d0
             for g in rotations(current, h, nets, [o.ic for o in objs if o.ic is not None], own=h.angle):
                 if abs(((g - h.angle) + 180) % 360 - 180) < 0.1:
                     continue
@@ -238,6 +268,11 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
                     if math.dist((p.x, p.y), (h.x, h.y)) <= REACH:
                         objs.append(Target(pv.number, p, WEIGHT["rail"], f"rail {hh.ref}"))
                 return objs, f"decoupling of {ic.ref}:{pin.number}{warning}"
+    if (rf := rf_choke(h, nets)) is not None:       # M5: next to the pin it feeds; the rail does not pull
+        ic, pin, cold = rf
+        line = next(p for p in h.pads if p.number != cold.number)
+        return [Target(line.number, pin, WEIGHT["fb"], f"RF {ic.ref}:{pin.number}")], \
+            f"next to the RF pin {ic.ref}:{pin.number}"
     objs, fbs, gates = [], [], []
     for p in h.pads:
         if not p.net or is_ground(p.net):
@@ -260,7 +295,12 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
         objs.append(Target(p.number, q, weight, f"{p.net.rsplit('/', 1)[-1]} → {hh.ref}"))
     if fbs:
         return objs, f"next to the FB pin {', '.join(fbs)}"
-    return objs, (f"next to the control pin {', '.join(gates)}" if gates else "pads towards their net")
+    if gates:
+        return objs, f"next to the control pin {', '.join(gates)}"
+    if (ends := rf_series_ends(h, nets)) is not None:
+        (ha, a), (hb, b) = ends
+        return objs, f"on the RF line {ha.ref}:{a.number}–{hb.ref}:{b.number}"
+    return objs, "pads towards their net"
 
 
 # ------------------------------------------------------------------ evaluating a rotation
