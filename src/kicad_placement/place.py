@@ -52,6 +52,7 @@ EXIT_MM = 1.0              # stretch in front of the tip of each pin that must n
 EXIT_PENALTY = 3.0         # cost per foreign pin exit stepped on
 CONSTRAINT_PENALTY = 100.0  # cost per mm a "near" is exceeded: the design rules rule over lengths
 FEW_PIECES = 8             # `_real_hits`: an obstacle in up to this many pieces has them all tried at once
+TOUCH_MM = 1e-4            # quick filter: overlapping by less than this is touching (boxes and separating axes)
 
 
 @dataclass
@@ -1061,9 +1062,10 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
         ob = b[use]
         real = np.ones(len(use), dtype=bool) if tilted or not _fills_box(body, hr._boxes) else obst.not_boxes[use]
 
-        def hits(i, o):                                      # candidates `i` × obstacles `o`: their boxes overlap
-            return ((bx0[i, None] < o[None, :, 2]) & (bx1[i, None] > o[None, :, 0]) &
-                    (by0[i, None] < o[None, :, 3]) & (by1[i, None] > o[None, :, 1]))
+        def hits(i, o):          # candidates `i` × obstacles `o`: their boxes overlap by TOUCH_MM or more (courtyards
+            e = TOUCH_MM         # that just touch overlapped by 1e-14 mm in floating point, and were thrown out)
+            return ((bx0[i, None] < o[None, :, 2] - e) & (bx1[i, None] > o[None, :, 0] + e) &
+                    (by0[i, None] < o[None, :, 3] - e) & (by1[i, None] > o[None, :, 1] + e))
         if not real.all():                                   # the box is the shape: the box is enough
             ok &= ~hits(slice(None), ob[~real]).any(axis=1)
         if real.any():                                       # the rest by their shapes, where the boxes left a site
@@ -1359,7 +1361,7 @@ def _piece(g) -> _Piece:
     return _Piece(v, n, g.bounds, lo, hi, c, float(np.min(np.minimum(t - lo, hi - t))))
 
 
-def _overlap_sat(a: _Piece, b: _Piece, tx: np.ndarray, ty: np.ndarray, eps: float = 1e-4) -> np.ndarray:
+def _overlap_sat(a: _Piece, b: _Piece, tx: np.ndarray, ty: np.ndarray, eps: float = TOUCH_MM) -> np.ndarray:
     """Whether convex piece `a`, moved by each (tx, ty), overlaps convex piece `b`. Touching, or overlapping by less
     than `eps` mm, is not overlapping (as `_clashes_with`, which lets 1e-3 mm² through)."""
     axes = np.concatenate([a.n, b.n])
@@ -1370,7 +1372,7 @@ def _overlap_sat(a: _Piece, b: _Piece, tx: np.ndarray, ty: np.ndarray, eps: floa
 
 
 def _sat_pairs(a: _Piece, pieces: list[_Piece], k: np.ndarray, tx: np.ndarray, ty: np.ndarray, row: np.ndarray,
-               rows: int, eps: float = 1e-4) -> np.ndarray:
+               rows: int, eps: float = TOUCH_MM) -> np.ndarray:
     """`_overlap_sat` of `a`, moved by each (tx, ty), against `pieces[k]`, all at once; a pair whose candidate (`row`,
     of `rows`) already clashes elsewhere may come out False without being measured. First along the normals of `a`
     (a capacitor has two: they leave almost only the pairs that do clash); then, sure without more, those whose circles

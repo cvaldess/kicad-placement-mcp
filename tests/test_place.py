@@ -239,6 +239,28 @@ def test_quick_filter_upright_says_what_the_separating_axes_say():
     assert obst.not_boxes[use].any() and not obst.not_boxes[use].all()   # boxes, and bodies that are not
 
 
+def test_quick_filter_lets_courtyards_touch():
+    """Two courtyards that just touch fit (KiCad's DRC and the exact check agree), but the boxes of the quick filter
+    compared strictly, and in floating point they overlapped by 1e-14 mm at some coordinates: 7 parts of a designer's
+    boards sat where the filter threw them out (two 0805 side by side). Overlapping by less than TOUCH_MM is touching,
+    as with the separating axes. A 0402 against another one at many places: always in; 0.01 mm closer, out."""
+    import numpy as np
+    from kicad_placement.place import _Obstacles, _clashes_with, _filter
+    c1 = _board().by_ref()["C1"]
+    hr = c1.move_to(0.0, 0.0, 0.0)
+    x0, _, x1, _ = hr.body().bounds
+    strict = 0
+    for x in np.round(np.arange(0.05, 15, 0.05), 2):
+        other = c1.move_to(float(x), 5.0, 0.0)
+        obst = _Obstacles([other], set())
+        X = float(x) + (x1 - x0)
+        strict += X + x0 < other.body().bounds[2]                # their boxes overlap, by floating point
+        assert _clashes_with(c1.move_to(X, 5.0, 0.0), obst) is None
+        assert _filter(c1, hr, 0.0, np.array([[X, 5.0]]), obst, None, [], {}, None) is not None, x
+        assert _filter(c1, hr, 0.0, np.array([[X - 0.01, 5.0]]), obst, None, [], {}, None) is None, x
+    assert strict > 0
+
+
 @pytest.mark.parametrize("angle", [0.0, 30.0])
 def test_quick_filter_measures_a_concave_body_by_its_pieces(angle):
     """A concave body was measured by its convex hull, which covers its notches, where a designer puts parts: of the

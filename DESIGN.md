@@ -217,17 +217,19 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    is cut in convex pieces (its constrained Delaunay triangles, merged while they stay convex: 4 or 5 for a SOT-23): its
    convex hull covers its notches, and designers put parts there (a capacitor in the step of an MSOP-8, 0.34 mm deep;
    resistors in that of an RJ45). Of the parts that fit in 48 boards of the author, the boxes threw 107 out of where
-   they had been put; the hulls, 47; the pieces, 25 (courtyards that just touch, which the boxes throw out by 1e-14 mm²;
-   contacts that only the exact check forgives; big through-hole parts over parts on the other side). Against the edge,
-   a barrier or a keepout area, a part turned off the 90° steps is measured with its box along its own axes, and against
-   an `outside` zone with its convex hull: with its box, it lost the site between an IC turned 45° and a diagonal just
-   beyond it (an antenna keepout, a chamfer). A `zone` is a rectangle, where the box is exact at any angle. A tie in
-   cost goes to the candidate generated first (a stable sort, on the cost rounded to 1e-9), so the result is the same on
-   every machine: before 0.1.0a7, ties fell in an order that depended on the CPU, as numpy sorts with AVX-512 where
-   there is one, and the same run scored 41.0, 41.5 or 41.8. Nor does the result depend on where, or with what rotation,
-   the parts lay before placing (F36). A part's pose is computed from its local coordinates rounded to 1 nm, KiCad's
-   unit, so it depends only on where it goes. The local routes use a global grid, whose cells do not move with the
-   extent of the board.
+   they had been put; the hulls, 47; the pieces, 25; and 18 with a margin on the boxes: overlapping by less than 1e-4 mm
+   is touching, as with the separating axes (courtyards that just touch, side by side, overlapped by 1e-14 mm in
+   floating point at some coordinates). The rest are contacts that only the exact check forgives (pads of the same net,
+   0.0009 mm²) and big through-hole parts over parts on the other side, which the filter measures by their whole body.
+   Against the edge, a barrier or a keepout area, a part turned off the 90° steps is measured with its box along its own
+   axes, and against an `outside` zone with its convex hull: with its box, it lost the site between an IC turned 45° and
+   a diagonal just beyond it (an antenna keepout, a chamfer). A `zone` is a rectangle, where the box is exact at any
+   angle. A tie in cost goes to the candidate generated first (a stable sort, on the cost rounded to 1e-9), so the
+   result is the same on every machine: before 0.1.0a7, ties fell in an order that depended on the CPU, as numpy sorts
+   with AVX-512 where there is one, and the same run scored 41.0, 41.5 or 41.8. Nor does the result depend on where, or
+   with what rotation, the parts lay before placing (F36). A part's pose is computed from its local coordinates rounded
+   to 1 nm, KiCad's unit, so it depends only on where it goes. The local routes use a global grid, whose cells do not
+   move with the extent of the board.
 5. **Improvement**: each part is lifted and placed again with all the others in place (fixes chains the greedy pass
    leaves wrong). Then an orientation pass, and blocked decoupling is measured again and re-placed (F21). Two
    capacitors of the same pin, one blocking the other with no other site, are placed again the other way round (F33).
