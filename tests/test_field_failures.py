@@ -1,4 +1,4 @@
-"""Failures seen while using the tool on real projects (F1–F36, M1–M4; see DESIGN.md), pinned down as tests.
+"""Failures seen while using the tool on real projects (F1–F40, M1–M4; see DESIGN.md), pinned down as tests.
 
 This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
 private boards are kept outside the repository.
@@ -1000,3 +1000,82 @@ def test_f36_the_proposal_does_not_depend_on_how_the_parts_lie():
     piles[1].footprints = [h.move_to(h.x, h.y, 0.0) if is_movable(h, {}) else h for h in piles[1].footprints]
     proposals = [{c.ref: (c.x, c.y, c.angle, c.reason) for c in place(p)[1]} for p in piles]
     assert len(proposals[0]) == 61 and proposals[0] == proposals[1]
+
+
+# ------------------------------------------------------------------ F37-F40
+# Found placing the passives of the 4ch-RF-FE board (MIT, KiCad 5.1, not in this repository) around its fixed ICs.
+
+def _qfn(ref, x, side="F", kind="power_in", second=True):
+    """IC at (x, 20): +3V3 on the left (pin 1) and, if `second`, on top (3); GND on the right (2); a signal
+    below (4)."""
+    def p(n, net, dx, dy, w, h, t=kind):
+        return Pad(n, net, x + dx, 20 + dy, w, h, 0.0, "rect", "smd", (f"{side}.Cu",), pin_type=t)
+    return Footprint(ref, "IC", "QFN", x, 20, 0.0, side,
+                     [p("1", "+3V3", -1.4, 0, 1.0, 0.4), p("2", "GND", 1.4, 0, 1.0, 0.4),
+                      p("3", "+3V3" if second else "N" + ref, 0, -1.4, 0.4, 1.0),
+                      p("4", "S" + ref, 0, 1.4, 0.4, 1.0, "output" if kind else "")], box(x - 2.2, 17.8, x + 2.2, 22.2))
+
+
+def _two_pads(ref, x, y, nets=("+3V3", "GND"), side="F", angle=0.0):
+    def p(n, net, dx):
+        return Pad(n, net, x + dx, y, 0.5, 0.5, 0.0, "rect", "smd", (f"{side}.Cu",), pin_type="passive")
+    h = Footprint(ref, "100n" if ref[0] == "C" else "1k", "", x, y, 0.0, side,
+                  [p("1", nets[0], -0.5), p("2", nets[1], 0.5)], box(x - 1.0, y - 0.4, x + 1.0, y + 0.4))
+    return h.move_to(x, y, angle)
+
+
+def test_f37_a_capacitor_that_does_not_move_already_decouples_its_pin():
+    """F37: with only the passives of one channel movable, the capacitors left where they are did not count as the
+    decoupling of their pin, and C38 went to a pin of another channel, 120 mm away, which had its own 2.4 mm away.
+    Here C1 stays 3 mm from U1:1 and leaves the best site free; R1, above U1:3, makes that pin's sites worse: C2 went to
+    U1:1 and left U1:3 without any."""
+    from kicad_placement.place import place
+    b = Board("x", "", [_qfn("U1", 20), _two_pads("C1", 15.5, 20, angle=180.0), _two_pads("C2", 37, 35),
+                        _two_pads("R1", 20, 16.8, nets=("A", "B"))], box(0, 0, 40, 40))
+    _, placed, no_room = place(b, movable={"C2"}, improvements=1)
+    assert no_room == [] and [(c.ref, c.reason) for c in placed] == [("C2", "decoupling of U1:3")]
+
+
+@pytest.mark.parametrize("x_top, x_bottom", [(12, 28), (28, 12)])
+def test_f38_a_capacitor_decouples_an_ic_on_its_own_side_first(x_top, x_bottom):
+    """F38: with an IC on each side, each capacitor went to the one on the other side, where it can sit right under the
+    pin (the via is not counted): C38 and C44 of 4ch-RF-FE, on top, to the IC underneath, and theirs left without."""
+    from kicad_placement.place import place
+    b = Board("x", "", [_qfn("U1", x_top, second=False), _qfn("U2", x_bottom, side="B", second=False),
+                        _two_pads("C1", 18, 35), _two_pads("C2", 22, 35, side="B")], box(0, 0, 40, 40))
+    _, placed, no_room = place(b, improvements=1)
+    assert no_room == [] and {c.ref: c.reason for c in placed} == {"C1": "decoupling of U1:1",
+                                                                   "C2": "decoupling of U2:1"}
+
+
+def test_f39_a_resistor_array_is_not_an_ic_to_decouple():
+    """F39: without pin types (a KiCad 5 board), the pull-ups of a resistor array on +3V3 counted as IC pins: two
+    capacitors went to RN1 and U1:1 was left without any (4ch-RF-FE: six, to RN1-RN5). `measure` counted them too."""
+    from kicad_placement.place import place
+    from kicad_placement.verify import assign_decoupling
+    rn = Footprint("RN1", "4x10k", "Resistor_SMD:R_Array_Convex_4x0402", 30, 12, 0.0, "F",
+                   [Pad(str(i + 1), f"P{i}", 29.25 + 0.5 * i, 11.4, 0.3, 0.5, 0.0, "rect", "smd", ("F.Cu",))
+                    for i in range(4)] +
+                   [Pad(str(8 - i), "+3V3", 29.25 + 0.5 * i, 12.6, 0.3, 0.5, 0.0, "rect", "smd", ("F.Cu",))
+                    for i in range(4)], box(28.8, 10.9, 31.2, 13.1))
+    b = Board("x", "", [_qfn("U1", 20, kind=""), rn, _two_pads("C1", 33, 35), _two_pads("C2", 36, 35),
+                        _two_pads("C3", 36, 30)], box(0, 0, 40, 40))
+    done, placed, no_room = place(b, improvements=1)
+    pins = {c.reason.split(" ")[2] for c in placed}
+    assert no_room == [] and pins == {"U1:1", "U1:3"}
+    assert all(v.startswith("U1:") for v in assign_decoupling(done).values())
+
+
+@missing_ina
+def test_f40_the_cli_writes_into_a_file_on_windows():
+    """F40: with its output going to a file on Windows, the CLI wrote in cp1252, which has no Δ or →: `place` and
+    `orient` stopped at the first line ("error: 'charmap' codec can't encode", exit 2). Now it writes UTF-8."""
+    import os
+    import subprocess
+    import sys
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+    env.pop("PYTHONUTF8", None)
+    r = subprocess.run([sys.executable, "-c", "import sys; from kicad_placement.cli import main; sys.exit(main())",
+                        "orient", str(INA), "--only", "R31"], capture_output=True, env=env, timeout=120)
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    assert "R31" in r.stdout.decode("utf-8") and "→" in r.stdout.decode("utf-8")

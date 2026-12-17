@@ -46,6 +46,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--save-as", help="save a copy after applying (for headless KiCad: kicad-cli api-server)")
     p.add_argument("--json", help="the whole report as JSON")
     a = ap.parse_args(argv)
+    for out in (sys.stdout, sys.stderr):     # F40: redirected on Windows it was cp1252, which has no Δ or →
+        if (out.encoding or "").lower().replace("-", "") != "utf8" and hasattr(out, "reconfigure"):
+            out.reconfigure(encoding="utf-8")
     try:
         return _run(a)
     except (ValueError, OSError) as e:     # a refusal or a wrong file: the message, not a Python traceback (F29)

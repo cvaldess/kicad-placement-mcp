@@ -544,7 +544,8 @@ def reset_pins(net: str, nets) -> list[tuple[Footprint, Pad]]:
     If several pins have a reset name, only those."""
     if not net or is_ground(net) or _is_power_net(net, nets):
         return []
-    ics = [(hh, q) for hh, q in nets.get(net, []) if len(hh.pads) >= 3 and not is_connector(hh)]
+    ics = [(hh, q) for hh, q in nets.get(net, []) if len(hh.pads) >= 3 and not is_connector(hh)
+           and not is_resistor_array(hh)]
     if not (_reset_name(net) or any(_reset_name(q.function) for _, q in ics)):
         return []
     receivers = [(hh, q) for hh, q in ics if q.pin_type not in DRIVERS]
@@ -669,6 +670,13 @@ def is_connector(h: Footprint) -> bool:
     return h.ref[:1] == "J" or h.ref[:2] in ("CN", "TP")
 
 
+def is_resistor_array(h: Footprint) -> bool:
+    """A resistor network (RN1…, or an R_Array/R_Pack footprint of KiCad's library): passive, even with 8 pads (F39:
+    without pin types, as in a KiCad 5 board, its pull-ups on +3V3 took two capacitors from the ICs)."""
+    return ((h.ref[:2] == "RN" and h.ref[2:3].isdigit())
+            or h.library.rsplit(":", 1)[-1].startswith(("R_Array", "R_Pack")))
+
+
 def is_source(h: Footprint) -> bool:
     """Regulator or converter: it has a power_out pin, or (without pin types) it touches two or more power nets."""
     if any(p.pin_type == "power_out" for p in h.pads):
@@ -690,7 +698,8 @@ def is_enable(p: Pad) -> bool:
 def _power_pins(net: str, nets, own: Footprint) -> list[tuple[Footprint, Pad]]:
     """IC pins (not connectors) of a power net: power_in/power_out, or all those of a source but its enable (F33)."""
     cand = [(h, p) for h, p in nets.get(net, [])
-            if h is not own and len(h.pads) >= 3 and not is_connector(h) and not is_enable(p)]
+            if h is not own and len(h.pads) >= 3 and not is_connector(h) and not is_resistor_array(h)
+            and not is_enable(p)]
     pw = [(h, p) for h, p in cand if p.pin_type in ("power_in", "power_out") or is_source(h)]
     return pw or cand
 

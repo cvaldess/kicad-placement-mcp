@@ -39,7 +39,7 @@ from .local_routing import Raster
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
                      gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
                      fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone,
-                     mark_not_decoupling)
+                     mark_not_decoupling, assign_decoupling)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -119,6 +119,13 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
     raster = Raster(board, exclude=movable, edge=EDGE_MM)   # copper of what is already placed (+ usable area without the edge)
     interior = board.outline.buffer(-EDGE_MM) if board.outline is not None else None
     served: set[tuple[str, str]] = set()
+    # F37: what does not move already decouples its pin, measured without what moves (4ch-RF-FE with only the passives
+    # of channel 0 movable: C38 went to a pin of channel 2, 120 mm away, which had its own capacitor 2.4 mm away)
+    for ref, pin in assign_decoupling(replace(board, footprints=placed),
+                                      {r: v for r, v in assigned.items() if r not in pend}).items():
+        if ref not in pend:
+            served.add(tuple(pin.split(":", 1)))
+            assigned.setdefault(ref, pin)
     done: dict[str, Placed] = {}
     barriers = barriers_of(board, rules, reserve=True)      # new sites: no planes yet, with the reserve (F23)
     still_barriers = barriers_of(board, rules)              # what is already there, like `measure`
@@ -807,7 +814,11 @@ def _target_pins(board, nets, h, net, assigned, served,
     free = [(hh, p) for hh, p in akin if (hh.ref, p.number) not in served]
     if not free:
         free = [(hh, p) for hh, p in pins if (hh.ref, p.number) not in served]
-    return [((hh.ref, p.number), _tip(p, hh)) for hh, p in (free or akin)]
+    # F38: on its own side first. On the other side it can sit right under the pin, and the via is not counted
+    # (4ch-RF-FE: C38 and C44, on top, went to the IC underneath and left theirs without a capacitor)
+    pool = free or akin
+    mine = [(hh, p) for hh, p in pool if _sides(h) & _sides(hh)]
+    return [((hh.ref, p.number), _tip(p, hh)) for hh, p in (mine or pool)]
 
 
 def _stretches_fb(nets, before: Footprint, after: Footprint) -> bool:

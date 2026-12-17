@@ -1,10 +1,11 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F36 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F40 (and
 improvements M1–M4) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) or in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
-cases come from private boards and are described without them.
+cases come from private boards and are described without them, except F37–F40, found placing the passives of
+[4ch-RF-FE](https://github.com/JohnnyGOX17/4ch-RF-FE), a public RF board (MIT) not included here.
 
 ## Goal
 
@@ -156,12 +157,16 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    part. If the part finds no site, the capacitor has none either, and says why (F35).
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
-   all pins of a source (a regulator, or a converter without pin types that touches two power nets). An enable pin
+   all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
+   network (RN, or an R_Array/R_Pack footprint) is not an IC, even with 8 pads (F39). An enable pin
    (EN, ON, SHDN, CE…) tied to the supply is not one, unless the schematic types it as power: it takes no capacitor
    (F33). Large capacitors (≥ 1 µF) prefer regulators and converters. A buck converter is recognised by a pin to an
    inductor whose other pad is a supply; the inductor's output pad is a target for bulk capacitors (F19). The rules
    can fix any assignment. While placing, each capacitor goes to a pin without one of its kind (bulk or small), and a
    bulk one with a doubtful owner leaves the pins another capacitor is bound to, by a rule or by its owner (F33).
+   A capacitor that does not move already counts as the decoupling of its pin (F37). Among the pins left, a pin on
+   the capacitor's own side comes first: on the other side it could sit right under the pin, and the via it needs is
+   not counted (F38).
    A capacitor that a `near` ties to something that is not an IC (another capacitor, a diode, a resistor, a
    connector) is not decoupling: the `near` rules, unless a `decoupling` rule ties it to a pin (F34).
 3. **Owner from the schematic** (F19, bulk capacitors only): the part of its sheet, with a pin on the net, drawn nearest
@@ -348,3 +353,7 @@ Placing anchors (annealing, several candidates with their score); double-sided p
 | F34 | a capacitor with a `near` to another passive also taken for the decoupling of the nearest pin: it searched only within 5 mm of that pin and broke the `near` | a `near` to something that is not an IC makes it not decoupling, unless a `decoupling` rule says otherwise |
 | F35 | a capacitor tied by a `decoupling` rule to a resistor's pin was placed before the resistor, without its pin: it broke the `near` of another capacitor to that pin, and the rule of the large one went unused without a word | a capacitor tied to a pin of a part placed in the same run waits for that part |
 | F36 | the proposal depended on how the parts lay before placing: from the same pile at 0° or with the rotations of the finished board, 21 parts of PRUEBA_INA ended up a few millimetres apart, with the same score | a pose depends only on where it goes; the route grid is global |
+| F37 | with only some parts movable, a capacitor left where it was did not count as the decoupling of its pin: a capacitor of one channel went to a pin of another channel, 120 mm away, which already had its own | what does not move decouples its pin before anything is placed |
+| F38 | with ICs on both sides, each capacitor went to the IC on the other side, where it could sit right under the pin | a pin on the capacitor's own side first |
+| F39 | without pin types (a KiCad 5 board), the pull-ups of a resistor network counted as IC pins and took capacitors from the ICs | a resistor network is not an IC |
+| F40 | with its output going to a file on Windows, the CLI wrote in cp1252, which has no Δ or →, and stopped at the first line | the CLI writes UTF-8 |
