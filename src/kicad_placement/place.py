@@ -5,8 +5,9 @@ then the rest, always the one with the most connections to what is already place
 For each part:
   1) quick filter in numpy: grid of positions × 4 rotations (those of the part it serves: `orient.rotations`); out goes
      what overlaps (courtyard box ∪ pads; with the real shapes where a part is turned off the 90° steps, since its box
-     is much larger than itself), what does not fit inside the edge and what steps on the exit of a pin of another net
-     ("pin access"); cost = weighted distances;
+     is much larger than itself), what does not fit inside the edge or breaks a rule, a barrier or a keepout area (for
+     a part turned off the 90° steps, with its own shape too: `_filter`) and what steps on the exit of a pin of
+     another net ("pin access"); cost = weighted distances;
   2) the best candidates are measured with local routing (the same "eyes" as the orientation) and the lowest cost wins;
   3) exact overlap check with polygons before taking it as placed.
 The rules rule: "zone" and "outside" (rectangles or courtyards), "near" (penalises) and "barrier" (isolated domains: see
@@ -869,7 +870,15 @@ def _dedup(c: np.ndarray) -> np.ndarray:
 
 
 def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, restr=(), reserve=False):
-    x0, y0, x1, y1 = hr.body().bounds
+    """Candidates `cand` of `h` turned `g` (`hr`, at the origin) that pass the quick checks, with their quick cost. A
+    part turned off the 90° steps fills about half of its box: against the edge, a barrier or a keepout area it is
+    measured with its box along its own axes (`_own_box`), and against an "outside" zone with its convex hull, or it
+    would lose the sites next to a rounded corner or a diagonal side (an antenna keepout, a chamfer). Upright, its box
+    is its shape. A "zone" is a rectangle: a shape fits in it when its box does, whatever the angle."""
+    body = hr.body()
+    x0, y0, x1, y1 = body.bounds
+    tilted = bool(frame(g))
+    copper = None                                            # copper of its pads, when needed
     X, Y = cand[:, 0], cand[:, 1]
     bx0, by0, bx1, by1 = X + x0, Y + y0, X + x1, Y + y1
     ok = np.ones(len(X), dtype=bool)
@@ -888,24 +897,41 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
             hit = _real_hits(hit, real, hr, X, Y, obst, use, ok)
         ok &= ~hit.any(axis=1)
     if raster is not None and raster.edge is not None and ok.any():        # edge (F9): pads with the raster...
-        cx0, cy0, cx1, cy1 = shapely.union_all([p.polygon() for p in hr.pads if p.copper]).bounds
-        ok &= raster.inside(X + cx0, Y + cy0, X + cx1, Y + cy1)
+        copper = _copper(hr)
+        if tilted:
+            ok &= raster.inside_points(X, Y, _samples(copper, g))
+        else:
+            cx0, cy0, cx1, cy1 = copper.bounds
+            ok &= raster.inside(X + cx0, Y + cy0, X + cx1, Y + cy1)
         if board is not None and board.outline is not None and hr.courtyard is not None and ok.any():
             qx0, qy0, qx1, qy1 = hr.courtyard.bounds                      # ...and the courtyard inside the board
             shapely.prepare(board.outline)
             i = np.flatnonzero(ok)
-            ok[i] = shapely.contains(board.outline, shapely.box(X[i] + qx0, Y[i] + qy0, X[i] + qx1, Y[i] + qy1))
+            shapes = _at(hr.courtyard, g, X[i], Y[i]) if tilted else \
+                shapely.box(X[i] + qx0, Y[i] + qy0, X[i] + qx1, Y[i] + qy1)
+            ok[i] = shapely.contains(board.outline, shapes)
     for r in restr:                                          # zone = obligation; outside = prohibition
         if r[0] == "zone":
             zx0, zy0, zx1, zy1 = r[1]
             ok &= (bx0 >= zx0) & (by0 >= zy0) & (bx1 <= zx1) & (by1 <= zy1)
         elif r[0] == "outside" and board is not None:
-            zx0, zy0, zx1, zy1 = outside_zone(board, r[1]).bounds            # box of the zone (exact at the end)
-            ok &= ~((bx0 < zx1) & (bx1 > zx0) & (by0 < zy1) & (by1 > zy0))
+            zone = outside_zone(board, r[1])
+            if not tilted:
+                zx0, zy0, zx1, zy1 = zone.bounds                             # box of the zone (exact at the end)
+                ok &= ~((bx0 < zx1) & (bx1 > zx0) & (by0 < zy1) & (by1 > zy0))
+            elif ok.any():                                   # its hull against the convex pieces of the zone
+                i = np.flatnonzero(ok)
+                mine, hit = _piece(body), np.zeros(len(i), dtype=bool)
+                for p in getattr(zone, "geoms", [zone]):
+                    hit |= _overlap_sat(mine, _piece(p), X[i], Y[i])
+                ok[i] = ~hit
         elif r[0] == "forbidden" and ok.any():               # barrier: box of the pads (exact at the end)
-            px0, py0, px1, py1 = shapely.union_all([p.polygon() for p in hr.pads if p.copper]).bounds
+            copper = copper if copper is not None else _copper(hr)
+            px0, py0, px1, py1 = copper.bounds
             i = np.flatnonzero(ok)
-            ok[i] = ~shapely.intersects(r[1], shapely.box(X[i] + px0, Y[i] + py0, X[i] + px1, Y[i] + py1))
+            shapes = _at(copper, g, X[i], Y[i]) if tilted else \
+                shapely.box(X[i] + px0, Y[i] + py0, X[i] + px1, Y[i] + py1)
+            ok[i] = ~shapely.intersects(r[1], shapes)
         elif r[0] == "centers" and ok.any():                 # barrier with planes: pad centres (F23, exact)
             i = np.flatnonzero(ok)
             ok[i] = free_centers(r[1], hr, X[i], Y[i])
@@ -915,8 +941,9 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
                 if not len(i):
                     break
                 gx0, gy0, gx1, gy1 = geo.bounds
-                boxes = shapely.box(X[i] + gx0, Y[i] + gy0, X[i] + gx1, Y[i] + gy1)
-                ok[i] = shapely.area(shapely.intersection(r[1].polygon, boxes)) <= AREA_MIN_MM2
+                shapes = _at(geo, g, X[i], Y[i]) if tilted else \
+                    shapely.box(X[i] + gx0, Y[i] + gy0, X[i] + gx1, Y[i] + gy1)
+                ok[i] = shapely.area(shapely.intersection(r[1].polygon, shapes)) <= AREA_MIN_MM2
         elif r[0] == "via" and ok.any():                     # vias and tracks: the pads against foreign copper
             i = np.flatnonzero(ok)
             ok[i] = r[1].free_at(hr, h.ref, X[i], Y[i])
@@ -980,6 +1007,32 @@ def _real_hits(hit: np.ndarray, real: np.ndarray, hr: Footprint, X, Y, obst: _Ob
                 clash[k[m]] = _overlap_sat(mine, piece, tx[m], ty[m])
     hit[ii, jj] = clash
     return hit
+
+
+def _copper(h: Footprint):
+    return shapely.union_all([p.polygon() for p in h.pads if p.copper])
+
+
+def _own_box(g, angle: float):
+    """The box of `g` (of a part at the origin, turned `angle` the KiCad way) along the part's own axes: around all of
+    it, like its box along the board's axes, but for a part turned off the 90° steps about half its size (and its
+    courtyard, if that is a rectangle). Four corners: as cheap to check as the box."""
+    from shapely import affinity
+    x0, y0, x1, y1 = affinity.rotate(g, angle, origin=(0, 0)).bounds
+    return affinity.rotate(shapely.box(x0, y0, x1, y1), -angle, origin=(0, 0))
+
+
+def _at(g, angle: float, X: np.ndarray, Y: np.ndarray) -> np.ndarray:
+    """`_own_box` of `g` moved to each (X, Y): shapely polygons, built at once."""
+    v = np.asarray(_own_box(g, angle).exterior.coords)
+    return shapely.polygons(v[None, :, :] + np.column_stack([X, Y])[:, None, :])
+
+
+def _samples(g, angle: float) -> np.ndarray:
+    """Points of `g` (of a part at the origin) that the edge raster checks: the corners of its `_own_box`, the midpoints
+    of its sides and its centre (the 9 points of `Raster.inside`, along the part's axes)."""
+    v = np.asarray(_own_box(g, angle).exterior.coords)[:-1]
+    return np.vstack([v, (v + np.roll(v, -1, axis=0)) / 2, v.mean(axis=0)])
 
 
 def _piece(g) -> tuple[np.ndarray, np.ndarray, tuple]:

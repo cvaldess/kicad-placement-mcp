@@ -173,7 +173,10 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    Stepping on another pin's exit (1 mm in front of its tip) and missing a `near` are penalised (100 per mm: rules beat
    lengths). The best 10 are measured with the local route. The overlap test compares boxes, but the box of a part
    turned 45° is twice its area, and its empty corners are just where the capacitors of its sides go: where either part
-   is turned off the 90° steps, the pairs whose boxes touch are measured with the real shapes. A tie in cost goes to the
+   is turned off the 90° steps, the pairs whose boxes touch are measured with the real shapes. Against the edge, a
+   barrier or a keepout area, such a part is measured with its box along its own axes, and against an `outside` zone
+   with its convex hull: with its box, it lost the site between an IC turned 45° and a diagonal just beyond it (an
+   antenna keepout, a chamfer). A `zone` is a rectangle, where the box is exact at any angle. A tie in cost goes to the
    candidate generated first (a stable sort, on the cost rounded to 1e-9), so the result is the same on every machine:
    before 0.1.0a7, ties fell in an order that depended on the CPU, as numpy sorts with AVX-512 where there is one, and
    the same run scored 41.0, 41.5 or 41.8. Nor does the result depend on where, or with what rotation, the parts lay
@@ -300,8 +303,6 @@ times including reading the board.)
 - Input RC filters have no criterion of their own, only the `decoupling` rule. An automatic one ("to the only IC pin
   that receives the net") would take crystal capacitors next to the microcontroller instead of the crystal.
 - One side; anchors are not placed; flipping through IPC is untested.
-- A passive turned off the 90° steps is still measured with its box against the board edge, keepout areas, zones and
-  barriers, which is larger than the part: it may lose a valid site next to them.
 
 ## Out of scope (for now)
 

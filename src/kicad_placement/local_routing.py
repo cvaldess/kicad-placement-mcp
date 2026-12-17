@@ -100,9 +100,18 @@ class Raster:
 
     def inside(self, x0, y0, x1, y1) -> np.ndarray:
         """Per box (arrays): are the corners, side midpoints and centre inside the area `edge` away from the border?"""
-        ok = np.ones(len(x0), dtype=bool)
         xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
-        for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1), (xm, y0), (xm, y1), (x0, ym), (x1, ym), (xm, ym)):
+        return self._all_inside(((x0, y0), (x1, y0), (x0, y1), (x1, y1), (xm, y0), (xm, y1), (x0, ym), (x1, ym),
+                                 (xm, ym)), len(x0))
+
+    def inside_points(self, X, Y, pts) -> np.ndarray:
+        """Per position (X, Y) of a part: are its points `pts` (relative to it) inside that area? For a part turned off
+        the 90° steps, whose box is much larger than itself (`place._samples`)."""
+        return self._all_inside(((X + dx, Y + dy) for dx, dy in pts), len(X))
+
+    def _all_inside(self, points, n: int) -> np.ndarray:
+        ok = np.ones(n, dtype=bool)
+        for x, y in points:
             i = np.floor(x / STEP).astype(int) - self.kx
             j = np.floor(y / STEP).astype(int) - self.ky
             out = (i < 0) | (j < 0) | (i >= self.nx) | (j >= self.ny)

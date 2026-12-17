@@ -1,4 +1,5 @@
 """Placer with synthetic cases: an IC with two +3V3 pins, two capacitors and a resistor."""
+import pytest
 from shapely.geometry import box
 
 from kicad_placement.model import Footprint, Pad, Board
@@ -69,3 +70,61 @@ def test_ic_turned_45_degrees():
     r = verify(done).summary()
     assert r["overlaps"] == 0 and r["decoupling_blocked"] == 0
     assert r["decoupling_route_mean"] < 0.8
+
+
+@pytest.mark.parametrize("beyond", ["keepout", "edge"])
+def test_ic_turned_45_degrees_next_to_a_diagonal(beyond):
+    """An RF chip turned 45° with a diagonal parallel to the side of its pin 3, just beyond its courtyard: an antenna
+    keepout 1.1 mm away, or the board edge (a chamfer) 1.4 mm away, room for a 0402 lined up with that side, with its
+    copper 0.5 mm from the edge. The quick filter measured the turned capacitor with its box, which reaches 1.4 mm from
+    its centre along the diagonal instead of 0.4, and threw away every site on that side."""
+    import math
+    from dataclasses import replace
+    from shapely.geometry import Polygon
+    from kicad_placement.model import Keepout, frame
+    b = _board()
+    u1 = b.by_ref()["U1"].move_to(20, 20, -45)
+    p3 = next(p for p in u1.pads if p.number == "3")
+    nx, ny = (p3.x - 20) / math.hypot(p3.x - 20, p3.y - 20), (p3.y - 20) / math.hypot(p3.x - 20, p3.y - 20)
+    d, far = (3.3 if beyond == "keepout" else 3.6), 30.0      # the courtyard side is 2.2 mm from the centre
+    corners = [(d, far), (d, -far), (far, -far), (far, far)]
+    area = Polygon([(20 + nx * a - ny * t, 20 + ny * a + nx * t) for a, t in corners]).intersection(b.outline)
+    assert not any(h.body(0).intersects(area) for h in b.footprints if h.ref in ("J1", "R1"))
+    b = replace(b, footprints=[u1 if h.ref == "U1" else h for h in b.footprints])
+    if beyond == "keepout":
+        b = replace(b, keepouts=[Keepout("ANTENNA", ("F.Cu",), area, frozenset({"footprints"}))])
+    else:
+        b = replace(b, outline=b.outline.difference(area))
+    done, placed, no_room = place(b, improvements=1)
+    assert no_room == []
+    r = verify(done).summary()
+    assert r["in_keepout"] == 0 and r["edge"] == 0 and r["overlaps"] == 0 and r["decoupling_blocked"] == 0
+    # in the gap: pad to pin at least 1.2 mm (0.8 of the chip's courtyard beyond the pin, 0.4 of the capacitor's);
+    # with the boxes it went beyond the corner (keepout: 2.67 mm away)
+    (c,) = [c for c in placed if "U1:3" in c.reason]
+    h = done.by_ref()[c.ref]
+    pad = next(p for p in h.pads if p.net == "+3V3")
+    assert frame(h.angle) == 45.0 and math.dist((pad.x, pad.y), (p3.x, p3.y)) < 1.5, (h.angle, pad, p3)
+
+
+def test_quick_filter_measures_a_turned_part_by_its_shape():
+    """The edge and keepouts, above; here the corner of an "outside" rectangle pointing at a 0402 turned 45°, and a
+    barrier strip parallel to its long side, both 0.2–0.3 mm clear of it: the quick filter keeps the site. With its box,
+    which reaches 1.4 mm from its centre along the diagonal instead of 0.4, it overlapped both. Moved 0.57 mm towards
+    them, it does overlap, and the filter has to say so."""
+    import numpy as np
+    from shapely.geometry import Polygon
+    from kicad_placement.place import _Obstacles, _filter
+    b = _board()
+    c1 = b.by_ref()["C1"]
+    hr = c1.move_to(0.0, 0.0, 45)
+    p1 = next(p for p in hr.pads if p.number == "1")
+    assert p1.x < 0 < p1.y                                       # its long axis along (1, -1), the short one (1, 1)
+    u = lambda s, t: ((s + t) / 2 ** 0.5, (s - t) / 2 ** 0.5)  # s along its short axis, t along its long one
+    strip = Polygon([u(0.6, -5), u(0.6, 5), u(1.6, 5), u(1.6, -5)])
+    cases = {"outside": ("outside", {"type": "outside", "rect": [0.5, 0.5, 5.5, 5.5]}), "barrier": ("forbidden", strip)}
+    for name, r in cases.items():
+        def at(x, y):
+            return _filter(c1, hr, 45.0, np.array([[x, y]]), _Obstacles([], set()), None, [], {}, None, b, [r])
+        assert at(0.0, 0.0) is not None, name
+        assert at(0.4, 0.4) is None, name
