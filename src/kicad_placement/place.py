@@ -4,10 +4,10 @@ Order: decoupling first (each capacitor to a power pin that does not have its ow
 then the rest, always the one with the most connections to what is already placed.
 For each part:
   1) quick filter in numpy: grid of positions × 4 rotations (those of the part it serves: `orient.rotations`); out goes
-     what overlaps (courtyard box ∪ pads; with the convex hulls where a box is not the shape: a part turned off the 90°
-     steps, a round test point, a stepped SOT-23, the pins of a header on the other side), what does not fit inside the
-     edge or breaks a rule, a barrier or a keepout area (for a part turned off the 90° steps, with its own shape too:
-     `_filter`) and what steps on the exit of a pin of another net ("pin access"); cost = weighted distances;
+     what overlaps (courtyard box ∪ pads; with the shapes, in convex pieces, where a box is not the shape: a part turned
+     off the 90° steps, a round test point, a stepped SOT-23, the pins of a header on the other side), what does not fit
+     inside the edge or breaks a rule, a barrier or a keepout area (for a part turned off the 90° steps, with its own
+     shape too: `_filter`) and what steps on the exit of a pin of another net ("pin access"); cost = weighted distances;
   2) the best candidates are measured with local routing (the same "eyes" as the orientation) and the lowest cost wins;
   3) exact overlap check with polygons before taking it as placed.
 The rules rule: "zone" and "outside" (rectangles or courtyards), "near" (penalises) and "barrier" (isolated domains: see
@@ -51,6 +51,7 @@ TOP_K = 10                 # candidates that go on to local routing
 EXIT_MM = 1.0              # stretch in front of the tip of each pin that must not be stepped on
 EXIT_PENALTY = 3.0         # cost per foreign pin exit stepped on
 CONSTRAINT_PENALTY = 100.0  # cost per mm a "near" is exceeded: the design rules rule over lengths
+FEW_PIECES = 8             # `_real_hits`: an obstacle in up to this many pieces has them all tried at once
 
 
 @dataclass
@@ -784,15 +785,9 @@ class _Obstacles:
         return self._not_box
 
     def pieces(self, i: int) -> list:
-        """Convex pieces of body `i` for `_real_hits`: the `_piece` of its convex hull, or of each of its parts if it
-        has several (the through-hole pads of a part on the other side, F2), from left to right. Kept in the part, with
-        its body: `place` builds the obstacles anew for each part it places, and making them again took 2.5 s of a
-        board turned 45° (PRUEBA_INA)."""
-        g, cache = self.bodies[i], self.footprints[i]._boxes
-        key = ("pieces", id(g))                    # its body lives in the same cache: the id cannot be reused
-        if key not in cache:
-            cache[key] = sorted((_piece(p) for p in getattr(g, "geoms", [g]) if not p.is_empty), key=lambda p: p.box[0])
-        return cache[key]
+        """Convex pieces of body `i` for `_real_hits` (`_pieces`). Kept in the part, with its body: `place` builds the
+        obstacles anew for each part it places, and making them again took 2.5 s of a board turned 45° (PRUEBA_INA)."""
+        return _pieces(self.bodies[i], self.footprints[i]._boxes)
 
 
 # ------------------------------------------------------------------ placing one part
@@ -1163,13 +1158,13 @@ def _real_hits(hit: np.ndarray, hr: Footprint, X, Y, obst: _Obstacles, use: list
     candidate × obstacle). A part turned 45° fills half of its box: its corners are empty, and they are just where the
     decoupling capacitors of its sides go (with the boxes, they ended up beyond the corners of the box, 1.6 mm from
     their pins instead of 0.65). With separating axes, in numpy: two convex shapes do not overlap if, along the normal
-    of a side of one of them, their projections do not overlap. A body (courtyard ∪ pads) is measured by its convex
-    hull, which never takes more than its box; each through-hole pad on the other side, on its own (F2). Upright, the
-    same with every body that does not fill its box (`_fills_box`): a round test point, the stepped courtyard of a
-    SOT-23, the pads of a header on the other side. With shapely, pair by pair, a board turned 45° took 12 times longer
-    to place (BY1515: 168 of 199 s); obstacle by obstacle, still 70% longer than upright (PRUEBA_INA: 56 s instead of
-    33). Now all pairs at once (`_sat_pairs`), and a candidate is out at its first clash: half of the pairs of a dense
-    board clash, and most of them are sure without measuring every side of the obstacle."""
+    of a side of one of them, their projections do not overlap. A body (courtyard ∪ pads) is measured in convex pieces
+    (`_pieces`): whole if it is convex, cut where it has notches; each through-hole pad on the other side, on its own
+    (F2). Upright, the same with every body that does not fill its box (`_fills_box`): a round test point, the stepped
+    courtyard of a SOT-23, the pads of a header on the other side. With shapely, pair by pair, a board turned 45° took
+    12 times longer to place (BY1515: 168 of 199 s); obstacle by obstacle, still 70% longer than upright (PRUEBA_INA: 56
+    s instead of 33). Now all pairs at once (`_sat_pairs`), and a candidate is out at its first clash: half of the pairs
+    of a dense board clash, and most of them are sure without measuring every side of the obstacle."""
     blocked = np.zeros(len(X), dtype=bool)
     rows = np.flatnonzero(ok)
     pi, jj = np.nonzero(hit[rows])
@@ -1188,13 +1183,22 @@ def _real_hits(hit: np.ndarray, hr: Footprint, X, Y, obst: _Obstacles, use: list
         return blocked
     count = np.array([len(ps) for ps in lists])
     first = np.cumsum(count) - count
-    # each pair with its piece (k): with an obstacle in one piece, that piece (its box is the obstacle's: `hit`); in
-    # several, those whose box it overlaps, looked for among the left sides within reach (`pieces` sorts them by it):
-    # trying them all, the 38 pads of a header multiplied its pairs by 38, and 1 in 80 was near
+    # each pair with its piece (k): with an obstacle in one piece, that piece (its box is the obstacle's: `hit`); in a
+    # few (a concave body cut), each of them, all obstacles at once; in more, those within reach, looked for by their
+    # left sides (`pieces` sorts them by it): trying them all, the 38 pads of a header multiplied its pairs by 38, and
+    # 1 in 80 was near. Either way, only the pieces whose box it overlaps
     one = count[at] == 1
     ks, rs = [first[at[one]]], [ii[one]]
     box = np.array([p.box for p in flat])
-    for o in np.flatnonzero(count > 1):
+    few = (count[at] > 1) & (count[at] <= FEW_PIECES)
+    n = count[at[few]]
+    q = np.repeat(ii[few], n)
+    km = np.repeat(first[at[few]] - (np.cumsum(n) - n), n) + np.arange(n.sum())
+    tx, ty = X[q], Y[q]
+    near = (tx + bx0 < box[km, 2]) & (tx + bx1 > box[km, 0]) & (ty + by0 < box[km, 3]) & (ty + by1 > box[km, 1])
+    ks.append(km[near])
+    rs.append(q[near])
+    for o in np.flatnonzero(count > FEW_PIECES):
         t = ii[at == o]
         f, c = first[o], count[o]
         x0 = box[f:f + c, 0]
@@ -1207,8 +1211,12 @@ def _real_hits(hit: np.ndarray, hr: Footprint, X, Y, obst: _Obstacles, use: list
         ks.append(km[near])
         rs.append(q[near])
     k, row = np.concatenate(ks), np.concatenate(rs)
-    if len(row):
-        blocked[row[_sat_pairs(_piece(body.convex_hull), flat, k, X[row], Y[row], row, len(X))]] = True
+    for a in _pieces(body, hr._boxes):                       # a concave part, piece by piece, until each site clashes
+        s = ~blocked[row]
+        k, row = k[s], row[s]
+        if not len(row):
+            break
+        blocked[row[_sat_pairs(a, flat, k, X[row], Y[row], row, len(X))]] = True
     return blocked
 
 
@@ -1239,17 +1247,85 @@ def _samples(g, angle: float) -> np.ndarray:
 
 
 def _fills_box(g, cache: dict, eps: float = 1e-4) -> bool:
-    """Whether `g` takes up its whole box: each corner of the box within `eps` of its convex hull, so the separating
-    axes would say what the box says. Round (a test point), with steps (the courtyard of a SOT-23, an MSOP, a CP_Elec)
-    or in pieces (the pads of a header on the other side), it does not, and the box kept parts out of where the
-    designer puts them: a capacitor beside a test point, in the corner of a SOT-23. Kept in `cache` (the `_boxes` of
-    its part, where `g` lives: its id cannot be reused)."""
+    """Whether `g` takes up its whole box, so the separating axes would say what the box says: convex, in one piece
+    (`_pieces`), and each corner of the box within `eps` of it. Round (a test point), with steps (the courtyard of a
+    SOT-23, an MSOP, a CP_Elec) or in pieces (the pads of a header on the other side), it does not, and the box kept
+    parts out of where the designer puts them: a capacitor beside a test point, in the corner of a SOT-23. Kept in
+    `cache` (the `_boxes` of its part, where `g` lives: its id cannot be reused)."""
     key = ("fills_box", id(g))
     if key not in cache:
         x0, y0, x1, y1 = g.bounds
         corners = shapely.points([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
-        cache[key] = bool(shapely.distance(g.convex_hull, corners).max() <= eps)
+        cache[key] = len(_pieces(g, cache)) == 1 and bool(shapely.distance(g.convex_hull, corners).max() <= eps)
     return cache[key]
+
+
+def _pieces(g, cache: dict, eps: float = 1e-4) -> list:
+    """Convex pieces of `g` for the separating axes, from left to right: each of its parts (the through-hole pads of a
+    part on the other side, F2), whole if it is convex (no vertex more than `eps` inside its hull), else cut
+    (`_convex_parts`). Measured by its convex hull, a concave body covered its notches, where the designer puts parts:
+    a capacitor in the step of the courtyard of an MSOP-8 (0.34 mm), of a SOT-23-6, of a CP_Elec, a resistor in that of
+    an RJ45. A SOT-23 is cut in 4 or 5 pieces; a QFN with its pads beyond its courtyard, in up to 25. Kept in
+    `cache`."""
+    key = ("pieces", id(g))
+    if key not in cache:
+        out = []
+        for p in getattr(g, "geoms", [g]):
+            if p.is_empty:
+                continue
+            if p.geom_type != "Polygon" or not (p.interiors or _notch_depth(p) > eps):
+                out.append(_piece(p))
+            else:
+                out += [_piece(shapely.Polygon(v)) for v in _convex_parts(p)]
+        cache[key] = sorted(out, key=lambda q: q.box[0])
+    return cache[key]
+
+
+def _notch_depth(p) -> float:
+    """How far inside its convex hull the deepest vertex of polygon `p` is (0 if it is convex)."""
+    v = shapely.points(np.asarray(p.exterior.coords)[:-1])
+    return float(shapely.distance(p.convex_hull.exterior, v).max())
+
+
+def _convex_parts(p) -> list[np.ndarray]:
+    """Vertices (counter-clockwise) of convex polygons that tile polygon `p` (holes too): its constrained Delaunay
+    triangles, merged across their shared sides while the result stays convex (Hertel-Mehlhorn: at most 4 times the
+    fewest pieces possible). No new vertices: each piece is made of those of `p`."""
+    ids, polys = {}, []
+    for t in shapely.get_parts(shapely.constrained_delaunay_triangles(p)):
+        c = np.asarray(t.exterior.coords)[:-1]
+        a = (c[1, 0] - c[0, 0]) * (c[2, 1] - c[0, 1]) - (c[1, 1] - c[0, 1]) * (c[2, 0] - c[0, 0])
+        if abs(a) < 1e-12:                                   # a sliver with no area
+            continue
+        polys.append([ids.setdefault((x, y), len(ids)) for x, y in (c if a > 0 else c[::-1])])
+    pts = np.array(list(ids))
+    owner = {(a, b): i for i, q in enumerate(polys) for a, b in zip(q, q[1:] + q[:1])}
+
+    def turn(o, a, b) -> float:                              # sine of the turn o → a → b (≥ 0: convex there)
+        u, v = pts[a] - pts[o], pts[b] - pts[a]
+        n = math.hypot(*u) * math.hypot(*v)
+        return float(u[0] * v[1] - u[1] * v[0]) / n if n else 0.0
+    alive = [True] * len(polys)
+    changed = True
+    while changed:
+        changed = False
+        for i, q in enumerate(polys):
+            if not alive[i]:
+                continue
+            for a, b in zip(q, q[1:] + q[:1]):
+                j = owner.get((b, a))                        # the piece on the other side of a → b
+                if j is None or j == i or not alive[j]:
+                    continue
+                r = polys[j]
+                m = q[q.index(b):] + q[:q.index(b)] + (r[r.index(a):] + r[:r.index(a)])[1:-1]   # b … a, then a … b
+                ka = m.index(a)
+                if turn(m[ka - 1], a, m[ka + 1]) < -1e-9 or turn(m[-1], b, m[1]) < -1e-9:
+                    continue
+                polys[i], alive[j] = m, False
+                owner.update({(x, y): i for x, y in zip(m, m[1:] + m[:1])})
+                changed = True
+                break
+    return [pts[q] for q, ok in zip(polys, alive) if ok]
 
 
 class _Piece(NamedTuple):

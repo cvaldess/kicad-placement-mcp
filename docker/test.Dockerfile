@@ -6,4 +6,4 @@
 # The tests use that tag; another one goes in the KICAD_PLACEMENT_TEST_IMAGE environment variable.
 ARG BASE=kicad-placement-kicad:nightly-20261027
 FROM ${BASE}
-RUN pip install --no-cache-dir "shapely>=2.0" numpy "pillow>=10" kicad-python==0.9.3
+RUN pip install --no-cache-dir "shapely>=2.1" numpy "pillow>=10" kicad-python==0.9.3

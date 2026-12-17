@@ -239,6 +239,49 @@ def test_quick_filter_upright_says_what_the_separating_axes_say():
     assert obst.not_boxes[use].any() and not obst.not_boxes[use].all()   # boxes, and bodies that are not
 
 
+@pytest.mark.parametrize("angle", [0.0, 30.0])
+def test_quick_filter_measures_a_concave_body_by_its_pieces(angle):
+    """A concave body was measured by its convex hull, which covers its notches, where a designer puts parts: of the
+    parts that fit in 48 boards of one designer, 22 sat in one (a capacitor in the step of the courtyard of an MSOP-8,
+    0.34 mm deep; resistors in that of an RJ45). Now it is cut in convex pieces (`_convex_parts`). Around a stepped
+    SOT-23 and a U-shaped courtyard (whose hull fills its box), with a 0402 and with the SOT-23 itself as the part
+    placed, upright and turned 30°: a site that overlaps them by more than 1e-3 mm² (shapely) is out, one more than
+    1e-3 mm away is in, and some of those are in the notches of each, and with something in those of the SOT-23."""
+    import numpy as np
+    import shapely
+    from shapely import affinity
+    from shapely.geometry import Polygon
+    from kicad_placement.place import _Obstacles, _convex_parts, _filter
+    cross = Polygon([(-0.7, -1.7), (0.7, -1.7), (0.7, -0.9), (1.7, -0.9), (1.7, 0.9), (0.7, 0.9), (0.7, 1.7),
+                     (-0.7, 1.7), (-0.7, 0.9), (-1.7, 0.9), (-1.7, -0.9), (-0.7, -0.9)])
+    sot = Footprint("U5", "SOT", "SOT-23", 0, 0, 0, "F", [_p("1", "A", -1.1, -0.95, 0.9, 0.6),
+                    _p("2", "B", -1.1, 0.95, 0.9, 0.6), _p("3", "C", 1.1, 0, 0.9, 0.6)], cross)
+    u = Polygon([(-2.2, -1.5), (2.2, -1.5), (2.2, 1.5), (1.2, 1.5), (1.2, 0), (-1.2, 0), (-1.2, 1.5), (-2.2, 1.5)])
+    cup = Footprint("U6", "U", "U-shaped", 0, 0, 0, "F", [_p("1", "A", -1.7, -0.7, 0.6, 0.6),
+                    _p("2", "B", 1.7, -0.7, 0.6, 0.6)], u)
+    for g in (cross, u):                                          # the pieces tile it, and each is convex
+        parts = [Polygon(v) for v in _convex_parts(g)]
+        assert len(parts) > 1 and shapely.union_all(parts).symmetric_difference(g).area < 1e-9
+        assert all(abs(p.convex_hull.area - p.area) < 1e-9 for p in parts)
+    placed = [sot.move_to(5.0, 5.0, 0.0), cup.move_to(11.0, 5.0, 0.0)]
+    obst = _Obstacles(placed, set())
+    X, Y = (a.ravel() for a in np.meshgrid(np.arange(1.0, 15.0, 0.11), np.arange(1.0, 9.0, 0.11)))
+    for h in (_board().by_ref()["C1"], sot):
+        hr = h.move_to(0.0, 0.0, angle)
+        out = _filter(h, hr, angle, np.column_stack([X, Y]), obst, None, [], {}, None)
+        got = np.isin(X + 1j * Y, out[0] + 1j * out[1])
+        mine = np.array([affinity.translate(hr.body(), x, y) for x, y in zip(X, Y)])      # its body at each site
+        area = sum(shapely.area(shapely.intersection(mine, o.body())) for o in placed)
+        far = np.min([shapely.distance(mine, o.body()) for o in placed], axis=0) > 1e-3
+        assert not (got & (area > 1e-3)).any() and got[far].all(), h.ref
+        for o in placed:                                          # in the notches of each, and in those of the SOT-23
+            assert (got & shapely.intersects(mine, o.body().convex_hull)).any(), (h.ref, o.ref)
+        if h is sot:
+            hull = np.array([affinity.translate(hr.body().convex_hull, x, y) for x, y in zip(X, Y)])
+            in_hull = np.any([shapely.area(shapely.intersection(hull, o.body())) > 1e-3 for o in placed], axis=0)
+            assert (got & in_hull).any()
+
+
 def test_copper_of_a_turned_pad_as_shapely_measures_it():
     """E: the pads of a part turned off the 90° steps are measured against vias and tracks along their own axes, where
     their box hugs them and their cross fits (along the board's, their box was twice their size with no cross, and on a

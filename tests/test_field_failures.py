@@ -867,17 +867,43 @@ def test_f33_each_regulator_input_gets_its_capacitor():
         "C3": "decoupling of U1:8", "C5": "decoupling of U3:8", "C7": "decoupling of U2:8", "C11": "decoupling of U4:6"}
     assert not no_room and not any(f"{u}:5" in r for r in reason.values() for u in ("U1", "U2", "U3"))
     s = verify(new, {"decoupling": asg}).summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.6)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.3)
 
 
 @missing_by
 def test_f33_two_capacitors_of_one_pin():
     """F33: without EN, C4 and C5 of BY1515 share U2:8 (IN). C5, the smaller one, took first the site at the pin, which
     only fits rotated 90°; C4 had only U1:4 left, with no room, and went as a reserve 18 mm away. Now it shares the pin
-    instead of going far, and the two are placed again the other way round so that neither blocks the other: the same
-    sites as before F33, when C5 went to EN."""
+    instead of going far. Until the concave courtyards were cut in convex pieces, C4 was then blocked by C5 and the two
+    were placed again the other way round (`_the_other_way_round`, next test): C4 at the pin, as the designer has
+    it. Now C4 has a site of its own that is not blocked, 5.5 mm from the pin, and C5 stays there; same score, and R14
+    0.4 mm from where the designer put it (8 mm before)."""
     pin = {d["ref"]: f"{d['ic']}:{d['pin']}" for d in verify(read_board(BY)).decoupling}
     assert pin["C4"] == pin["C5"] == "U2:8"                     # as the designer placed them; C5 was taken to EN
+    res, rep = actions.place(BY, actions.read_rules(RULES_BY))
+    c = {x["ref"]: x for x in res["placed"]}
+    assert (c["C4"]["x"], c["C4"]["y"], c["C4"]["angle"]) == (68.0, 77.0, 270.0)
+    assert (c["C5"]["x"], c["C5"]["y"], c["C5"]["angle"]) == (71.0, 74.0, 90.0)
+    assert c["C4"]["reason"] == "decoupling of U2:8: no room next to U1:4, so it shares the pin"
+    assert c["C5"]["reason"] == "decoupling of U2:8"
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.0
+
+@missing_by
+def test_f33_two_capacitors_of_one_pin_the_other_way_round(monkeypatch):
+    """F33, the case above as it was with concave bodies measured by their convex hulls: C4 shares the pin, blocked by
+    C5 at it, with no other site; the two are placed again the other way round, C4 first, at the pin (as the designer
+    has it), and neither is blocked. No board of the tests needs it any more: this keeps `_the_other_way_round`
+    tested."""
+    import importlib
+    P = importlib.import_module("kicad_placement.place")
+
+    def hulls(g, cache, eps=1e-4):
+        key = ("hulls", id(g))
+        if key not in cache:
+            cache[key] = sorted((P._piece(p) for p in getattr(g, "geoms", [g]) if not p.is_empty),
+                                key=lambda q: q.box[0])
+        return cache[key]
+    monkeypatch.setattr(P, "_pieces", hulls)
     res, rep = actions.place(BY, actions.read_rules(RULES_BY))
     c = {x["ref"]: x for x in res["placed"]}
     assert (c["C4"]["x"], c["C4"]["y"], c["C4"]["angle"]) == (71.0, 74.5, 270.0)
@@ -913,7 +939,7 @@ def test_f34_a_near_to_something_that_is_not_an_ic_rules():
     assert [c["excess"] for c in rep.constraints] == [0, 0]
     assert not {"C1", "C2"} & (set(asg) | {d["ref"] for d in rep.decoupling})
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.6)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.3)
 
 
 # ------------------------------------------------------------------ F35
@@ -937,7 +963,7 @@ def test_f35_a_decoupling_rule_to_a_passive_waits_for_it():
     reason = {c.ref: c.reason.split(";")[0] for c in placed}
     assert (reason["C1"], reason["C2"]) == ("decoupling of R37:2", "decoupling of R37:2")
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.6)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.3)
 
 
 def test_f35_its_pin_without_a_site():
