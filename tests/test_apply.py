@@ -199,8 +199,9 @@ def _local_graphics(path: Path, refs: list[str]) -> dict[str, Counter]:
 
 def _unmatched(before: Counter, after: Counter, tol: int = 1) -> list:
     """Graphics (from `_local_graphics`) with no partner on the same layer whose points are all within `tol` nm, from
-    both sides. Paired by distance, not by sorting, so 1 nm cannot swap partners (what KiCad's library check does,
-    #26312). A rectangle turned 45° comes back as a polygon with the same 4 corners."""
+    both sides. Paired by distance, not by sorting, so 1 nm cannot swap partners (what KiCad's library check did up to
+    10.0.9 and still does in KiCad 11, #26312/#26313). A rectangle turned 45° comes back as a polygon with the same 4
+    corners."""
     def pts(kind, b) -> list[tuple[int, int]]:
         return [(b[0], b[1]), (b[0], b[3]), (b[2], b[1]), (b[2], b[3])] if kind == "fp_rect" else list(b)
 

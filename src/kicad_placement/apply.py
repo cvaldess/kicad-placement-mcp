@@ -19,14 +19,15 @@ Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: savi
    What is left is the check against the library (`library_mismatch_risk`). The API takes the footprint's points in
    board coordinates, already turned and rounded to the nm; at 45°, about 1 point in 6 has no point in board coordinates
    that turns back exactly to where it was in the footprint, and keeps 1 nm off. KiCad compares each point with the
-   library within 10 nm, but first sorts the graphics by their exact coordinates to pair them, so 1 nm can pair a line
-   with the wrong one (as in F27). Measured with the DRC on those 177 footprints: KiCad 10.0.8 and 10.0.9 find none
-   different at 45°, some (diodes, SOT-23, connectors) once turned back to a multiple of 90°, and nearly all after 30°
-   and back. KiCad 11 (10.99) keeps the graphics in the footprint's own coordinates and its editor turns them exactly,
-   but through the API it flags diodes, SOT-23, connectors and ICs at 45° (not chip resistors and capacitors); sending
-   only the new angle does not help (it leaves the pads where they were). Hence every part turned to or from an angle
-   that is not a multiple of 90° is listed: if the DRC flags it, Update Footprints from Library (without ticking any
-   "Reset") puts the library back exactly.
+   library within 10 nm, but (up to 10.0.9, and still in KiCad 11) first sorts the graphics by their exact coordinates
+   to pair them, so 1 nm can pair a line with the wrong one (as in F27). Measured with the DRC on those 177 footprints:
+   KiCad 10.0.8 and 10.0.9 find none different at 45°, some (diodes, SOT-23, connectors) once turned back to a multiple
+   of 90°, and nearly all after 30° and back. KiCad 11 (10.99) keeps the graphics in the footprint's own coordinates and
+   its editor turns them exactly, but through the API it flags diodes, SOT-23, connectors and ICs at 45° (not chip
+   resistors and capacitors); sending only the new angle does not help (it leaves the pads where they were). Hence every
+   part turned to or from an angle that is not a multiple of 90° is listed: if the DRC flags it, Update Footprints from
+   Library (without ticking any "Reset") puts the library back exactly. KiCad 10.0.10 pairs the graphics within the
+   tolerance (#26312); until that has been tested here, the list does not depend on the KiCad version.
 3. Read-back check: the pads of the moved footprints are read again through the API and compared with the model
    (`Footprint.move_to`), which is what confirms that position and rotation are interpreted the same on both sides; and
    each footprint has to keep its graphics, layer by layer, and its 3D models. An empty polygon counts as lost: that is

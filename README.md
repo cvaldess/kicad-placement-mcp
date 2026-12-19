@@ -273,7 +273,9 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
 - Silkscreen is not considered: after applying, move the reference texts that the DRC flags.
 - Parts turned to or from 45° (next to an IC turned 45°) may come out 1 nm off their library footprint when applied
   through KiCad's API, and the DRC may then say they differ from the library. `apply` lists them; if the DRC flags
-  them, run Update Footprints from Library on them, without ticking any "Reset".
+  them, run Update Footprints from Library on them, without ticking any "Reset". KiCad 10.0.10 should no longer flag
+  them ([#26312](https://gitlab.com/kicad/code/kicad/-/work_items/26312), fixed); through the API, KiCad 11 still
+  does ([#26313](https://gitlab.com/kicad/code/kicad/-/work_items/26313)).
 - Notes that depend on routing (keep away from a trace, Kelvin connections, differential pairs) are not modelled.
 - Decoupling capacitors are matched to their pins by position and pin type, and bulk capacitors also by the
   schematic. When the match is ambiguous, the tool says so and you need a `decoupling` rule.
