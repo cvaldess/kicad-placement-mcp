@@ -33,8 +33,11 @@ def check_against_oracle(name, pcb, oracle):
             errors.append(f"{ref}: angle {o['rot']} ≠ {h.angle}")
         if o["side"] != h.side:
             errors.append(f"{ref}: side {o['side']} ≠ {h.side}")
-        po = sorted((n, r, round(x, 3), round(y, 3)) for n, r, x, y in o["pads"])
         pm = sorted((p.number, p.net, round(p.x, 3), round(p.y, 3)) for p in h.pads)
+        # F41: the reader leaves out the pads without copper (paste apertures, with no number and no net); the oracle
+        # has no layers, so an unnamed pad without a net only counts where the reader has one (a hole)
+        po = sorted((n, r, round(x, 3), round(y, 3)) for n, r, x, y in o["pads"]
+                    if n or r or any(abs(x - q[2]) <= TOL and abs(y - q[3]) <= TOL for q in pm if not q[0]))
         if len(po) != len(pm) or any(a[:2] != b[:2] or abs(a[2] - b[2]) > TOL or abs(a[3] - b[3]) > TOL
                                      for a, b in zip(po, pm)):
             errors.append(f"{ref}: different pads\n  ipc  {po[:4]}\n  mine {pm[:4]}")

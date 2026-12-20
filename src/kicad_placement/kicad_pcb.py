@@ -185,7 +185,7 @@ def _footprint(n: sx.Node) -> Footprint:
             props.setdefault(t[1].capitalize(), t[2])
     attr = sx.child(n, "attr")
     is_locked = "locked" in n[1:] or sx.value(n, "locked") == "yes"
-    pads = [_pad(p, x, y, ang) for p in sx.children(n, "pad")]
+    pads = [q for p in sx.children(n, "pad") if _has_copper(q := _pad(p, x, y, ang))]
     lines = _footprint_graphics(n, CRTYD)
     court = _close(lines)
     if _scale(n) != (1.0, 1.0) and (pads or court is not None):
@@ -201,6 +201,13 @@ def _footprint(n: sx.Node) -> Footprint:
         sheet_file=sx.value(n, "sheetfile", "") or props.get("Sheetfile", ""),
         path=str(sx.value(n, "path", "") or ""),
     )
+
+
+def _has_copper(p: Pad) -> bool:
+    """F41: KiCad's 0201 footprints (and many QFNs) carry the paste apertures as pads of their own, with no number and
+    only F.Paste: a 0201 capacitor had four pads, so it was not a two-pad passive and `place` left the 53 of a board
+    in the pile. A pad with no copper layer (paste or mask only) is not a pad to the placement; a hole is."""
+    return p.kind in ("thru_hole", "np_thru_hole") or any(l.endswith(".Cu") for l in p.layers)
 
 
 def _pad(p: sx.Node, x0: float, y0: float, ang0: float) -> Pad:

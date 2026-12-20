@@ -41,7 +41,8 @@ from .local_routing import Raster
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
                      gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
                      fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone,
-                     mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin)
+                     mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin,
+                     rf_chains)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -310,6 +311,15 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
                     for hh, q in feeds:
                         claimed.setdefault((hh.ref, q.number), set()).add(c.ref)
 
+    # M9: the matching networks, laid as their lines before anything else takes the room around the RF pins
+    laid: set[str] = set()
+    if not conservative:
+        for ref, (c, reason) in _lay_chains(board, rf_chains(board, nets0), pend, pending, placed, obst, raster,
+                                            interior, rules, constraints).items():
+            done[ref] = Placed(ref, round(c.x, 3), round(c.y, 3), c.angle, reason, "")
+            laid.add(ref)
+        pending = [r for r in pending if r not in laid]
+
     # 1) greedy; what finds no room is retried at the end, with everything else already placed
     for _ in range(2):
         rest = []
@@ -419,6 +429,8 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
     for _ in range(improvements):
         changed = False
         for ref in list(done):
+            if ref in laid:                    # M9: the line is the criterion, not its cost
+                continue
             i = next(k for k, h in enumerate(placed) if h.ref == ref)
             h = placed[i]
             others = placed[:i] + placed[i + 1:]
@@ -456,7 +468,7 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
 
     result = replace(board, footprints=placed + [pend[r] for r in no_room])
     listing = list(done.values())
-    rotate = set(done) - staying - set(nudged)   # what stays (or is nudged) keeps its rotation
+    rotate = set(done) - staying - set(nudged) - laid   # what stays (or is nudged) keeps its rotation; M9, its line
     if orient_at_end and rotate:
         result, _ = orient(result, {**rules, "decoupling": assigned}, only=rotate)
         hs = result.by_ref()
@@ -540,6 +552,154 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             if note := _near_note(result, hs[c.ref], rules):
                 c.reason += f"; {note}"
     return result, listing, no_room
+
+
+# ------------------------------------------------------------------ matching networks (M9)
+
+CHAIN_SLIDE = 2.0          # mm a part may slide along its line, from touching what comes before, to find room
+CHAIN_STEP = 0.05          # mm of that slide
+CHAIN_SIDE = (0.0, 1.6)    # mm: a shunt's hot pad goes this far from its node, sideways (from touching outwards)
+CHAIN_ALONG = (0.0, 0.4, -0.4, 0.8, -0.8)    # ...and shifted this much along the line, in this order
+
+
+def _axes(angle: float) -> list[tuple[float, float]]:
+    """The four directions of a part's frame, on the board (KiCad degrees: positive turns counterclockwise on screen)."""
+    return [(math.cos(math.radians(angle + 90 * k)), -math.sin(math.radians(angle + 90 * k))) for k in range(4)]
+
+
+def _towards(h: Footprint, p: Pad, target: tuple[float, float] | None = None) -> tuple[float, float]:
+    """The axis of `h`'s frame that leaves pad `p` outwards (from its centre through the pad), or, with `target`, the
+    one that points most towards it."""
+    vx, vy = (target[0] - p.x, target[1] - p.y) if target else (p.x - h.x, p.y - h.y)
+    return max(_axes(h.angle), key=lambda d: d[0] * vx + d[1] * vy)
+
+
+def _pose(h: Footprint, first: str, d: tuple[float, float], at: tuple[float, float]) -> Footprint | None:
+    """`h` with its pad on net `first` at `at` and the other one further along `d` (None if no quarter turn lays it
+    that way)."""
+    base = math.degrees(math.atan2(-d[1], d[0]))
+    for k in range(4):
+        hr = h.move_to(0.0, 0.0, round((base + 90 * k) % 360, 3) % 360)
+        a = next((p for p in hr.pads if p.net == first), None)
+        b = next((p for p in hr.pads if p is not a), None)
+        if a is None or b is None:
+            return None
+        n = math.dist((a.x, a.y), (b.x, b.y)) or 1.0
+        if ((b.x - a.x) * d[0] + (b.y - a.y) * d[1]) / n > 0.999:
+            return h.move_to(at[0] - a.x, at[1] - a.y, hr.angle)
+    return None
+
+
+def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: list[Footprint], obst, raster,
+                interior, rules: dict, constraints) -> dict[str, tuple[Footprint, str]]:
+    """M9: each matching network laid as its line, as Semtech's and Nordic's reference layouts do (the LR2012
+    evaluation module, the nRF54LM20 reference): the series parts one after another from the IC's RF pin, leaving the
+    chip straight out and along their line, in the order of the schematic; each shunt with its hot pad next to its node,
+    leaving the line as a T. The line turns towards its end when that is no longer ahead (a chip antenna off to one
+    side). The parts a rule places elsewhere (a "zone", a "near") and those after them are laid from the far end
+    backwards: on a private board, the series 6.8 nH of a chip antenna, which its datasheet puts in the antenna's
+    clearance. A part with no room on its line, and what comes after it, is left to the greedy placement.
+    Before, each part went on its own (M6 only knew single series parts): the networks came out scattered around the
+    antenna, in no order."""
+    todo = set(pending)
+    nets = board.nets()
+    out: dict[str, tuple[Footprint, str]] = {}
+
+    def put(h: Footprint, c: Footprint, why: str):
+        placed.append(c)
+        obst.include(c)
+        raster.put(c)
+        out[h.ref] = (c, why)
+        todo.discard(h.ref)
+
+    def fits(h: Footprint, first: str, d, at) -> Footprint | None:
+        c = _pose(h, first, d, at)
+        ok = c is not None and _valid(replace(board, footprints=placed), c, obst, interior,
+                                      constraints(h.ref, c, placed))
+        return c if ok else None
+
+    def slide(h: Footprint, first: str, d, start, offsets) -> Footprint | None:
+        for along, side in offsets:
+            at = (start[0] + d[0] * along - d[1] * side, start[1] + d[1] * along + d[0] * side)
+            if (c := fits(h, first, d, at)) is not None:
+                return c
+        return None
+
+    def run(steps, net_in: str, pin: Pad, axes, target, name: str, total: int, numbers: list[int]):
+        """Lays the series groups `steps` (each with the net after it) from `pin`, out along the axis of `axes` that
+        leaves it; → ({net: [(pad there, direction)…]}, whether all of them fitted)."""
+        nodes: dict[str, list[tuple[Pad, tuple[float, float]]]] = {}
+        here = (pin.x, pin.y)
+        d = target[1]
+        for (grp, net_out), no in zip(steps, numbers):
+            lead = grp[0]
+            if target[0] is not None:            # the end is no longer ahead: turn towards it
+                tx, ty = target[0][0] - here[0], target[0][1] - here[1]
+                pitch = math.dist(*((p.x, p.y) for p in lead.pads)) + 0.8
+                if tx * d[0] + ty * d[1] < pitch + 0.5 and abs(tx * d[1] - ty * d[0]) > 0.5:
+                    d = max((a for a in axes if a[0] * d[0] + a[1] * d[1] > -0.5), key=lambda a: a[0] * tx + a[1] * ty)
+            ways = [d] + sorted((a for a in axes if -0.5 < a[0] * d[0] + a[1] * d[1] < 0.5),    # blocked: it turns
+                                key=lambda a: -(a[0] * (target[0][0] - here[0]) + a[1] * (target[0][1] - here[1]))
+                                if target[0] is not None else 0.0)
+            for d in ways:
+                c = slide(lead, net_in, d, here, [(0.25 + k * CHAIN_STEP, 0.0)
+                                                  for k in range(round(CHAIN_SLIDE / CHAIN_STEP))])
+                if c is not None:
+                    break
+            if c is None:
+                return nodes, False
+            put(lead, c, f"RF chain {name}: series {no} of {total}")
+            a = next(p for p in c.pads if p.net == net_in)
+            b = next(p for p in c.pads if p.net == net_out)
+            nodes.setdefault(net_in, []).append((a, d))
+            nodes.setdefault(net_out, []).append((b, d))
+            for other in grp[1:]:                     # in parallel: alongside, at the same height
+                cc = slide(other, net_in, d, (a.x, a.y),
+                           [(0.0, sg * k * CHAIN_STEP) for k in range(1, 33) for sg in (1, -1)])
+                if cc is not None:
+                    put(other, cc, f"RF chain {name}: series {no} of {total}, in parallel with {lead.ref}")
+            here = (b.x, b.y)
+            net_in = net_out
+        return nodes, True
+
+    for ch in sorted(chains, key=lambda ch: -len(ch.steps)):
+        ic, pin = ch.start
+        if ic.ref in pend or (ch.end and ch.end[0].ref in pend) or \
+                any(h.ref not in todo for grp, _ in ch.steps for h in grp):
+            continue
+        name = f"{ic.ref}:{pin.number} → {ch.end[0].ref}:{ch.end[1].number}" if ch.end else f"{ic.ref}:{pin.number}"
+        total = len(ch.steps)
+        before = [pin.net] + [net for _, net in ch.steps[:-1]]          # the net before each series group
+        ruled = [i for i, (grp, _) in enumerate(ch.steps) if any(_constraints_of(h.ref, rules) for h in grp)]
+        cut = ruled[0] if ruled and ch.end else total
+        end = (ch.end[1].x, ch.end[1].y) if ch.end else None
+        nodes, whole = run(ch.steps[:cut], pin.net, pin, _axes(ic.angle), (end, _towards(ic, pin)), name, total,
+                           list(range(1, cut + 1)))
+        tail: dict = {}
+        if cut < total and whole:                # from the far end backwards
+            near = nodes[before[cut]][-1][0] if before[cut] in nodes else pin
+            back = [(ch.steps[i][0], before[i]) for i in range(total - 1, cut - 1, -1)]
+            tail, _ = run(back, ch.steps[-1][1], ch.end[1], _axes(ch.end[0].angle),
+                          ((near.x, near.y), _towards(ch.end[0], ch.end[1], (near.x, near.y))), name, total,
+                          list(range(total, cut, -1)))
+        for net, shunts in ch.shunts.items():
+            for j, s in enumerate(h for h in shunts if h.ref in todo):
+                # at the node where its rules put it (the far end's), else at the near end's; if it has no room there,
+                # at the other one (the node between both ends has a pad at each)
+                where = [x for w in ((tail, nodes) if _constraints_of(s.ref, rules) else (nodes, tail))
+                         for x in w.get(net, [])]
+                sides = (1, -1) if j % 2 == 0 else (-1, 1)
+                offs = sorted(((u, sg * (CHAIN_SIDE[0] + k * CHAIN_STEP)) for u in CHAIN_ALONG for sg in sides
+                               for k in range(round((CHAIN_SIDE[1] - CHAIN_SIDE[0]) / CHAIN_STEP) + 1)),
+                              key=lambda o: abs(o[0]) + abs(o[1]))
+                for (node, d), (along, side) in ((w, o) for w in where for o in offs):
+                    dn = (-d[1], d[0]) if side > 0 else (d[1], -d[0])          # the T: hot pad first, outwards
+                    at = (node.x + d[0] * along - d[1] * side, node.y + d[1] * along + d[0] * side)
+                    if (c := fits(s, net, dn, at)) is not None:
+                        put(s, c, f"RF chain {name}: " + ("RF choke at its node" if rf_choke(s, nets) is not None
+                                                           else "to ground at its node"))
+                        break
+    return out
 
 
 # ------------------------------------------------------------------ repeated sheets (M8)
@@ -959,13 +1119,19 @@ def _target_pins(board, nets, h, net, assigned, served,
                 and (hh.ref, p.number) not in served] or free
     if not thick and not free and feeds:
         # M5: with every consumer served, a small one goes on the ladder of the least loaded choke (68 pF, 1.2 nF…),
-        # not to the regulator (4ch-RF-FE: C39, 1.2 nF, went 55 mm away to U1:3)
-        load = {(hh.ref, p.number): 0 for hh, p in feeds}
+        # not to the regulator (4ch-RF-FE: C39, 1.2 nF, went 55 mm away to U1:3).
+        # M9: unless the regulator is the very IC the choke feeds (LR2012: VR_PA feeds L302 into its own RFO): its
+        # output is a stop on the ladder too, after the choke (Semtech: 47 pF at the choke, 1 nF at pin 1)
+        own = {rf_choke(hh, nets)[0].ref for hh, _ in feeds}
+        stops = feeds + [(hh, p) for hh, p in pins if hh.ref in own and p.pin_type == "power_out"]
+        load = {(hh.ref, p.number): 0 for hh, p in stops}
         for r, v in assigned.items():
             k = tuple(v.split(":", 1))
             if k in load and r in hs and not is_bulk(hs[r]):
                 load[k] += 1
-        free = [(hh, p) for hh, p in feeds if load[(hh.ref, p.number)] == min(load.values())]
+        least = min(load.values())
+        free = [(hh, p) for hh, p in stops if load[(hh.ref, p.number)] == least]
+        free = [x for x in free if x in feeds] or free
     if not free:
         free = [(hh, p) for hh, p in pins if (hh.ref, p.number) not in served]
     # F38: on its own side first. On the other side it can sit right under the pin, and the via is not counted

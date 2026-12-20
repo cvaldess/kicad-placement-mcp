@@ -279,10 +279,11 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
 - Notes that depend on routing (keep away from a trace, Kelvin connections, differential pairs) are not modelled.
 - Decoupling capacitors are matched to their pins by position and pin type, and bulk capacitors also by the
   schematic. When the match is ambiguous, the tool says so and you need a `decoupling` rule.
-- Of RF layout it knows three things, taken from one public RF board: the capacitors of an amplifier fed through a
-  choke go at the choke, the choke leaves the line as a T with its supply end away from it, and series parts lie
-  along their line, at 45° when the line is diagonal. Matching networks of bare chips and antenna keepouts are not
-  modelled.
+- Of RF layout it knows four things, taken from one public RF board and from the reference layouts of Semtech and
+  Nordic: the capacitors of an amplifier fed through a choke go at the choke, the choke leaves the line as a T with
+  its supply end away from it, series parts lie along their line (at 45° when the line is diagonal), and a matching
+  network goes out of the chip as a line, in the schematic's order, with its shunts as T's. Antenna keepouts are not
+  drawn: say them with a `zone` or `outside` rule, or a keepout area in KiCad.
 - Repeated channels come out alike only if they are copies of one sheet and their connectors and ICs are placed
   alike; a channel copied by hand in the schematic, or flipped to the other side, is placed part by part.
 - A full placement of a 150-part board takes a few minutes.
@@ -298,10 +299,10 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F40 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F42 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 131 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 139 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
 - 23 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11

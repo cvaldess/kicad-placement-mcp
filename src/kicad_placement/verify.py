@@ -389,10 +389,17 @@ SCHEMATIC_MARGIN = 1.5     # the schematic's owner holds if the next candidate i
 
 
 def farads(v: str) -> float:
-    m = re.match(r"\s*([\d.]+)\s*([pnuµm]?)", v.replace(",", "."))
+    """A capacitor's value in farads: "100n", "2.2uF", "10µ 10V", or with the letter as the decimal point (IEC 60062:
+    "2u2", "1p5"; F42: they were read as 2 µF and 1 pF). inf if it is not a value ("DNP", a part number)."""
+    m = re.match(r"\s*([\d.]+)\s*([pnuµm]?)(\d*)", v.replace(",", "."))
     if not m:
         return math.inf
-    return float(m.group(1)) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0}[m.group(2)]
+    return _rkm(m.group(1), m.group(3)) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0}[m.group(2)]
+
+
+def _rkm(whole: str, decimals: str) -> float:
+    """F42: "4n3" = 4.3 n (the multiplier letter as the decimal point)."""
+    return float(f"{whole}.{decimals}" if decimals and "." not in whole else whole)
 
 
 def is_bulk(h: Footprint) -> bool:
@@ -442,13 +449,14 @@ RF_CHOKE_MAX = 1e-6        # H: below this, an inductor from a supply to an RF l
 
 
 def henries(v: str) -> float | None:
-    """An inductor's value in henries: "43nH", "47n", "0.047 µH", "3R3" or "R047" (µH, as printed on inductors).
-    None if it is not a value (a part number)."""
+    """An inductor's value in henries: "43nH", "47n", "0.047 µH", "3R3" or "R047" (µH, as printed on inductors), or
+    with the letter as the decimal point: "4n3", "2u2" (F42: None, so L432 of a private board, 4.3 nH in series
+    between a SAW filter and the GNSS input, was no RF part). None if it is not a value (a part number)."""
     s = v.strip().replace(",", ".").replace("µ", "u").replace("μ", "u")
     if m := re.fullmatch(r"(\d*)R(\d*)(\s*uH?)?", s):
         return float(f"{m.group(1) or 0}.{m.group(2) or 0}") * 1e-6 if (m.group(1) or m.group(2)) else None
-    m = re.match(r"(\d*\.?\d+)\s*([pnum])H?\b", s)
-    return float(m.group(1)) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3}[m.group(2)] if m else None
+    m = re.match(r"(\d*\.?\d+)\s*([pnum])(\d*)H?\b", s)
+    return _rkm(m.group(1), m.group(3)) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3}[m.group(2)] if m else None
 
 
 def rf_choke(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
@@ -456,7 +464,7 @@ def rf_choke(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
     one IC. → (the IC, its pin, the choke's supply pad). 4ch-RF-FE: L3 (43 nH) feeds U11:3, the output of an ADL5611,
     from +5V_CH0. Not a buck: its inductor is µH, its output goes back to its IC (VOS or FB), and a capacitor goes
     from the switch node to another pin of the IC (bootstrap). Only by what is there: while placing, the DC block of
-    the line may not be placed yet."""
+    the line may not be placed yet. Fed from a supply pin of the same IC, only below RF_SELF_FEED_MAX (M9)."""
     if not _is_inductor(h) or (v := henries(h.value)) is None or v >= RF_CHOKE_MAX:
         return None
     a, b = h.pads
@@ -466,15 +474,20 @@ def rf_choke(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
             continue
         members = nets.get(line.net, [])
         ics = [(hh, q) for hh, q in members if len(hh.pads) >= 3 and not is_connector(hh) and not is_resistor_array(hh)]
-        if len(ics) != 1:
+        if len({hh.ref for hh, _ in ics}) != 1:          # one IC, even with two pins on the line (RFO_LF1/2 of the LR2012)
             continue
         ic = ics[0][0]
         own = {q.net for q in ic.pads if q.net}
-        if cold.net in own or any(_is_capacitor(c) and ({x.net for x in c.pads} - {line.net}) & own
-                                  for c, _ in members):
+        if (cold.net in own and v >= RF_SELF_FEED_MAX) or \
+                any(_is_capacitor(c) and ({x.net for x in c.pads} - {line.net}) & own for c, _ in members):
             continue
         return ic, ics[0][1], cold
     return None
+
+
+RF_SELF_FEED_MAX = 100e-9  # H: below this, an inductor from an IC's own supply pin to its RF pin is a choke (M9: the
+                           # LR2012's PA regulator, VR_PA, feeds RFO through 12 nH); a buck's goes back to its VOS pin
+                           # too, but it is 0.2 µH or more
 
 
 RF_SERIES_C_MAX = 1e-9     # F: below this, a capacitor in series on a line is an RF part (a DC block, a matching one)
@@ -529,6 +542,103 @@ def rf_line(h: Footprint, nets) -> tuple[tuple[Footprint, Pad], tuple[Footprint,
         seen.add(hh.ref)
         net = next(x.net for x in hh.pads if x.number != q.number)
     return None
+
+
+@dataclass
+class RFChain:
+    """M9: a matching network as a chain, from an IC's RF pin to where it ends. `steps`: each series group (one part,
+    or several in parallel between the same two nets) with the net after it; `shunts`: net → the parts from that node
+    to ground. `end`: the first pin that is not a passive past the last group (a connector, an antenna, another IC),
+    or None if the chain branches or ends in nothing."""
+    start: tuple[Footprint, Pad]
+    steps: list[tuple[list[Footprint], str]]
+    shunts: dict[str, list[Footprint]]
+    end: tuple[Footprint, Pad] | None
+
+    def parts(self) -> list[Footprint]:
+        return [h for grp, _ in self.steps for h in grp] + [h for lst in self.shunts.values() for h in lst]
+
+
+_ZERO_OHM = re.compile(r"0+([.,]0+)?\s*(R|Ω|ohms?)?|0R0*", re.I)
+
+
+def rf_chain_part(h: Footprint, nets) -> bool:
+    """M9: a part that can sit in series on an RF line: a capacitor below 1 nF, an inductor below RF_CHOKE_MAX, or a
+    0 Ω resistor (the series place of a π left to tune: R431 of a private board), neither pad on a supply or ground."""
+    if len(h.pads) != 2 or any(not p.net or is_ground(p.net) or _is_power_net(p.net, nets) for p in h.pads):
+        return False
+    if _is_capacitor(h):
+        return farads(h.value) < RF_SERIES_C_MAX
+    if _is_inductor(h):
+        return (v := henries(h.value)) is not None and v < RF_CHOKE_MAX
+    return h.ref[:1] == "R" and h.ref[1:2].isdigit() and bool(_ZERO_OHM.fullmatch(h.value.strip()))
+
+
+def _chain_shunt(h: Footprint, net: str, nets) -> bool:
+    """M9: a passive from node `net` of the chain to ground (a matching capacitor or inductor, an ESD diode, one left
+    unfitted), or the RF choke that feeds the IC's pin from a supply (M5): on the LR2012 evaluation module, the 12 nH
+    of the PA sits at the start of the line, as a T, with its 47 pF at the cold end."""
+    if is_passive(h) and sum(1 for p in h.pads if is_ground(p.net)) == 1:
+        return True
+    return (r := rf_choke(h, nets)) is not None and any(p.net == net for p in h.pads if p is not r[2])
+
+
+def rf_chains(board: Board, nets=None) -> list[RFChain]:
+    """M9: the matching networks of the board, from each IC pin that leads into a series RF part (`rf_chain_part`),
+    walking node by node while there is a single way on (parallel parts count as one). Only chains of two series
+    groups or more, with a capacitor or an inductor among them: a single series part is M6's, with its shunts (the
+    bias-tee of M5 and M7; on a private board, a USB line's 0 Ω with its ESD diode at the connector and a crystal's
+    0 Ω with its load capacitor, which would have been laid as a line from the IC's pin), and 0 Ω links alone are
+    not a network. Seen from both ends (an IC at each end), the chain is kept from the IC with more pads.
+
+    On a private board, the LR2012's output (L303, C310, L304 ∥ C312, L305 with C311, C313 to ground) and
+    its receive branch (L307, C315) end at the U.FL; the nRF54's (L202, L203, L204, L205, five shunts) at the chip
+    antenna. Only single parts were seen before (M6: two non-shunt pins, one on each side), so the placer scattered
+    them around the antenna."""
+    nets = nets if nets is not None else board.nets()
+    out: list[RFChain] = []
+    seen: set[tuple[str, ...]] = set()
+    ics = sorted((h for h in board.footprints if len(h.pads) >= 3 and not is_passive(h) and not is_connector(h)),
+                 key=lambda h: (-len(h.pads), h.ref))
+    for ic in ics:
+        starts: dict[str, list[Pad]] = {}
+        for p in ic.pads:
+            if p.net and not is_ground(p.net) and not _is_power_net(p.net, nets):
+                starts.setdefault(p.net, []).append(p)
+        for net0, pins in starts.items():
+            if any(hh.ref != ic.ref and not is_passive(hh) for hh, _ in nets.get(net0, [])):
+                continue                                    # the pin goes straight to another part: no network here
+            steps: list[tuple[list[Footprint], str]] = []
+            shunts: dict[str, list[Footprint]] = {}
+            used, net, end = {ic.ref}, net0, None
+            while True:
+                here = [(hh, q) for hh, q in nets.get(net, []) if hh.ref not in used]
+                if net != net0 and (far := [(hh, q) for hh, q in here if not is_passive(hh)]):
+                    end = far[0]
+                if lst := [hh for hh, _ in here if _chain_shunt(hh, net, nets)]:
+                    shunts[net] = sorted({hh.ref: hh for hh in lst}.values(), key=lambda hh: hh.ref)
+                if end is not None:
+                    break
+                ways: dict[str, list[Footprint]] = {}
+                for hh, q in here:
+                    if rf_chain_part(hh, nets):
+                        ways.setdefault(next(x.net for x in hh.pads if x.number != q.number), []).append(hh)
+                if len(ways) != 1 or len(steps) >= 16:
+                    break
+                (nxt, grp), = ways.items()
+                steps.append((sorted(grp, key=lambda hh: hh.ref), nxt))
+                used |= {hh.ref for hh in grp} | {hh.ref for lst in shunts.values() for hh in lst}
+                net = nxt
+            if len(steps) < 2 or not any(_is_capacitor(h) or _is_inductor(h) for grp, _ in steps for h in grp):
+                continue
+            key = tuple(sorted(h.ref for grp, _ in steps for h in grp))
+            if key in seen:
+                continue
+            seen.add(key)
+            far_pin = end[1] if end else None
+            start = min(pins, key=lambda p: math.dist((p.x, p.y), (far_pin.x, far_pin.y)) if far_pin else 0.0)
+            out.append(RFChain((ic, start), steps, shunts, end))
+    return out
 
 
 def tee_line(h: Footprint, nets) -> tuple[tuple[float, float, float, float], str, tuple[str, str]] | None:

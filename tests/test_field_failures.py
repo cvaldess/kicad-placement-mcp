@@ -3,6 +3,7 @@
 This file holds the synthetic cases and those on the public boards (BY1515, PRUEBA_INA). The cases on the author's
 private boards are kept outside the repository.
 """
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1105,3 +1106,55 @@ def test_f40_the_cli_writes_into_a_file_on_windows():
                         "orient", str(INA), "--only", "R31"], capture_output=True, env=env, timeout=120)
     assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
     assert "R31" in r.stdout.decode("utf-8") and "→" in r.stdout.decode("utf-8")
+
+
+# ------------------------------------------------------------------ F41
+
+C0201 = """(footprint "Capacitor_SMD:C_0201_0603Metric" (layer "F.Cu") (at 10 20)
+  (property "Reference" "C1" (at 0 -1 0))
+  (property "Value" "100n" (at 0 1 0))
+  (pad "" smd roundrect (at -0.345 0) (size 0.318 0.36) (layers "F.Paste") (roundrect_rratio 0.25))
+  (pad "" smd roundrect (at 0.345 0) (size 0.318 0.36) (layers "F.Paste") (roundrect_rratio 0.25))
+  (pad "1" smd roundrect (at -0.32 0) (size 0.46 0.4) (layers "F.Cu" "F.Mask") (roundrect_rratio 0.25)
+    (net "+3V3") (pintype "passive"))
+  (pad "2" smd roundrect (at 0.32 0) (size 0.46 0.4) (layers "F.Cu" "F.Mask") (roundrect_rratio 0.25)
+    (net "GND") (pintype "passive"))
+  (fp_rect (start -0.7 -0.35) (end 0.7 0.35) (layer "F.CrtYd"))
+)
+(footprint "Connector:Holes" (layer "F.Cu") (at 30 20)
+  (property "Reference" "J1" (at 0 -1 0))
+  (pad "" np_thru_hole circle (at -2.89 -1.23) (size 0.65 0.65) (drill 0.65) (layers "*.Cu" "*.Mask"))
+  (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "+3V3"))
+  (fp_rect (start -3.5 -2) (end 3.5 2) (layer "F.CrtYd"))
+)"""
+
+
+def test_f41_paste_only_pads_are_not_pads(tmp_path):
+    """F41: KiCad's 0201 footprints (and many QFNs) carry their paste apertures as pads of their own, with no number
+    and only F.Paste: a 0201 capacitor had four pads, so it was not a two-pad passive, and `place` left the 53 of a
+    private board in the pile (and `measure` called them a "doubtful outline"). A hole without copper still counts."""
+    from kicad_placement.place import is_movable
+    f = tmp_path / "f41.kicad_pcb"
+    f.write_text(f"(kicad_pcb (version 20260206) {C0201})", encoding="utf-8")
+    c1, j1 = read_board(f).footprints
+    assert [p.number for p in c1.pads] == ["1", "2"] and is_movable(c1, {})
+    assert [p.kind for p in j1.pads] == ["np_thru_hole", "smd"]
+
+
+# ------------------------------------------------------------------ F42
+
+def test_f42_the_letter_as_the_decimal_point():
+    """F42: values with the multiplier letter as the decimal point (IEC 60062): "4n3" was no inductance, so L432 of a
+    private board (4.3 nH between a SAW filter and the GNSS input) was no RF series part, and "1p5", "7p5" or "2u2"
+    were read as 1 pF, 7 pF and 2 µF."""
+    from kicad_placement.verify import farads, henries, rf_series_ends
+    assert henries("4n3") == pytest.approx(4.3e-9) and henries("2u2") == pytest.approx(2.2e-6)
+    assert henries("3R3") == pytest.approx(3.3e-6) and henries("SRR6038-3R3Y") is None
+    assert farads("1p5") == pytest.approx(1.5e-12) and farads("4u7 10V") == pytest.approx(4.7e-6)
+    assert farads("100n C0G") == pytest.approx(1e-7) and farads("DNP") == math.inf
+    saw = _footprint("FL1", 10, 10, [_pad("1", 9, 10, "IN"), _pad("2", 10, 11, "GND"), _pad("4", 11, 10, "OUT")])
+    l1 = _footprint("L1", 14, 10, [_pad("1", 13.5, 10, "OUT", w=0.5), _pad("2", 14.5, 10, "LNA_IN", w=0.5)])
+    l1.value = "4n3"
+    u1 = _footprint("U1", 20, 10, [_pad("1", 18.6, 10, "LNA_IN"), _pad("2", 20, 11.4, "GND"), _pad("3", 21.4, 10, "X")])
+    ends = rf_series_ends(l1, Board("x", "", [saw, l1, u1], box(0, 0, 30, 20)).nets())
+    assert [(h.ref, p.number) for h, p in ends] == [("FL1", "4"), ("U1", "1")]

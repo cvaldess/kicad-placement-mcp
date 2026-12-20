@@ -1,13 +1,15 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F40 (and
-improvements M1–M8) in the order they were found; each one is pinned by a test in
-[tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 in [tests/test_rf.py](tests/test_rf.py), M8 in
-[tests/test_sheets.py](tests/test_sheets.py)) or
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F42 (and
+improvements M1–M9) in the order they were found; each one is pinned by a test in
+[tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
+in [tests/test_sheets.py](tests/test_sheets.py)) or
 in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
 cases come from private boards and are described without them, except F37–F40 and M5–M8, found placing the
-passives of [4ch-RF-FE](https://github.com/JohnnyGOX17/4ch-RF-FE), a public RF board (MIT) not included here.
+passives of [4ch-RF-FE](https://github.com/JohnnyGOX17/4ch-RF-FE), a public RF board (MIT) not included here. F41,
+F42 and M9 come from a private board with bare RF chips, checked against the public reference layouts of their
+makers (Semtech's LR2012 evaluation module, Nordic's nRF54LM20 reference).
 
 ## Goal
 
@@ -207,6 +209,29 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    pad 1.6 mm farther from it than the RF pad. Before, the tool laid 5 of them along the line (10–23°), four with the
    cold pad nearer the line than the RF pad. Now all 8 are at 68–89°, the RF pad 0.3–1.4 mm from the line (theirs
    1.1–1.5) and the cold pad 2.0–3.0 mm (theirs 2.7–3.1).
+   A choke may also be fed from a supply pin of the very IC it feeds (the LR2012's PA regulator, VR_PA, feeds its RF
+   output through 12 nH): below 100 nH it is a choke, while a buck's inductor, which also goes back to its own IC, is
+   0.2 µH or more. Its regulator output is then one more stop on the ladder, after the choke: the smallest capacitor
+   goes to the choke's cold end and the next one to the pin (Semtech: 47 pF and 1 nF). Before, both went to the choke
+   and the pin had none (M9).
+   **Matching networks** (M9, `verify.rf_chains`, `place._lay_chains`): from each IC pin that leads into a series RF
+   part (a capacitor below 1 nF, an inductor below 1 µH, or a 0 Ω resistor, the series place of a π left to tune), the
+   network is walked node by node while there is one way on (parts in parallel count as one), up to the first pin
+   that is not a passive (a connector, an antenna, another IC). Each node keeps its shunts: passives to ground (an ESD
+   diode and DNP ones too) and the RF choke. Only two series groups or more, with a capacitor or an inductor among
+   them: a single series part is M6's, with its shunts (the bias-tee of M5 and M7, a USB line's 0 Ω with its ESD
+   diode, a crystal's 0 Ω with its load capacitor), and 0 Ω links alone are not a network. Before the greedy pass, with the IC and the end fixed, the network is laid as its line, as
+   the makers' reference layouts do: the series parts one after another, straight out of the pin along the IC's axes,
+   in the schematic's order, each one 0.25 mm or more past the last; parts in parallel alongside; each shunt with its
+   hot pad at its node, leaving the line as a T, alternating sides. When the end is no longer ahead the line turns
+   towards it, and when the way is blocked it turns along the other axis. A part that a rule places elsewhere (a
+   `zone`: the series inductor of a chip antenna, which its datasheet puts in the antenna's clearance), and what comes
+   after it, is laid from the far end backwards, its shunts at the far end's nodes. What has no room is left to the
+   greedy pass, and laid parts are not moved again by the improvement. On the private board, 28 parts of three
+   networks (the LR2012's transmit and receive lines to a U.FL, the nRF54LM20's to a chip antenna, a GNSS patch's
+   π to its LNA) are laid as lines; from each chip, the first parts are 0.03–0.8 mm from where the makers put them
+   (the ends differ: the connector and the antenna are elsewhere). Before, each part went on its own and the networks
+   came out scattered around the antenna. 4ch-RF-FE has no network (one series part per line) and comes out the same.
    A capacitor that a `near` ties to something that is not an IC (another capacitor, a diode, a resistor, a
    connector) is not decoupling: the `near` rules, unless a `decoupling` rule ties it to a pin (F34).
 3. **Owner from the schematic** (F19, bulk capacitors only): the part of its sheet, with a pin on the net, drawn nearest
@@ -381,16 +406,18 @@ times including reading the board.)
 - Input RC filters have no criterion of their own, only the `decoupling` rule. An automatic one ("to the only IC pin
   that receives the net") would take crystal capacitors next to the microcontroller instead of the crystal.
 - One side; anchors are not placed; flipping through IPC is untested.
-- RF, after M5–M7: M6 sees a line only when the parts at both ends are placed, and M7 only when both ends of the
-  choke's line stay where they are.
+- RF, after M5–M9: M6 sees a line only when the parts at both ends are placed, and M7 only when both ends of the
+  choke's line stay where they are. A matching network (M9) is laid only when its IC and its end are fixed, along
+  the IC's axes (no diagonal lines), and turning at most where the end or a blocked way asks for it; the line is
+  not a 50 Ω track, and the ground vias of its shunts are left to the copper pour.
 - Repeated sheets (M8): the first copy is placed without knowing it will be copied, and it is the one with the
   lowest reference, not the best one. A copy flipped to the other side, or whose fixed parts were not placed alike,
   is placed part by part. Channels drawn without a repeated sheet (copied by hand in the schematic) are not seen.
 
 ## Out of scope (for now)
 
-Placing anchors (annealing, several candidates with their score); double-sided placement; RF beyond M5–M7:
-matching networks of bare chips, antenna keepouts, ground via fences.
+Placing anchors (annealing, several candidates with their score); double-sided placement; RF beyond M5–M9:
+antenna keepouts drawn by the tool, ground via fences, track widths and impedances.
 
 ## Field failures
 
@@ -436,3 +463,5 @@ matching networks of bare chips, antenna keepouts, ground via fences.
 | F38 | with ICs on both sides, each capacitor went to the IC on the other side, where it could sit right under the pin | a pin on the capacitor's own side first |
 | F39 | without pin types (a KiCad 5 board), the pull-ups of a resistor network counted as IC pins and took capacitors from the ICs | a resistor network is not an IC |
 | F40 | with its output going to a file on Windows, the CLI wrote in cp1252, which has no Δ or →, and stopped at the first line | the CLI writes UTF-8 |
+| F41 | KiCad's 0201 footprints (and many QFNs) carry their paste apertures as pads of their own, with no number and no copper: a 0201 capacitor had 4 pads and was not a passive, so it was never placed | a pad with no copper layer is not a pad (a hole is) |
+| F42 | values with the multiplier letter as the decimal point (IEC 60062): "4n3" was no inductance and "1p5" was 1 pF | 4n3 = 4.3 nH, 2u2 = 2.2 µH, 1p5 = 1.5 pF |

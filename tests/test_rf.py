@@ -1,6 +1,8 @@
 """RF criteria taken from the 4ch-RF-FE board (MIT, KiCad 5.1, not in this repository), on synthetic boards:
-M5, the bias-tee of an RF amplifier; M6, RF series parts along their line; M7, the choke leaves its line as a T."""
+M5, the bias-tee of an RF amplifier; M6, RF series parts along their line; M7, the choke leaves its line as a T.
+M9, matching networks laid as a line, from the reference layouts of Semtech (LR2012) and Nordic (nRF54LM20)."""
 import math
+from dataclasses import replace
 
 import pytest
 from shapely.geometry import box
@@ -141,3 +143,128 @@ def test_m7_orient_turns_a_choke_with_its_cold_pad_towards_the_line():
     _, changes = orient(b)
     (c,) = [c for c in changes if c.ref == "L1"]
     assert tee_margin(b.by_ref()["L1"].move_to(32.75, 23.5, c.angle_after), "1", seg) >= 0.0
+
+
+def _ladder(j=(30, 20)):
+    """U1:3 → L1 (2.7 nH) → L2 (2.0 nH) → R1 (0 Ω, the series place of a π left to tune) → J1:1 at `j`, with a shunt
+    to ground at each node: C1, C2 and C3 (DNP). The passives start in a pile."""
+    jx, jy = j
+    j1 = Footprint("J1", "U.FL", "", jx, jy, 0.0, "F", [_pad("1", "N3", jx - 1, jy), _pad("2", "GND", jx + 1, jy)],
+                   box(jx - 1.8, jy - 1.0, jx + 1.8, jy + 1.0))
+    parts = [_ic("U1", 10, 20, ("X", "GND", "RF0")), j1]
+    for i, (ref, v, a, b) in enumerate((("L1", "2n7", "RF0", "N1"), ("C1", "1p5", "N1", "GND"),
+                                        ("L2", "2n0", "N1", "N2"), ("C2", "2p0", "N2", "GND"),
+                                        ("R1", "0R", "N2", "N3"), ("C3", "DNP", "N3", "GND"))):
+        parts.append(_two(ref, v, 5 + 3 * i, 34, a, b))
+    return Board("x", "", parts, box(0, 0, 40, 40))
+
+
+def _on(h, net):
+    return next(p for p in h.pads if p.net == net)
+
+
+def test_m9_a_ladder_is_one_chain():
+    """M9: the network is seen whole, from the IC's pin to the connector: three series groups (the 0 Ω one too) and a
+    shunt at each node (the DNP one too). M6 saw none of it: each series part has a shunt on both sides."""
+    from kicad_placement.verify import rf_chains
+    (ch,) = rf_chains(_ladder())
+    assert (ch.start[0].ref, ch.start[1].number, ch.end[0].ref, ch.end[1].number) == ("U1", "3", "J1", "1")
+    assert [([h.ref for h in grp], net) for grp, net in ch.steps] == [(["L1"], "N1"), (["L2"], "N2"), (["R1"], "N3")]
+    assert {net: [h.ref for h in lst] for net, lst in ch.shunts.items()} == {"N1": ["C1"], "N2": ["C2"], "N3": ["C3"]}
+
+
+def test_m9_one_series_part_or_only_links_is_not_a_network():
+    """M9: a single series part with its shunt (a private board: a USB line's 0 Ω with its ESD diode at the
+    connector; a crystal's 0 Ω with its load capacitor), or 0 Ω links alone, are not matching networks: laid as a line
+    from the IC's pin, the diode would have left the connector. A single series part is M6's."""
+    from kicad_placement.verify import rf_chains
+    j1 = Footprint("J1", "USB", "", 30, 20, 0.0, "F", [_pad("1", "N2", 29, 20), _pad("2", "GND", 31, 20)],
+                   box(28.2, 19.0, 31.8, 21.0))
+    one = [_ic("U1", 10, 20, ("X", "GND", "D")), j1, _two("R1", "0R", 5, 34, "D", "N2"),
+           _two("D1", "ESD", 8, 34, "N2", "GND")]
+    assert rf_chains(Board("x", "", one, box(0, 0, 40, 40))) == []
+    links = [_ic("U1", 10, 20, ("X", "GND", "D")), j1, _two("R1", "0R", 5, 34, "D", "N1"),
+             _two("R2", "0R", 8, 34, "N1", "N2"), _two("C1", "100p", 11, 34, "N1", "GND")]
+    assert rf_chains(Board("x", "", links, box(0, 0, 40, 40))) == []
+
+
+def test_m9_the_network_is_laid_as_a_line_with_its_shunts_as_a_t():
+    """M9 (the LR2012 module and the nRF54LM20 reference: the series parts one after another, straight out of the
+    pin, each shunt with its hot pad at its node): before, each part went on its own, scattered around the end."""
+    done, placed, no_room = place(_ladder(), improvements=1)
+    why = {c.ref: c.reason for c in placed}
+    assert no_room == []
+    assert [why[r] for r in ("L1", "L2", "R1")] == [f"RF chain U1:3 → J1:1: series {k} of 3" for k in (1, 2, 3)]
+    assert {why[r] for r in ("C1", "C2", "C3")} == {"RF chain U1:3 → J1:1: to ground at its node"}
+    hs = done.by_ref()
+    xs = [hs[r].x for r in ("L1", "L2", "R1")]
+    assert xs == sorted(xs) and all(abs(hs[r].y - 20) < 1e-6 and _axis(hs[r]) == 0 for r in ("L1", "L2", "R1"))
+    assert math.dist((_on(hs["L1"], "RF0").x, 20), (11.4, 20)) < 1.5               # right at U1:3
+    for c, (node, series) in {"C1": ("N1", "L1"), "C2": ("N2", "L2"), "C3": ("N3", "R1")}.items():
+        hot, there = _on(hs[c], node), _on(hs[series], node)                   # at the pad that leaves the node
+        assert _axis(hs[c]) == 90 and math.dist((hot.x, hot.y), (there.x, there.y)) < 1.0
+
+
+def test_m9_the_line_turns_towards_an_end_off_its_axis():
+    """M9 (the nRF54LM20 reference goes straight out of the chip; on a private board the chip antenna is off to one
+    side): when the end is no longer ahead, the line turns towards it instead of running past it."""
+    done, placed, no_room = place(_ladder((16, 26)), improvements=1)
+    hs = done.by_ref()
+    assert no_room == [] and _axis(hs["L1"]) == 0 and _axis(hs["R1"]) == 90
+    ends = [math.dist((_on(hs[r], n).x, _on(hs[r], n).y), (15, 26)) for r, n in (("L1", "N1"), ("L2", "N2"), ("R1", "N3"))]
+    assert ends == sorted(ends, reverse=True) and ends[-1] < 3.5
+
+
+def test_m9_a_part_with_a_rule_is_laid_from_the_far_end():
+    """M9 (a private board: the series 6.8 nH of a chip antenna, which its datasheet puts in the antenna's clearance):
+    the part a rule places elsewhere, and what comes after it, is laid from the far end backwards; its shunt goes to
+    the node there."""
+    rules = {"constraints": [{"type": "zone", "refs": ["R1"], "rect": [26, 18, 29, 22]}]}
+    done, placed, no_room = place(_ladder(), rules, improvements=1)
+    hs = done.by_ref()
+    assert no_room == [] and 26 < hs["R1"].x < 29 and hs["L2"].x < 17
+    far = _on(hs["R1"], "N3")
+    assert math.dist((far.x, far.y), (29, 20)) < 1.5
+    hot = _on(hs["C3"], "N3")
+    assert math.dist((hot.x, hot.y), (far.x, far.y)) < 1.0
+
+
+def _self_fed(choke="12n"):
+    """The LR2012's PA: its regulator output (U1:1, VR, power_out) feeds its own RF pin U1:3 through L4; the line goes on
+    through L1 and C1 to J1, C2 to ground. On VR, 47 pF and 1 nF."""
+    x, y = 10, 20
+    pads = [replace(_pad("1", "VR", x, y - 1.4, 0.6, 1.0), pin_type="power_out"), _pad("2", "GND", x, y + 1.4, 0.6, 1.0),
+            _pad("3", "RF0", x + 1.4, y), _pad("4", "X", x - 1.4, y)]
+    u1 = Footprint("U1", "IC", "QFN", x, y, 0.0, "F", pads, box(x - 2.2, y - 2.2, x + 2.2, y + 2.2))
+    j1 = Footprint("J1", "U.FL", "", 30, 20, 0.0, "F", [_pad("1", "N2", 29, 20), _pad("2", "GND", 31, 20)],
+                   box(28.2, 19.0, 31.8, 21.0))
+    parts = [u1, j1]
+    for i, (ref, v, a, b) in enumerate((("L1", "4n7", "RF0", "N1"), ("C1", "22p", "N1", "N2"), ("C2", "7p5", "N1", "GND"),
+                                        ("L4", choke, "VR", "RF0"), ("C5", "47p", "VR", "GND"), ("C6", "1n", "VR", "GND"))):
+        parts.append(_two(ref, v, 5 + 3 * i, 34, a, b))
+    return Board("x", "", parts, box(0, 0, 40, 40))
+
+
+def test_m9_a_choke_fed_from_the_ics_own_pin():
+    """M9 (the LR2012 module: L1, 12 nH, from VR_PA to RFO, at the start of the line as a T; C1, 47 pF, at its cold
+    end; C28, 1 nF, at pin 1): an inductor from the IC's own supply pin was not a choke (a buck's goes back to its VOS
+    pin), so it was laid as one more part, and both capacitors went to its cold end, leaving pin 1 without one. Below
+    100 nH it is a choke; a buck's (470 nH) still is not."""
+    from kicad_placement.verify import rf_choke
+    b = _self_fed()
+    ic, pin, cold = rf_choke(b.by_ref()["L4"], b.nets())
+    assert (ic.ref, pin.number, cold.number) == ("U1", "3", "1")
+    b470 = _self_fed("470n")
+    assert rf_choke(b470.by_ref()["L4"], b470.nets()) is None
+    done, placed, no_room = place(b, improvements=1)
+    why = {c.ref: c.reason for c in placed}
+    assert no_room == [] and why["L4"] == "RF chain U1:3 → J1:1: RF choke at its node"
+    assert why["C5"] == "decoupling of L4:1" and why["C6"] == "decoupling of U1:1"
+    hs = done.by_ref()
+    assert tee_margin_ok(hs["L4"])
+
+
+def tee_margin_ok(h):
+    """The choke leaves the line (y = 20) as a T: its RF pad nearer the line than its cold one."""
+    rf, cold = _on(h, "RF0"), _on(h, "VR")
+    return abs(cold.y - 20) - abs(rf.y - 20) >= 0.5
