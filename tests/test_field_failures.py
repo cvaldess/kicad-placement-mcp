@@ -1158,3 +1158,41 @@ def test_f42_the_letter_as_the_decimal_point():
     u1 = _footprint("U1", 20, 10, [_pad("1", 18.6, 10, "LNA_IN"), _pad("2", 20, 11.4, "GND"), _pad("3", 21.4, 10, "X")])
     ends = rf_series_ends(l1, Board("x", "", [saw, l1, u1], box(0, 0, 30, 20)).nets())
     assert [(h.ref, p.number) for h, p in ends] == [("FL1", "4"), ("U1", "1")]
+
+
+# ------------------------------------------------------------------ F43
+
+def _f43_board(c1, c2=None):
+    """U1:1 (VCC) on the right of the IC; C1 (1 µF, placed) at pose `c1` and, if given, C2 (100 nF, fixed) at `c2`."""
+    from dataclasses import replace as rep
+    def cap(ref, value, pose):
+        pads = [Pad("1", "VCC", -0.5, 0, 0.5, 0.5, 0.0, "rect", "smd", ("F.Cu",)),
+                Pad("2", "GND", 0.5, 0, 0.5, 0.5, 0.0, "rect", "smd", ("F.Cu",))]
+        return Footprint(ref, value, "", 0, 0, 0.0, "F", pads, box(-1.0, -0.4, 1.0, 0.4)).move_to(*pose)
+    u1 = Footprint("U1", "IC", "QFN", 10, 20, 0.0, "F",
+                   [rep(Pad("1", "VCC", 11.4, 20, 1.0, 0.3, 0.0, "rect", "smd", ("F.Cu",)), pin_type="power_in"),
+                    rep(Pad("2", "GND", 8.6, 20, 1.0, 0.3, 0.0, "rect", "smd", ("F.Cu",)), pin_type="power_in"),
+                    rep(Pad("3", "X", 10, 21.4, 0.3, 1.0, 0.0, "rect", "smd", ("F.Cu",)), pin_type="input")],
+                   box(8, 18, 12, 22))
+    parts = [u1, cap("C1", "1u", c1)] + ([cap("C2", "100n", c2)] if c2 else [])
+    return Board("x", "", parts, box(0, 0, 30, 30))
+
+
+@pytest.mark.parametrize("c1, c2", [((14.5, 21.5, 270.0), (13.0, 20.0, 0.0)),     # C2, fixed, blocked by C1
+                                    ((13.5, 20.8, 180.0), None)])                    # C1 blocked by its own pad
+def test_f43_a_blocked_capacitor_turns_where_it_is(c1, c2):
+    """F43 (a private board: C403 was re-placed because it was blocked, and then C404, of the next pin, was blocked by
+    its own other pad; C404 also blocked C416, an anchor under a TCXO; turning C404 a quarter freed both): after F21,
+    the capacitors left blocked, and those placed next to a blocked fixed one on its net, try their other quarter turns
+    where they are. Nothing measured again after F21, and only a blocked capacitor itself was ever moved."""
+    from kicad_placement.local_routing import Raster
+    from kicad_placement.place import Placed, _turn_in_place
+    from kicad_placement.verify import decoupling
+    b = _f43_board(c1, c2)
+    assert any(d["blocked"] for d in decoupling(b))
+    done = {"C1": Placed("C1", *c1, "decoupling of U1:1", "")}
+    out = _turn_in_place(b, b, done, {"C1"}, {"C1": "U1:1", "C2": "U1:1"}, Raster(b), b.outline.buffer(-0.5), set(),
+                         lambda ref, f, rest: [])
+    c = out.by_ref()["C1"]
+    assert (c.x, c.y) == c1[:2] and c.angle != c1[2] and done["C1"].angle == c.angle
+    assert not any(d["blocked"] for d in decoupling(out)) and "turned where it was" in done["C1"].reason

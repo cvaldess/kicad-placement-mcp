@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F42 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F43 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -267,6 +267,10 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 5. **Improvement**: each part is lifted and placed again with all the others in place (fixes chains the greedy pass
    leaves wrong). Then an orientation pass, and blocked decoupling is measured again and re-placed (F21). Two
    capacitors of the same pin, one blocking the other with no other site, are placed again the other way round (F33).
+   Last, the capacitors still blocked, and those placed within 3 mm of a blocked fixed capacitor on its net, try their
+   other quarter turns where they are; a turn stays if it fits and fewer capacitors within 6 mm are blocked (F43).
+   Re-placing one blocked capacitor can block the next one, and a fixed capacitor (an anchor) is blocked by where its
+   rail, a placed one, sits: only that one can free it.
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
    and says so. If that is more than 6 mm from the pin, it no longer decouples it: the capacitor first tries to share a
    pin of its kind that already has one, at a site where it is not blocked (F33). `no_room` always says why.
@@ -465,3 +469,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F40 | with its output going to a file on Windows, the CLI wrote in cp1252, which has no Δ or →, and stopped at the first line | the CLI writes UTF-8 |
 | F41 | KiCad's 0201 footprints (and many QFNs) carry their paste apertures as pads of their own, with no number and no copper: a 0201 capacitor had 4 pads and was not a passive, so it was never placed | a pad with no copper layer is not a pad (a hole is) |
 | F42 | values with the multiplier letter as the decimal point (IEC 60062): "4n3" was no inductance and "1p5" was 1 pF | 4n3 = 4.3 nH, 2u2 = 2.2 µH, 1p5 = 1.5 pF |
+| F43 | a capacitor re-placed because it was blocked blocked the next one, which also blocked an anchor capacitor; a quarter turn in place freed both | after re-placing, blocked capacitors and the placed rails of blocked fixed ones try their quarter turns in place |

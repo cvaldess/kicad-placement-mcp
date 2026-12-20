@@ -525,6 +525,9 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             c.x, c.y, c.angle, c.detail = round(cand.x, 3), round(cand.y, 3), cand.angle, detail
             c.reason = f"{before}{reason} (blocked with everything placed: re-placed)"
         result = replace(result, footprints=footprints)
+    if rotate:
+        result = _turn_in_place(board, result, done, rotate, assigned, raster, interior, exempt,
+                                lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
     # M8: repeated sheets (4ch-RF-FE: its four channels): each copy takes the placement of the first, moved like its
     #     fixed parts, where it fits
     result = _replicate(board, result, done, pend, rotate, assigned, rules, exempt, interior,
@@ -552,6 +555,67 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             if note := _near_note(result, hs[c.ref], rules):
                 c.reason += f"; {note}"
     return result, listing, no_room
+
+
+# ------------------------------------------------------------------ turning in place (F43)
+
+TURN_NEAR = 3.0     # mm: a placed capacitor this close to a blocked fixed one, on its net, may turn for it
+TURN_AROUND = 6.0   # mm: the capacitors whose blocking a turn may change, around the one that turns
+
+
+def _turn_in_place(board: Board, result: Board, done: dict, rotate: set, assigned: dict, raster, interior, exempt,
+                   restr_of) -> Board:
+    """F43: the capacitors left blocked at the end, and those placed next to a blocked fixed one on its net, try their
+    other quarter turns where they are; a turn stays if it fits and fewer capacitors around are blocked. Re-placing a
+    blocked capacitor (F21) can block another, and a fixed one is blocked by where a placed one sits: on a private
+    board, C403 was re-placed and then blocked C404, and C404 blocked C416, an anchor under a TCXO; turning C404 a
+    quarter freed both, but nothing measured again after F21, and only the blocked capacitor itself was moved."""
+    footprints = list(result.footprints)
+
+    def blocked(fps, refs) -> int:
+        return sum(1 for d in decoupling(replace(board, footprints=fps), assigned, raster, only=refs) if d["blocked"])
+
+    for _ in range(3):
+        hs = {h.ref: h for h in footprints}
+        stuck = [d["ref"] for d in decoupling(replace(board, footprints=footprints), assigned, raster) if d["blocked"]]
+        who: list[str] = []
+        for ref in stuck:
+            if ref in rotate:
+                who.append(ref)
+            elif ref in hs:
+                f = hs[ref]
+                mine = {p.net for p in f.pads if p.net and not is_ground(p.net)}
+                who += [r for r, g in hs.items() if r in rotate and _is_capacitor(g) and math.dist((g.x, g.y), (f.x, f.y))
+                        <= TURN_NEAR and mine & {p.net for p in g.pads}]
+        turned = False
+        for ref in dict.fromkeys(who):
+            k = next(i for i, h in enumerate(footprints) if h.ref == ref)
+            h = footprints[k]
+            around = {g.ref for g in footprints if _is_capacitor(g) and math.dist((g.x, g.y), (h.x, h.y)) <= TURN_AROUND}
+            others = footprints[:k] + footprints[k + 1:]
+            ob, rest = _Obstacles(others, exempt), replace(board, footprints=others)
+            now = blocked(footprints, around)
+            best, fewest = None, now
+            raster.lift(h)
+            for turn in (90.0, 180.0, 270.0):
+                c = h.move_to(h.x, h.y, (h.angle + turn) % 360.0)
+                if not _valid(rest, c, ob, interior, restr_of(ref, c, others)):
+                    continue
+                raster.put(c)
+                n = blocked(others + [c], around)
+                raster.lift(c)
+                if n < fewest:
+                    best, fewest = c, n
+            raster.put(best or h)
+            if best is not None:
+                footprints[k] = best
+                d = done[ref]
+                d.angle = best.angle
+                d.reason += f" (turned where it was: {now - fewest} fewer blocked around it)"
+                turned = True
+        if not turned:
+            break
+    return replace(result, footprints=footprints)
 
 
 # ------------------------------------------------------------------ matching networks (M9)

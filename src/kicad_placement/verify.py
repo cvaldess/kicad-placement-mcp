@@ -267,17 +267,18 @@ def mark_not_decoupling(board: Board, rules: dict | None) -> Board:
                                       for h in board.footprints])
 
 
-def decoupling(board: Board, assigned: dict | None = None, raster=None) -> list[dict]:
+def decoupling(board: Board, assigned: dict | None = None, raster=None, only=None) -> list[dict]:
     """Each decoupling capacitor (≤ DECOUPLING_RADIUS from its pin): route pin → capacitor → rail and whether the part
     itself blocks that path. Same criterion as the orientation step (orient.py). `raster`: one already painted with
-    `board` as it is (the placer's: painting another costs ~1 s)."""
+    `board` as it is (the placer's: painting another costs ~1 s). `only`: the references to measure (all of them if
+    None)."""
     from .orient import _evaluate, _targets, _window
     from .local_routing import Raster
     assigned = assign_decoupling(board, assigned)
     nets = board.nets()
     out = []
     for h in board.footprints:
-        if not _is_capacitor(h):
+        if not _is_capacitor(h) or (only is not None and h.ref not in only):
             continue
         objs, reason = _targets(board, h, nets, assigned.get(h.ref), assigned)
         pin = next((o for o in objs if o.exit is not None), None)
