@@ -94,6 +94,13 @@ class Footprint:
     not_decoupling: bool = field(default=False, compare=False)   # F34: a "near" ties it to something else (verify)
     switch_pads: tuple[str, ...] | None = field(default=None, compare=False)   # F47: its pads on a converter's switch
                                  # node, decided on the whole board (verify.mark_switch); None: not decided
+    # F49, decided on the whole board too (verify.mark_switch):
+    taps: tuple[str, ...] = field(default=(), compare=False)   # a converter IC: its power_out pins on the output of
+                                 # its own inductor (VOUT1 of a PMIC: they sense it; the capacitors go at the inductor)
+    returns: tuple[tuple[str, str, str], ...] = field(default=(), compare=False)   # a converter IC: (input pin, ground
+                                 # pad, switch pin) of each of its converters (PVDD, PVSS1, SW1; PVDD, PVSS2, SW2)
+    loop: tuple[str, str] | None = field(default=None, compare=False)   # an inductor: (IC, ground pad) of its
+                                 # converter; a capacitor: the one its ground pad closes the loop at (place._hot_loops)
     _boxes: dict = field(default_factory=dict, init=False, repr=False, compare=False)   # cache per margin
 
     @property

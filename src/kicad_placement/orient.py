@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from .model import Footprint, Pad, Board, frame, is_ground
 from .local_routing import MARGIN, Raster, Window, gap, length, blocks
 from .verify import (_constraint, EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
-                     mark_not_decoupling,
+                     mark_not_decoupling, mark_switch, decoupling_rules, loop_return,
                      is_connector, is_source, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
                      decoupling_net, rf_choke, rf_series_ends, tee_line, tee_margin, switch_pin)
 from .copper import AREA_MIN, BoardCopper
@@ -29,7 +29,10 @@ ANGLES = (0, 90, 180, 270)      # in the board's frame; see `rotations`
 MIN_GAIN = 0.2             # mm of cost; below it the current rotation is kept…
 REL_GAIN = 0.05            # …and also if it improves by less than this fraction (noise not worth reviewing)
 WEIGHT = {"pin": 1.5, "rail": 1.0, "signal": 1.0, "power": 0.7, "on_path": 0.5,
-          "fb": 3.0}       # pad going to the FB pin of a regulator: like a decoupling capacitor, and more (F8)
+          "fb": 3.0,       # pad going to the FB pin of a regulator: like a decoupling capacitor, and more (F8)
+          "return": 1.5,   # ground pad of a converter's input capacitor, to its ground pad: the other end of its pin (F49)
+          "return_out": 2.0}   # …and of its output one, placed after its inductor (F49: with 1, last of the
+                               # three, the nPM1300's ended 3.4 mm from PVSS1; with 2, 2.9, and the input ones stay)
 BLOCKING = 2.0             # mm of cost if the part itself gets in the way of a path
 NO_ROUTE = 10.0            # mm of cost if there is no route inside the window
 GAP_MIN = 1.0              # free mm² next to the ground pad for the fill to pick it up
@@ -57,6 +60,8 @@ class Target:
     name: str              # for explaining: "pin U3:16", "rail C12", "net X → R5"
     exit: tuple[float, float] | None = None     # tip where the track leaves the pin (only for "pin")
     ic: Footprint | None = None                 # the IC of that pin (only for "pin")
+    loop: bool = False                          # the ground pad closing a converter's loop (F49): its own pad in the
+                                                # way costs, but the capacitor is not "blocked" (that is its pin)
 
 
 def served(nets: dict, h: Footprint, ics=()) -> list[Footprint]:
@@ -128,9 +133,10 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
            only: set[str] | None = None) -> tuple[Board, list[Change]]:
     """`only`: limit to these references (the rest is not rotated, but counts as surroundings)."""
     rules = rules or {}
-    board = mark_not_decoupling(board, rules)          # F34
+    board = mark_switch(mark_not_decoupling(board, rules))          # F34, F49
     fixed = set(rules.get("anchors", []))
-    assigned = assign_decoupling(board, rules.get("decoupling"))   # the rules' ones rule; the rest, F13
+    assigned = assign_decoupling(board, decoupling_rules(board, rules))   # the rules' ones rule (F48: and the "near"
+                                                                          # ones); the rest, F13
     footprints = {h.ref: h for h in board.footprints}
     order = [h.ref for h in board.footprints if len(h.pads) == 2 and not h.locked and h.ref not in fixed
              and h.ref[:1].isalpha() and h.pads[0].net != h.pads[1].net and (only is None or h.ref in only)]
@@ -225,6 +231,8 @@ def _rail(board: Board, h: Footprint, net: str, nets: dict, mine: tuple[str, str
     for hh, p in nets.get(net, []):
         if hh.ref in (h.ref, mine[0]):
             continue
+        if p.number in hh.taps:     # F49: a converter's sense pin is not where the power comes from
+            continue
         pp = _own_pin(hh, net, nets)
         if pp is not None and assignment and hh.ref in assignment:
             pp = tuple(assignment[hh.ref].split(":", 1))
@@ -284,6 +292,11 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
                     hh, p = min(rail, key=lambda q: math.dist((q[1].x, q[1].y), (h.x, h.y)))
                     if math.dist((p.x, p.y), (h.x, h.y)) <= REACH:
                         objs.append(Target(pv.number, p, WEIGHT["rail"], f"rail {hh.ref}"))
+                ret = loop_return(board, h, f"{ic.ref}:{pin.number}")       # F49: its ground, to the converter's
+                if ret is not None:
+                    gp = next(p for p in h.pads if is_ground(p.net))
+                    objs.append(Target(gp.number, ret[1], WEIGHT["return" if ret[2] == "input" else "return_out"],
+                                       f"return {ret[0].ref}:{ret[1].number}", loop=True))
                 return objs, f"decoupling of {ic.ref}:{pin.number}{warning}"
     if (rf := rf_choke(h, nets)) is not None:       # M5: next to the pin it feeds; the rail does not pull
         ic, pin, cold = rf
@@ -361,7 +374,7 @@ def _evaluate(v: Window, h: Footprint, objs: list[Target]) -> tuple[float, str, 
             L = length(v, v.blocked(p.net, own), pg, dg)
         blocked = any(blocks(g, pg, dg) for r, g in own if r != p.net)
         meas["routes"][o.name] = None if L is None else round(L, 2)
-        meas["blocked"] |= blocked
+        meas["blocked"] |= blocked and not o.loop
         c = o.weight * (NO_ROUTE if L is None else L) + (BLOCKING if blocked else 0.0)
         cost += c
         parts.append(f"{o.name} {'no route' if L is None else f'{L:.2f} mm'}{' BLOCKED by its other pad' if blocked else ''}")

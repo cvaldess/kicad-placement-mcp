@@ -34,6 +34,7 @@ class Report:
     keepouts: list[dict] = field(default_factory=list)      # parts inside a KiCad keepout area (F18)
     fanout: list[dict] = field(default_factory=list)        # tracks that cross leaving a side of an IC (F44)
     switch: list[dict] = field(default_factory=list)        # converters' switch nodes, pin → inductor (F47)
+    loops: list[dict] = field(default_factory=list)         # converters' input and output loops, to their ground (F49)
     warnings: list[str] = field(default_factory=list)
 
     def summary(self) -> dict:
@@ -57,6 +58,7 @@ class Report:
             "hpwl_power": round(self.hpwl.get("power", 0), 1),
             "fanout_crossings": len(self.fanout),
             "switch_node_mm": max((d["mm"] for d in self.switch), default=0.0),
+            "loop_mm": max((d["input_mm"] for d in self.loops if d["input_mm"] is not None), default=0.0),
         }
         r["score"] = round(WEIGHTS["overlap"] * r["overlaps"] + WEIGHTS["overlap_mm2"] * r["overlap_mm2"]
                            + WEIGHTS["edge"] * r["edge"] + WEIGHTS["blocked"] * r["decoupling_blocked"]
@@ -71,21 +73,23 @@ class Report:
 
 def verify(board: Board, rules: dict | None = None) -> Report:
     rules = rules or {}
-    board = mark_not_decoupling(board, rules)
+    board = mark_switch(mark_not_decoupling(board, rules))      # F34, F47, F49
+    fixed = decoupling_rules(board, rules)                       # F48
     exempt = _expand(board, rules.get("edge_exempt", []))
     rep = Report()
     loose, pairs = overlap_exempt(rules)
     rep.overlaps = overlaps(board, exempt=_expand(board, loose), pairs=pairs)
     rep.edge = edge(board, rules.get("edge_mm", EDGE_MM), exempt)
-    rep.decoupling = decoupling(board, rules.get("decoupling"))
+    rep.decoupling = decoupling(board, fixed)
     rep.no_decoupling = pins_without_decoupling(board, rules.get("decoupling_exempt", ()))
     rep.hpwl = hpwl(board)
     rep.constraints = [_constraint(board, r) for r in rules.get("constraints", [])]
     from .copper import foreign_copper
     rep.vias, rep.tracks = foreign_copper(board, [h for h in board.footprints if _counts(h)])
     rep.keepouts = in_keepouts(board)
-    rep.fanout = fanout_crossings(board, rules.get("decoupling"))
+    rep.fanout = fanout_crossings(board, fixed)
     rep.switch = switch_nodes(board)
+    rep.loops = converter_loops(board)
     from .kicad_pcb import OUTLINE_WARNINGS, outline_warning    # the reader's speak of the board as read: measure the current one
     rep.warnings = [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \
         + dru_warnings(board, rules) + routed_warning(board) + decoupling_warnings(board, rules)
@@ -274,6 +278,46 @@ def mark_not_decoupling(board: Board, rules: dict | None) -> Board:
                                       for h in board.footprints])
 
 
+def near_decoupling(board: Board, rules: dict | None) -> dict[str, str]:
+    """F48: capacitor → "IC:pin" for a decoupling capacitor that a "near" ties to an IC, a pin of it or the IC itself:
+    the pin of its net on that IC nearest to what the "near" names (the strictest "near" if several). Without it the
+    pins were shared out as if the rule did not exist: on a private board C105, "near" its ground pad to PVSS1 of a
+    PMIC, was given another pin of its net 4 mm away and broke the rule, and another capacitor took the pin by PVSS1.
+    The "decoupling" rules rule."""
+    rules = rules or {}
+    fixed = rules.get("decoupling", {}) or {}
+    hs = board.by_ref()
+    nets = None
+    best: dict[str, tuple[float, str]] = {}
+    for r in rules.get("constraints", []):
+        if r.get("type") != "near":
+            continue
+        for mine, other in ((r.get("a"), r.get("b")), (r.get("b"), r.get("a"))):
+            c = str(mine or "").split(":", 1)[0]
+            o, _, n = str(other or "").partition(":")
+            h, ic = hs.get(c), hs.get(o)
+            if h is None or ic is None or c in fixed or not _is_capacitor(h) or h.not_decoupling \
+                    or len(ic.pads) < 3 or is_connector(ic) or is_ground(h.pads[0].net) == is_ground(h.pads[1].net):
+                continue
+            pv = next(p for p in h.pads if not is_ground(p.net))
+            nets = nets if nets is not None else board.nets()
+            pins = [q for x, q in decoupling_pins(pv.net, nets, h) if x.ref == ic.ref] if pv.net else []
+            if not pins:
+                continue
+            at = next(((q.x, q.y) for q in ic.pads if q.number == n), (ic.x, ic.y))
+            q = min(pins, key=lambda q: math.dist((q.x, q.y), at))
+            mx = float(r.get("max", math.inf))
+            if c not in best or mx < best[c][0]:
+                best[c] = (mx, f"{ic.ref}:{q.number}")
+    return {c: k for c, (_, k) in best.items()}
+
+
+def decoupling_rules(board: Board, rules: dict | None) -> dict[str, str]:
+    """The "decoupling" of the rules, plus what a "near" says (F48)."""
+    rules = rules or {}
+    return {**near_decoupling(board, rules), **(rules.get("decoupling", {}) or {})}
+
+
 def decoupling(board: Board, assigned: dict | None = None, raster=None, only=None) -> list[dict]:
     """Each decoupling capacitor (≤ DECOUPLING_RADIUS from its pin): route pin → capacitor → rail and whether the part
     itself blocks that path. Same criterion as the orientation step (orient.py). `raster`: one already painted with
@@ -441,6 +485,18 @@ def fan_pins(ic: Footprint) -> dict[str, tuple[float, float, float, float]]:
                 continue
         out[p.number] = (n, math.degrees(math.atan2(p.y - cy, p.x - cx)), cx, cy)
     return out
+
+
+def rim_pads(ic: Footprint) -> list[Pad]:
+    """F49: the pads of `ic` on its outermost rows along one of its axes (FAN_EDGE), its pins on the rim: not the
+    exposed pad nor the inner balls."""
+    xs, ys = [p.x for p in ic.pads], [p.y for p in ic.pads]
+    cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    c, s = math.cos(math.radians(ic.angle)), math.sin(math.radians(ic.angle))
+    loc = [((p.x - cx) * c - (p.y - cy) * s, (p.x - cx) * s + (p.y - cy) * c) for p in ic.pads]
+    lx, ly = [u for u, _ in loc], [v for _, v in loc]
+    return [p for p, (u, v) in zip(ic.pads, loc)
+            if min(max(lx) - u, u - min(lx), max(ly) - v, v - min(ly)) <= FAN_EDGE]
 
 
 def fan_through(ic: Footprint, nets, extra: Footprint | None = None) -> dict[str, bool]:
@@ -646,12 +702,41 @@ def switch_pin(h: Footprint, p: Pad, nets) -> tuple[Footprint, Pad] | None:
 
 def mark_switch(board: Board) -> Board:
     """F47: each inductor learns, from the whole board, which of its pads are on a switch node (`switch_pin` then
-    needs only the pins of the partial boards the placer works with)."""
+    needs only the pins of the partial boards the placer works with).
+    F49: and its converter: the inductor, the IC's ground pin nearest the switch pin (`loop`: PVSS1 of a PMIC, PGND
+    or GND of a buck); the IC, its input pin with that ground pin and the switch pin (`returns`) and its power_out pins
+    on the inductor's output when that output goes on to other ICs (`taps`). A ground pin on the rim (`rim_pads`): the
+    exposed pad under a QFN is reached through vias, not by the capacitor's pad, and with it as the target the input
+    capacitor of a GNSS chip took the side of another pin's (a private board). No ground pin on the rim, no
+    converter marks."""
     nets = board.nets()
-    return replace(board, footprints=[replace(h, switch_pads=tuple(p.number for p in h.pads
-                                                                   if switch_pin(h, p, nets) is not None))
-                                      if _is_inductor(h) and h.switch_pads is None else h
-                                      for h in board.footprints])
+    out = {h.ref: h for h in board.footprints}
+    for h in board.footprints:
+        if not _is_inductor(h) or h.switch_pads is not None:
+            continue
+        sws = [(p, s) for p in h.pads if (s := switch_pin(h, p, nets)) is not None]
+        out[h.ref] = replace(h, switch_pads=tuple(p.number for p, _ in sws))
+        if not sws:
+            continue
+        ic0, q = min((s for _, s in sws), key=lambda s: s[0].ref)
+        ic = out[ic0.ref]
+        near = lambda x: math.dist((x.x, x.y), (q.x, q.y))
+        gnd = min((x for x in rim_pads(ic) if is_ground(x.net)), key=near, default=None)
+        if gnd is None:
+            continue
+        own = {p.net for p in h.pads}
+        ins = min((x for x in ic.pads if x.pin_type == "power_in" and x.net and not is_ground(x.net)
+                   and x.net not in own), key=near, default=None)
+        # a tap only if the output goes on to other ICs: the DC/DC of a radio SoC feeds its own DECD, the load is
+        # inside and its capacitor goes at that pin (Nordic)
+        outs = {p.net for p in h.pads if p.number not in out[h.ref].switch_pads
+                and any(hh.ref != ic.ref and len(hh.pads) >= 3 and not is_connector(hh) for hh, _ in nets.get(p.net, []))}
+        taps = tuple(x.number for x in ic.pads if x.pin_type == "power_out" and x.net in outs)
+        out[h.ref] = replace(out[h.ref], loop=(ic.ref, gnd.number))
+        ret = ((ins.number, gnd.number, q.number),) if ins is not None else ()
+        out[ic.ref] = replace(ic, taps=tuple(dict.fromkeys(ic.taps + taps)),
+                              returns=tuple(dict.fromkeys(ic.returns + ret)))
+    return replace(board, footprints=[out[h.ref] for h in board.footprints])
 
 
 def switch_nodes(board: Board) -> list[dict]:
@@ -666,6 +751,98 @@ def switch_nodes(board: Board) -> list[dict]:
                 out.append({"ic": ic.ref, "pin": q.number, "inductor": h.ref, "pad": p.number,
                             "mm": round(p.polygon().distance(q.polygon()), 2)})
     return sorted(out, key=lambda d: (d["ic"], d["inductor"], d["pad"]))
+
+
+# ------------------------------------------------------------------ a converter's loops (F49)
+
+def tap_outputs(net: str, nets) -> list[tuple[Footprint, Pad]]:
+    """F49: the output pad of each inductor whose IC senses that output at a pin (a tap, `Footprint.taps`: VOUT1 of
+    the nPM1300). The output capacitors go there, where the current is, not at the tap: in the reference layout VOUT2
+    gets a track on the bottom layer and C8 sits at L2, in the opposite corner."""
+    members = nets.get(net, [])
+    tapped = {hh.ref for hh, q in members if q.number in hh.taps}
+    return [(hh, p) for hh, p in members if _is_inductor(hh) and hh.loop and hh.loop[0] in tapped
+            and hh.switch_pads and p.number not in hh.switch_pads]
+
+
+def loop_return(board: Board, h: Footprint, pin: str | None, bound: bool = False) -> tuple[Footprint, Pad, str] | None:
+    """F49: where the ground pad of capacitor `h`, decoupling `pin` ("U1:4"), closes a converter's loop: at the input
+    pin of a converter (its hot loop: the switched current flows input capacitor → high-side switch → … → its ground
+    pad) or at the output of its inductor, the converter's ground pad. → (IC, ground pad, "input" | "output") or None.
+    Two converters on the same input pin (the two bucks of a PMIC on PVDD): the one `h.loop` names (place binds one
+    capacitor to each, `_hot_loops`) or, if none, the nearest to its ground pad; with `bound`, then None."""
+    if pin is None or not _is_capacitor(h) or is_ground(h.pads[0].net) == is_ground(h.pads[1].net):
+        return None
+    r, _, n = pin.partition(":")
+    hs = board.by_ref()
+    x = hs.get(r)
+    if x is None:
+        return None
+    if _is_inductor(x):
+        if not x.loop or not x.switch_pads or n in x.switch_pads:
+            return None
+        key, kind = x.loop, "output"
+    else:
+        pads = list(dict.fromkeys(g for i, g, _ in x.returns if i == n))
+        if not pads:
+            return None
+        if h.loop is not None and h.loop[0] == r and h.loop[1] in pads:
+            key = h.loop
+        elif len(pads) == 1:
+            key = (r, pads[0])
+        elif bound:
+            return None
+        else:
+            gp = next(p for p in h.pads if is_ground(p.net))
+            key = (r, min(pads, key=lambda g: min(math.dist((q.x, q.y), (gp.x, gp.y)) for q in x.pads if q.number == g)))
+        kind = "input"
+    ic = hs.get(key[0])
+    pad = next((q for q in ic.pads if q.number == key[1]), None) if ic else None
+    return (ic, pad, kind) if pad is not None else None
+
+
+def converter_loops(board: Board) -> list[dict]:
+    """F49: each converter's two loops, measured at the ground: from the ground pad of its input capacitor and of its
+    output one (the nearest to the input pin and to the inductor's output, within DECOUPLING_RADIUS) to the IC's ground
+    pad nearest its switch pin. The input loop carries the switched current (TI, Nordic: as short as possible, the
+    capacitor's ground right at PGND/PVSS); converters sharing an input pin get one capacitor each.
+    → [{ic, pin (switch), inductor, ground, input, input_mm, output, output_mm}]: mm between copper, None if none."""
+    nets = board.nets()
+    hs = board.by_ref()
+    caps = [c for c in board.footprints if _is_capacitor(c) and is_ground(c.pads[0].net) != is_ground(c.pads[1].net)]
+
+    def near(net, at, g, taken=()):
+        best = None
+        for c in caps:
+            pv = next(p for p in c.pads if not is_ground(p.net))
+            if pv.net != net or c.ref in taken or math.dist((c.x, c.y), at) > DECOUPLING_RADIUS:
+                continue
+            gp = next(p for p in c.pads if is_ground(p.net))
+            mm = round(gp.polygon().distance(g.polygon()), 2)
+            if best is None or (mm, c.ref) < best:
+                best = (mm, c.ref)
+        return best
+
+    out, used = [], {}
+    for h in sorted((h for h in board.footprints if _is_inductor(h) and h.loop and h.switch_pads),
+                    key=lambda h: h.ref):
+        ic = hs.get(h.loop[0])
+        g = next((q for q in ic.pads if q.number == h.loop[1]), None) if ic else None
+        sw = switch_pin(h, next(p for p in h.pads if p.number == h.switch_pads[0]), nets)
+        if g is None or sw is None:
+            continue
+        ins = [i for i, gg, s in ic.returns if gg == g.number and s == sw[1].number] \
+            or [i for i, gg, _ in ic.returns if gg == g.number]
+        pin = next((q for q in ic.pads if ins and q.number == ins[0]), None)
+        inp = near(pin.net, (pin.x, pin.y), g, used.get((ic.ref, pin.number), ())) if pin is not None else None
+        if inp is not None:
+            used.setdefault((ic.ref, pin.number), set()).add(inp[1])
+        o = next((p for p in h.pads if p.number not in h.switch_pads), None)
+        outp = near(o.net, (o.x, o.y), g) if o is not None and o.net else None
+        out.append({"ic": ic.ref, "pin": sw[1].number, "inductor": h.ref, "ground": g.number,
+                    "input": inp[1] if inp else None, "input_mm": inp[0] if inp else None,
+                    "output": outp[1] if outp else None, "output_mm": outp[0] if outp else None})
+    return out
 
 
 # ------------------------------------------------------------------ the RF choke (M5)
@@ -974,6 +1151,7 @@ def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tu
     every = _power_pins(net, nets, h) + rf_feeds(net, nets)          # M5: the choke of an RF stage, a consumer
     if thick:
         every = every + switched_outputs(net, nets)
+    every = every + [x for x in tap_outputs(net, nets) if all(x[1] is not y[1] for y in every)]     # F49
     if not every:       # without an IC or buck on the net it is not decoupling: a normal passive, even if the schematic
         return [], []   # draws it next to a connector (BY1515: C19, an input one, goes with its "near" to D3, not 5 mm from J6:1)
     if mine := h.sheet_instance:      # M8: in KiCad 5, by the path (4ch-RF-FE: a 100 nF of channel 0 went to channel 1)
@@ -981,10 +1159,15 @@ def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tu
     if thick:
         owner, _ = schematic_owner(board, h, net, nets)
         if owner:
-            theirs = [x for x in every if x[0].ref == owner] or [(hh, p) for hh, p in nets.get(net, []) if hh.ref == owner]
+            theirs = [x for x in every if x[0].ref == owner] \
+                or [x for x in tap_outputs(net, nets) if x[0].loop[0] == owner] \
+                or [(hh, p) for hh, p in nets.get(net, []) if hh.ref == owner and p.number not in hh.taps]   # F49
             return theirs, theirs
-    source = {id(p) for hh, p in every if (_is_inductor(hh) and rf_choke(hh, nets) is None) or is_source(hh)
-              or is_switcher(hh, nets)}
+    # F49: on the output of a converter whose IC senses it (a tap), the source is its inductor, not that IC's other pins
+    # (VDDIO, the input of an LDO: loads; C108 of a private board went to VINLDO1 of the PMIC, not to L102)
+    tapped = {x.loop[0] for x, _ in tap_outputs(net, nets)}
+    source = {id(p) for hh, p in every if (_is_inductor(hh) and rf_choke(hh, nets) is None)
+              or (hh.ref not in tapped and (is_source(hh) or is_switcher(hh, nets)))}
     akin = [x for x in every if (id(x[1]) in source) == thick]
     return akin or every, every
 
@@ -1035,7 +1218,7 @@ def decoupling_pins(net: str, nets, own: Footprint | None) -> list[tuple[Footpri
     r = reset_pin(net, nets)
     if r is not None:
         return [r] if r[0] is not own else []
-    return _power_pins(net, nets, own) + rf_feeds(net, nets)
+    return _power_pins(net, nets, own) + rf_feeds(net, nets) + tap_outputs(net, nets)
 
 
 def decoupling_warnings(board: Board, rules: dict | None) -> list[str]:
@@ -1057,6 +1240,10 @@ def decoupling_warnings(board: Board, rules: dict | None) -> list[str]:
             why_not = f"{c} does not go from a net to ground; not applied"
         elif pin.net not in {q.net for q in h.pads}:
             why_not = f"{c} is not on the net of {dest} ({pin.net or 'no net'}); check it"
+        elif pin.number in hs[ic].taps:                                     # F49
+            where = ", ".join(f"{x.ref}:{p.number}" for x, p in tap_outputs(pin.net, nets) if x.loop[0] == ic)
+            why_not = (f"{dest} senses the output of a converter of {ic}: its output capacitors go at its inductor"
+                       f"{f' ({where})' if where else ''}, where the current is; check it")
         else:
             continue
         out.append(f"\"decoupling\" rule {c} → {dest}: {why_not}")
@@ -1165,7 +1352,7 @@ def _power_pins(net: str, nets, own: Footprint) -> list[tuple[Footprint, Pad]]:
     """IC pins (not connectors) of a power net: power_in/power_out, or all those of a source but its enable (F33)."""
     cand = [(h, p) for h, p in nets.get(net, [])
             if h is not own and len(h.pads) >= 3 and not is_connector(h) and not is_resistor_array(h)
-            and not is_enable(p)]
+            and not is_enable(p) and p.number not in h.taps]                  # F49
     pw = [(h, p) for h, p in cand if p.pin_type in ("power_in", "power_out") or is_source(h)]
     return pw or cand
 

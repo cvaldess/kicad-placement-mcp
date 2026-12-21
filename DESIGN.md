@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F47 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F49 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -140,6 +140,11 @@ usually goes wrong: the orientation of the passives and the decoupling.
   capacitor to ground: the output side has its capacitors, and an LC filter on a supply has them on both sides. The
   pin may be `power_out` in the symbol (DX_OUT of a GNSS chip, DCC of a radio SoC): those nets were taken for
   supplies. On the designer's finished boards the switch pad is 0.7 to 4 mm from its pin.
+- The loops of each converter (F49, `loops`; `loop_mm` is the largest input one, not in the score): the gap from the
+  ground pad of its input capacitor, and of its output one (the nearest to the input pin and to the inductor's output),
+  to the IC's ground pad nearest its switch pin (PVSS, PGND). The input loop carries the switched current; the
+  datasheets put that capacitor's ground right at the converter's ground pad. Two converters on one input pin get one
+  capacitor each.
 - HPWL by net class (signal, power), and a weighted score.
 
 ## Orientation (`orient`)
@@ -153,7 +158,10 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
 - **The capacitor goes on the path of the supply** (rail → capacitor pad → pin tip): the deviation from that line is
   measured too.
 - **The ground pad does not look for a via or a ground pin**: the ground pour collects it and stitching vias are added
-  at the end, where the pour does not reach. It only has to not block other nets and let the pour reach it.
+  at the end, where the pour does not reach. It only has to not block other nets and let the pour reach it. Except
+  that of a converter's capacitor (F49): it closes the converter's loop, so it pulls to the converter's ground pad
+  (weight 1.5 for the input capacitor, like its pin; 2 for the output one, placed after its inductor: with 1, the
+  nPM1300's ended 3.4 mm from PVSS1), and its own pad in the way costs, without counting as blocked.
 - **Rail** (F12): with a zone of its net, none (it comes through the plane). Otherwise the source (power output,
   regulator, a connector that is not a test point, a capacitor of a regulator pin) or the chain with another capacitor
   of the same pin. Never pull-ups, dividers, series resistors, diodes, test points or another IC's pins (F7).
@@ -191,7 +199,8 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
 Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 
 1. **Order**: the chokes of RF stages first (M5); then the input capacitor of each converter, then the inductors of
-   their switch nodes (F47); then parts tied to an anchor by a rule, strictest tolerance first; then decoupling,
+   their switch nodes (F47), then their output capacitors (F49); then parts tied to an anchor by a rule, strictest
+   tolerance first; then decoupling,
    smallest value first; then the rest, each time the one with most connections to what is already placed. A
    capacitor that a `decoupling` rule ties to a pin of a part placed in the same run (the output of a filter resistor
    or an inductor) waits for that part. If the part finds no site, the capacitor has none either, and says why (F35).
@@ -212,6 +221,25 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    what is already placed, where the output capacitors may be missing and the output would look like a second switch
    node (it reaches the enable pin of an LDO): which pads are on one is decided on the whole board first
    (`verify.mark_switch`).
+   **Converter loops** (F49). The nPM1300 has two bucks on one input pin (PVDD), each with its ground pad (PVSS1 next
+   to SW1, PVSS2 next to SW2). Its reference layout gives each buck its own input capacitor, in a column against pins
+   2–6 with its ground at its own PVSS, the inductors outside (SW tracks of ~2.5–3 mm, under the capacitors), and the
+   output capacitor at its inductor, its ground towards the same PVSS. With one input capacitor per pin, the second
+   buck's loop closed through the plane, and the design notes needed seven rules to get the rest. Now each converter
+   knows its ground pad (the IC's ground pin nearest its switch pin, on the rim: the exposed pad under a QFN is reached
+   through vias, and with it as the target a GNSS chip's input capacitor pushed the next pin's 1 mm further; without a
+   ground pin on the rim, no loop) and takes one input capacitor, bound to that pad (the one a `near` ties to it, if
+   any; then the one the schematic draws at the converter); a capacitor that does not move serves the converter whose
+   ground pad it has nearest. Its ground pad pulls to that pad (see Orientation), it may sit over the exits of its IC's
+   switch pins (with them, 9 mm of cost kept it from the column), and it takes the inductor's site when it gains more
+   than 1 mm of cost so (F47's reservation, a fraction of a mm on a private board, still holds). The output capacitor
+   (bulk, on the inductor's output, and one the placer would send to that pad anyway, the one the schematic draws there
+   first: the smallest bulk on a buck's output was a microcontroller's) goes right after its inductor, at its output
+   pad; last, the room was taken and its ground ended 4.5 mm from PVSS1. If it does not fit there, it waits for its
+   reserve site behind the rest: first, it took an input capacitor's. Of the seven converters on the comparison boards,
+   six closed their input loop from 2.5–4 mm to 0.55–2.9 mm (the designers', where measured: 0.94 to 4.7 mm) and the
+   seventh stays at 3.2 mm; one buck's switch node went from 2.1 to 4 mm, its input capacitor having taken the
+   inductor's site (its loop, 3.25 → 1.07 mm). Four boards stay identical; no score gets worse by more than 1 point.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -219,7 +247,14 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    (EN, ON, SHDN, CE…) tied to the supply is not one, unless the schematic types it as power: it takes no capacitor
    (F33). Large capacitors (≥ 1 µF) prefer regulators and converters. A buck converter is recognised by a pin to an
    inductor whose other pad is a supply; the inductor's output pad is a target for bulk capacitors (F19). The rules
-   can fix any assignment. While placing, each capacitor goes to a pin without one of its kind (bulk or small), and a
+   can fix any assignment, and a `near` from a capacitor to an IC (a pin of it, or the IC) names its pin: the one of
+   its net on that IC nearest to what the rule names (F48; before, the pins were shared out as if the rule did not
+   exist, and a capacitor tied by its ground pad to PVSS1 was given another pin 4 mm away). A converter IC's
+   `power_out` pin on the output of its own inductor that goes on to other ICs senses it (VOUT1 of the nPM1300: a
+   tap): it is not a decoupling pin, its place is the inductor's output pad, and on that output the IC's other pins
+   are loads, not sources (F49). If the output feeds only that IC (the DC/DC of a radio SoC into its DECD), the load
+   is inside and the pin keeps its capacitor. A `decoupling` rule tying a capacitor to a tap gets a warning. While
+   placing, each capacitor goes to a pin without one of its kind (bulk or small), and a
    bulk one with a doubtful owner leaves the pins another capacitor is bound to, by a rule or by its owner (F33).
    A capacitor that does not move already counts as the decoupling of its pin (F37). Among the pins left, a pin on
    the capacitor's own side comes first: on the other side it could sit right under the pin, and the via it needs is
@@ -456,8 +491,10 @@ times including reading the board.)
 - Input RC filters have no criterion of their own, only the `decoupling` rule. An automatic one ("to the only IC pin
   that receives the net") would take crystal capacitors next to the microcontroller instead of the crystal.
 - One side; anchors are not placed; flipping through IPC is untested.
-- The switch node (F47) is measured by its gap only, and the hot loop of a converter (input capacitor, input pin,
-  ground) only by the order: its capacitor goes first, as decoupling.
+- The switch node (F47) is measured by its gap only, and a converter's loops (F49) by the gap from each capacitor's
+  ground pad to the converter's ground pad: no loop area, one layer, and the ground through the pour.
+- A buck's output net named after the part (U4_VOUT, on to the rail through a 0 Ω) is not a power net: its output
+  capacitors are placed as plain passives, not at the inductor, and F49 does not bind them.
 - The order of the tracks leaving an IC (F44) is judged by angles round it and straight stretches, without obstacles
   and on one layer; the pairs placed again together are those of a crossing, not a whole side.
 - RF, after M5–M9: M6 sees a line only when the parts at both ends are placed, and M7 only when both ends of the
@@ -524,3 +561,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F45 | the orientation at the end turned a capacitor's pad away from the inductor pad a `near` tied it to | `orient` does not take a rotation that makes a `near` of the part worse |
 | F46 | an `outside` for C*, L*, R* (a path kept free next to a chip) made every part of the RF networks a ruled one: they were laid from their antennas backwards, 4 to 6.5 mm from the reference layouts | only a `near` or a `zone` lays a network from its far end |
 | F47 | the inductor of a GNSS chip's DC/DC (its switch pin `power_out` in the symbol) was placed like any part, after the capacitors of the next pins: its switch pad 3.9 mm from the pin, 1.2 mm with a `near` of 1 mm | `measure` reports each switch node; its pad pulls to its pin, and the inductor is placed after the converter's input capacitor and before the rest |
+| F48 | a capacitor tied by a `near` from its ground pad to PVSS1 of a PMIC was given another pin of its net 4 mm away (the pins were shared out as if the rule did not exist) and broke the rule; another capacitor took the pin by PVSS1 | a `near` from a decoupling capacitor to an IC names its pin: the one of its net on that IC nearest to what the rule names |
+| F49 | the two bucks of a PMIC share their input pin: one input capacitor for both, its ground 3 mm from either PVSS; the output capacitors went to the IC's VOUT pins, which only sense the output (one, tied by a rule, 7 mm from its inductor); the design notes needed seven rules | one input capacitor per converter, its ground pad pulling to the converter's ground pad, over the exits of the switch pins; the output one after its inductor, at its output pad; a `power_out` pin on its own inductor's output that goes on to other ICs senses it (no capacitor; a rule tying one gets a warning); `measure` reports the loops |

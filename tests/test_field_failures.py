@@ -1393,8 +1393,114 @@ def test_f47_the_input_capacitors_go_before_the_inductor():
     b = mark_switch(rep(b, footprints=b.footprints + [c4]))
     pend = {h.ref: h for h in b.footprints if h.ref != "U1"}
     hot = _hot_loops(b, pend, {})
-    assert hot == {"C2": ("U1:1", "L1")}                # the 4.7 µF, not the 100 nF
+    assert hot == {"C2": ("U1:1", "L1", ("U1", "4"))}   # the 4.7 µF, not the 100 nF; F49: its ground pad to GND
     order = _order(b, pend, [b.by_ref()["U1"]], {"C2": "U1:1"}, {}, first=list(hot))
     assert order.index("C2") < order.index("L1") < min(order.index("C1"), order.index("C4"))
     done, placed, no_room = place(_f47_board(), {})
     assert {c.ref: c.reason for c in placed}["C2"].startswith("decoupling of U1:1")
+
+
+def _f48_board():
+    """U1 at (10, 10) with VDD on both sides (pin 1 left, by GND pin 2; pin 3 right) and two 100 nF in a pile."""
+    from dataclasses import replace as rep
+
+    def pin(n, net, x, y, kind):
+        return rep(Pad(n, net, x, y, 1.0, 0.3, 0.0, "rect", "smd", ("F.Cu",)), pin_type=kind)
+
+    def cap(ref, x):
+        pads = [Pad(str(k + 1), net, x + (k - 0.5), 34, 0.5, 0.5, 0.0, "rect", "smd", ("F.Cu",))
+                for k, net in enumerate(("VDD", "GND"))]
+        return Footprint(ref, "100n", "", x, 34, 0.0, "F", pads, box(x - 1.0, 33.5, x + 1.0, 34.5))
+    u1 = Footprint("U1", "MCU", "QFN", 10, 10, 0.0, "F",
+                   [pin("1", "VDD", 8.6, 9.7, "power_in"), pin("2", "GND", 8.6, 10.3, "power_in"),
+                    pin("3", "VDD", 11.4, 10.0, "power_in")], box(8, 8, 12, 12))
+    return Board("x", "", [u1, cap("C1", 5), cap("C2", 9)], box(0, 0, 30, 30))
+
+
+def test_f48_a_near_to_an_ic_chooses_the_capacitors_pin():
+    """F48 (a private board: C105, "near" its ground pad to PVSS1 of a PMIC, was given another pin of its net 4 mm away
+    and broke the rule, and another capacitor took the pin by PVSS1). A "near" from a decoupling capacitor to an IC
+    names its pin: the one of its net on that IC nearest to what the rule names. Before, the pins were shared out as
+    if the rule did not exist: C1 went to the free pin 3, on the other side."""
+    from kicad_placement.place import place
+    from kicad_placement.verify import near_decoupling
+    rules = {"decoupling": {"C2": "U1:1"}, "constraints": [{"type": "near", "a": "C1:2", "b": "U1:2", "max": 1.0}]}
+    assert near_decoupling(_f48_board(), rules) == {"C1": "U1:1"}
+    done, placed, no_room = place(_f48_board(), rules)
+    assert {c.ref: c.reason for c in placed}["C1"].startswith("decoupling of U1:1")
+    rep = verify(done, rules)
+    assert {d["ref"]: d["pin"] for d in rep.decoupling}["C1"] == "1"
+    assert rep.summary()["constraints_broken"] == 0
+
+
+def _f49_board(load2: bool = True):
+    """U1, a PMIC at (20, 20) with two bucks on its left side (pitch 0.5): 1 VOUT1 (power_out, it senses V1), 2 PVSS1,
+    3 SW1, 4 PVDD, 5 SW2, 6 PVSS2; 7 VOUT2 (power_out) on its top side, far from SW2, as on the nPM1300. L1 and L2
+    (2.2 µH), C1 and C2 (10 µF) on PVDD, C3 on V1 and C4 on V2 (10 µF). U2 and U3 take V1 and V2 elsewhere (`load2`:
+    False, V2 feeds no other IC). The passives start in a pile below the board."""
+    from dataclasses import replace as rep
+
+    def pin(n, net, x, y, kind, w=0.8, h=0.25):
+        return rep(Pad(n, net, x, y, w, h, 0.0, "rect", "smd", ("F.Cu",)), pin_type=kind)
+
+    def two(ref, value, x, nets, size=(0.8, 0.9), pitch=1.6):
+        pads = [Pad(str(k + 1), net, x + (k - 0.5) * pitch, 44, *size, 0.0, "rect", "smd", ("F.Cu",))
+                for k, net in enumerate(nets)]
+        half = pitch / 2 + size[0] / 2 + 0.25
+        return Footprint(ref, value, "", x, 44, 0.0, "F", pads, box(x - half, 44 - size[1] / 2 - 0.25,
+                                                                    x + half, 44 + size[1] / 2 + 0.25))
+
+    def load(ref, net, y):
+        return Footprint(ref, "LOAD", "SOT", 34, y, 0.0, "F",
+                         [pin("1", net, 33, y, "power_in"), pin("2", "GND", 35, y, "power_in"),
+                          pin("3", f"X{ref}", 34, y + 1, "input")], box(32, y - 1, 36, y + 2))
+    left = [("1", "V1", "power_out"), ("2", "GND", "power_in"), ("3", "SW1", "passive"), ("4", "VSYS", "power_in"),
+            ("5", "SW2", "passive"), ("6", "GND", "power_in")]
+    u1 = Footprint("U1", "PMIC", "QFN", 20, 20, 0.0, "F",
+                   [pin(n, net, 17.6, 18.75 + 0.5 * k, kind) for k, (n, net, kind) in enumerate(left)]
+                   + [pin("7", "V2", 21.5, 17.6, "power_out", 0.25, 0.8)], box(17, 17, 23, 23))
+    parts = [u1, two("L1", "2u2", 4, ("SW1", "V1"), (1.0, 1.6), 2.4), two("L2", "2u2", 9, ("SW2", "V2"), (1.0, 1.6), 2.4),
+             two("C1", "10u", 14, ("VSYS", "GND")), two("C2", "10u", 18, ("VSYS", "GND")),
+             two("C3", "10u", 22, ("V1", "GND")), two("C4", "10u", 26, ("V2", "GND")), load("U2", "V1", 8)]
+    return Board("x", "", parts + ([load("U3", "V2", 32)] if load2 else []), box(0, 0, 40, 50))
+
+
+def test_f49_a_pmic_senses_its_outputs_and_each_buck_has_its_ground():
+    """F49 (a private board, nPM1300; its reference layout, fig. 59, 65 and 69 of the PS v1.3). A converter IC's
+    power_out pin on the output of its own inductor senses it (a tap): no capacitor of its own, its output capacitors
+    go at the inductor, where the current is, and a "decoupling" rule tying one to it gets a warning. Not when the
+    output feeds only that IC (a radio SoC's DC/DC into its DECD: the load is inside, its capacitor goes at the pin).
+    Each converter knows its ground: the IC's ground pad nearest its switch pin (PVSS1, PVSS2)."""
+    from kicad_placement.verify import mark_switch, decoupling_warnings, pins_without_decoupling, decoupling_pads
+    b = mark_switch(_f49_board())
+    hs = b.by_ref()
+    assert hs["U1"].taps == ("1", "7") and hs["U1"].returns == (("4", "2", "3"), ("4", "6", "5"))
+    assert (hs["L1"].loop, hs["L2"].loop) == (("U1", "2"), ("U1", "6"))
+    assert [d["pin"] for d in pins_without_decoupling(b) if d["ic"] == "U1"] == ["4"]     # its capacitors are in the pile
+    nets = b.nets()
+    assert [(h.ref, p.number) for h, p in decoupling_pads(b, hs["C4"], "V2", nets)[0]] == [("L2", "2")]
+    assert any("U1:7 senses the output" in w for w in decoupling_warnings(b, {"decoupling": {"C4": "U1:7"}}))
+    assert mark_switch(_f49_board(load2=False)).by_ref()["U1"].taps == ("1",)
+
+
+def test_f49_one_input_capacitor_per_converter_its_ground_at_its_own():
+    """F49: two converters on one input pin take one input capacitor each, its ground pad at its converter's ground
+    (on the private board, with one for both, the other buck's loop closed through the plane); they go against the
+    pins, over the exits of the switch pins, and the inductors outside (the reference: SW tracks of ~2.5-3 mm, under
+    the capacitors), and each output capacitor right after
+    its inductor, its ground towards the same pad. `measure` reports the loops (`loops`, `loop_mm`)."""
+    from kicad_placement.place import place
+    done, placed, no_room = place(_f49_board(), {})
+    why = {c.ref: c.reason for c in placed}
+    rep = verify(done)
+    loops = {d["inductor"]: d for d in rep.loops}
+    assert {loops["L1"]["input"], loops["L2"]["input"]} == {"C1", "C2"}
+    near, far = sorted((loops["L1"]["input_mm"], loops["L2"]["input_mm"]))
+    assert near <= 1.0 and far <= 2.5               # two 0603 do not both fit against pins 0.5 mm apart
+    assert (loops["L1"]["output"], loops["L2"]["output"]) == ("C3", "C4")
+    assert max(loops["L1"]["output_mm"], loops["L2"]["output_mm"]) <= 3.0
+    assert why["C3"].startswith("decoupling of L1:2") and why["C4"].startswith("decoupling of L2:2")
+    assert max(d["mm"] for d in rep.switch) <= 3.2
+    s = rep.summary()
+    assert (s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"]) == (0, 0, 0)
+    assert s["loop_mm"] == max(d["input_mm"] for d in rep.loops)
