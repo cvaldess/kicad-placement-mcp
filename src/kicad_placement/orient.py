@@ -13,12 +13,13 @@ A rotation is only accepted if it creates no new overlaps, brings no copper clos
 """
 from __future__ import annotations
 
+import fnmatch
 import math
 from dataclasses import dataclass, replace
 
 from .model import Footprint, Pad, Board, frame, is_ground
 from .local_routing import MARGIN, Raster, Window, gap, length, blocks
-from .verify import (EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
+from .verify import (_constraint, EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
                      mark_not_decoupling,
                      is_connector, is_source, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
                      decoupling_net, rf_choke, rf_series_ends, tee_line, tee_margin)
@@ -140,6 +141,12 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
     keepouts = [a for a in board.keepouts if a.forbids & {"footprints", "pads"}]   # nor put it in a keepout (F18)
     current = nets = None                           # rebuilt only when something rotates
     raster = Raster(board) if order else None       # copper of the whole board, painted once
+    nears: dict[str, list[dict]] = {}               # F45: the "near" rules of each part
+    for r in rules.get("constraints", []):
+        if r.get("type") == "near":
+            for ref in order:
+                if any(fnmatch.fnmatchcase(ref, str(r[k]).split(":")[0]) for k in ("a", "b")):
+                    nears.setdefault(ref, []).append(r)
     for _ in range(passes):
         changed = False
         for ref in order:
@@ -163,6 +170,7 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
             tee = tee_line(h, nets)
             off = off or (tee is not None and tee_margin(h, tee[1], tee[0]) < 0.0)
             best, cm, dm = h, (math.inf if off else c0), d0
+            excess = sum(_constraint(current, r)["excess"] for r in nears.get(ref, ()))
             for g in rotations(current, h, nets, [o.ic for o in objs if o.ic is not None], own=h.angle):
                 if abs(((g - h.angle) + 180) % 360 - 180) < 0.1:
                     continue
@@ -173,6 +181,10 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
                     continue
                 if any(a.inside(cand) is not None and a.inside(h) is None for a in keepouts):
                     continue
+                if ref in nears:   # F45: nor take a pad of a "near" away (C405:1 of a private board, from L401:2)
+                    trial = replace(current, footprints=[cand if f.ref == ref else f for f in current.footprints])
+                    if sum(_constraint(trial, r)["excess"] for r in nears[ref]) > excess + 1e-9:
+                        continue
                 c, det, _ = _evaluate(v, cand, objs)
                 if c < cm - MIN_GAIN and c < cm * (1 - REL_GAIN):
                     best, cm, dm = cand, c, det

@@ -868,7 +868,8 @@ def test_f33_each_regulator_input_gets_its_capacitor():
         "C3": "decoupling of U1:8", "C5": "decoupling of U3:8", "C7": "decoupling of U2:8", "C11": "decoupling of U4:6"}
     assert not no_room and not any(f"{u}:5" in r for r in reason.values() for u in ("U1", "U2", "U3"))
     s = verify(new, {"decoupling": asg}).summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.3)
+    # F44: 41.3 before, with 4 tracks crossing leaving the regulators and U7; now 1
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.6)
 
 
 @missing_by
@@ -887,7 +888,8 @@ def test_f33_two_capacitors_of_one_pin():
     assert (c["C5"]["x"], c["C5"]["y"], c["C5"]["angle"]) == (71.0, 74.0, 90.0)
     assert c["C4"]["reason"] == "decoupling of U2:8: no room next to U1:4, so it shares the pin"
     assert c["C5"]["reason"] == "decoupling of U2:8"
-    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.0
+    # F44: 59.0 before, with 3 tracks crossing leaving U2 and U5; now none
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.9
 
 @missing_by
 def test_f33_two_capacitors_of_one_pin_the_other_way_round(monkeypatch):
@@ -911,7 +913,7 @@ def test_f33_two_capacitors_of_one_pin_the_other_way_round(monkeypatch):
     assert (c["C5"]["x"], c["C5"]["y"], c["C5"]["angle"]) == (71.5, 71.0, 180.0)
     assert c["C4"]["reason"] == ("decoupling of U2:8 (placed again before C5, of the same pin, so that neither "
                                  "blocks the other)")
-    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.0
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.9   # F44
 
 
 # ------------------------------------------------------------------ F34
@@ -940,7 +942,7 @@ def test_f34_a_near_to_something_that_is_not_an_ic_rules():
     assert [c["excess"] for c in rep.constraints] == [0, 0]
     assert not {"C1", "C2"} & (set(asg) | {d["ref"] for d in rep.decoupling})
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.3)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.6)  # F44
 
 
 # ------------------------------------------------------------------ F35
@@ -964,7 +966,7 @@ def test_f35_a_decoupling_rule_to_a_passive_waits_for_it():
     reason = {c.ref: c.reason.split(";")[0] for c in placed}
     assert (reason["C1"], reason["C2"]) == ("decoupling of R37:2", "decoupling of R37:2")
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.3)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.6)  # F44
 
 
 def test_f35_its_pin_without_a_site():
@@ -1196,3 +1198,100 @@ def test_f43_a_blocked_capacitor_turns_where_it_is(c1, c2):
     c = out.by_ref()["C1"]
     assert (c.x, c.y) == c1[:2] and c.angle != c1[2] and done["C1"].angle == c.angle
     assert not any(d["blocked"] for d in decoupling(out)) and "turned where it was" in done["C1"].reason
+
+
+# ------------------------------------------------------------------ F44, F45
+
+def _f44_board(c1, c2, c3):
+    """U1 with three supply pins on its right side, top to bottom: 1 (VIN, a rail that goes on to U2), 2 (VDDA) and 3
+    (VDDB), these two ending at their capacitors; C1, C2 and C3 (one each) at poses `c1`, `c2`, `c3`."""
+    from dataclasses import replace as rep
+
+    def cap(ref, net, pose):
+        pads = [Pad("1", net, -0.5, 0, 0.5, 0.5, 0.0, "rect", "smd", ("F.Cu",)),
+                Pad("2", "GND", 0.5, 0, 0.5, 0.5, 0.0, "rect", "smd", ("F.Cu",))]
+        return Footprint(ref, "100n", "", 0, 0, 0.0, "F", pads, box(-1.0, -0.4, 1.0, 0.4)).move_to(*pose)
+
+    def pin(n, net, x, y, w, h, kind="power_in"):
+        return rep(Pad(n, net, x, y, w, h, 0.0, "rect", "smd", ("F.Cu",)), pin_type=kind)
+    u1 = Footprint("U1", "IC", "QFN", 10, 10, 0.0, "F",
+                   [pin("1", "VIN", 11.4, 9.6, 1.0, 0.3), pin("2", "VDDA", 11.4, 10.0, 1.0, 0.3),
+                    pin("3", "VDDB", 11.4, 10.4, 1.0, 0.3), pin("4", "GND", 8.6, 9.8, 1.0, 0.3),
+                    pin("5", "IO", 8.6, 10.2, 1.0, 0.3, "input")], box(8, 8, 12, 12))
+    u2 = Footprint("U2", "REG", "SOT", 25, 25, 0.0, "F",
+                   [pin(str(k + 1), net, 24 + k * 0.5, 25, 0.3, 1.0, "power_out" if net == "VIN" else "passive")
+                    for k, net in enumerate(("VIN", "GND", "A", "B", "C"))], box(23.5, 24, 27, 26))
+    return Board("x", "", [u1, u2, cap("C1", "VIN", c1), cap("C2", "VDDA", c2), cap("C3", "VDDB", c3)],
+                 box(0, 0, 30, 30))
+
+
+F44_RULES = {"decoupling": {"C1": "U1:1", "C2": "U1:2", "C3": "U1:3"}}
+F44_IN_ORDER = ((13.5, 8.5, 0.0), (13.5, 10.0, 0.0), (13.5, 11.5, 0.0))
+F44_CROSSED = ((13.5, 11.5, 0.0), (13.5, 10.0, 0.0), (13.5, 8.5, 0.0))       # C1 and C3 swapped
+
+
+@pytest.mark.parametrize("poses, expected", [
+    (F44_IN_ORDER, set()),
+    # C1's rail goes on to U2: out of the order of the pins it crosses both; C2 and C3 end at them: their stretches cross
+    (F44_CROSSED, {("U1:1 → C1:1", "U1:2 → C2:1"), ("U1:1 → C1:1", "U1:3 → C3:1"), ("U1:2 → C2:1", "U1:3 → C3:1")}),
+    # C3 beyond C2, a little above it: out of order, but both end there and its track goes round C2
+    ((F44_IN_ORDER[0], F44_IN_ORDER[1], (16.0, 9.9, 0.0)), set()),
+])
+def test_f44_measure_counts_the_tracks_that_cross_leaving_an_ic(poses, expected):
+    """F44 (a private board: the 4.7 µF input capacitor of pin 21 of a QFN stayed on its right, its rail going on to its
+    source, while the inductor and the capacitors of pins 22-24 went below it: crossings in the loop of its DC/DC,
+    which nothing measured)."""
+    rep = verify(_f44_board(*poses), F44_RULES)
+    assert {(c["a"], c["b"]) for c in rep.fanout} == expected
+    assert rep.summary()["fanout_crossings"] == len(expected)
+
+
+def test_f44_crossed_parts_are_placed_again_together():
+    """F44: re-placing one part at a time cannot reorder two crossed ones (each one's site is taken by the other); the
+    pair is placed again, in either order, and stays the way it costs least."""
+    from kicad_placement.local_routing import Raster
+    from kicad_placement.place import Placed, _untangle
+    from kicad_placement.verify import fanout_crossings
+    b = _f44_board(*F44_CROSSED)
+    done = {r: Placed(r, *p, f"decoupling of U1:{r[1]}", "") for r, p in zip(("C1", "C2", "C3"), F44_CROSSED)}
+    out = _untangle(b, b, done, set(done), dict(F44_RULES["decoupling"]), Raster(b), b.outline.buffer(-0.5), set(),
+                    set(), lambda ref, f, rest: [])
+    assert fanout_crossings(out, F44_RULES["decoupling"]) == []
+    assert any("tracks crossed leaving U1" in d.reason for d in done.values())
+
+
+def test_f44_a_crossing_costs_in_the_placer():
+    """F44: the cost a part is placed with counts its crossings, so the placer keeps away from them."""
+    from kicad_placement.place import CROSS_PENALTY, _costs
+    crossed = _costs(_f44_board(*F44_CROSSED), ["C1"], F44_RULES["decoupling"], F44_RULES, set())["C1"]
+    in_order = _costs(_f44_board(*F44_IN_ORDER), ["C1"], F44_RULES["decoupling"], F44_RULES, set())["C1"]
+    assert crossed - in_order >= 2 * CROSS_PENALTY - 1e-6
+
+
+def test_f45_orienting_does_not_take_the_pad_of_a_near_away():
+    """F45 (a private board: C405, VCORE, with "near" C405:1–L401:2 max 0.5, was placed with its VCORE pad at L401:2,
+    and the orientation at the end turned it towards its pin and left 1.35 mm): `orient` does not take a rotation that
+    makes a "near" of the part worse."""
+    from dataclasses import replace as rep
+    from kicad_placement.orient import orient
+    b = _f44_board(*F44_IN_ORDER)
+    rules = {**F44_RULES, "constraints": [{"type": "near", "a": "C2:1", "b": "C1:2", "max": 0.5}]}
+    c2 = b.by_ref()["C2"].move_to(13.5, 9.3, 180.0)          # its VDDA pad right under C1's ground pad, away from U1:2
+    b = rep(b, footprints=[c2 if h.ref == "C2" else h for h in b.footprints])
+    free, _ = orient(b, F44_RULES, only={"C2"})
+    assert free.by_ref()["C2"].angle != 180.0                   # without the rule, it turns its pad towards its pin
+    kept, _ = orient(b, rules, only={"C2"})
+    assert verify(kept, rules).constraints[0]["excess"] <= verify(b, rules).constraints[0]["excess"]
+
+
+def test_f44_conservative_does_not_move_for_crossings_alone():
+    """F44: `conservative` keeps what complies where the designer put it; the crossings leaving an IC alone do not move
+    it (the designer's finished boards keep 0 to 22 of them). Counting them, C1 and C2 moved here, and on a private
+    routed board a capacitor that complied moved 2.5 mm. Placing freely, they are untangled."""
+    from kicad_placement.place import place
+    b = _f44_board(*F44_CROSSED)
+    done, placed, _ = place(b, F44_RULES, conservative=True)
+    assert all(c.reason == "stays: already complies where it is" for c in placed)
+    assert verify(done, F44_RULES).summary()["fanout_crossings"] == 3
+    done, placed, _ = place(b, F44_RULES)
+    assert verify(done, F44_RULES).summary()["fanout_crossings"] == 0

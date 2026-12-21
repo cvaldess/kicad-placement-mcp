@@ -5,6 +5,7 @@ import fnmatch
 import math
 import re
 from dataclasses import asdict, dataclass, field, replace
+from typing import NamedTuple
 from pathlib import Path
 
 from shapely.geometry import box
@@ -31,6 +32,7 @@ class Report:
     tracks: list[dict] = field(default_factory=list)        # pads on a track of another net or within its clearance (F25)
     no_decoupling: list[dict] = field(default_factory=list) # power pins without a capacitor within the radius
     keepouts: list[dict] = field(default_factory=list)      # parts inside a KiCad keepout area (F18)
+    fanout: list[dict] = field(default_factory=list)        # tracks that cross leaving a side of an IC (F44)
     warnings: list[str] = field(default_factory=list)
 
     def summary(self) -> dict:
@@ -52,6 +54,7 @@ class Report:
             "hpwl_signal": round(self.hpwl.get("signal", 0), 1),
             "mst_signal": round(self.hpwl.get("mst_signal", 0), 1),
             "hpwl_power": round(self.hpwl.get("power", 0), 1),
+            "fanout_crossings": len(self.fanout),
         }
         r["score"] = round(WEIGHTS["overlap"] * r["overlaps"] + WEIGHTS["overlap_mm2"] * r["overlap_mm2"]
                            + WEIGHTS["edge"] * r["edge"] + WEIGHTS["blocked"] * r["decoupling_blocked"]
@@ -79,6 +82,7 @@ def verify(board: Board, rules: dict | None = None) -> Report:
     from .copper import foreign_copper
     rep.vias, rep.tracks = foreign_copper(board, [h for h in board.footprints if _counts(h)])
     rep.keepouts = in_keepouts(board)
+    rep.fanout = fanout_crossings(board, rules.get("decoupling"))
     from .kicad_pcb import OUTLINE_WARNINGS, outline_warning    # the reader's speak of the board as read: measure the current one
     rep.warnings = [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \
         + dru_warnings(board, rules) + routed_warning(board) + decoupling_warnings(board, rules)
@@ -380,6 +384,167 @@ def pins_without_decoupling(board: Board, exempt=()) -> list[dict]:
             if (reset or p.pin_type in ("power_in", "power_out")) and \
                     not any(math.dist((p.x, p.y), (c.x, c.y)) <= DECOUPLING_RADIUS for c in caps[net]):
                 out.append({"ic": ic.ref, "pin": p.number, "net": net})
+    return out
+
+
+# ------------------------------------------------------------------ the order of the tracks leaving a side (F44)
+
+FAN_RADIUS = DECOUPLING_RADIUS   # mm: a part on a pin's net this close to the pin is where that pin's track goes
+FAN_BEHIND = 135.0               # degrees round the IC from a side's normal: a target farther round does not count
+FAN_NEIGHBOURS = 90.0            # degrees round the IC: two pins farther apart than this do not compete (round a corner, yes)
+
+
+def is_fanned(h: Footprint) -> bool:
+    """An IC whose pins leave by its sides (F44)."""
+    return len(h.pads) >= 5 and not is_passive(h) and not is_connector(h) and not is_resistor_array(h)
+
+
+def wrap(a):
+    """Degrees to (-180, 180] (also numpy arrays)."""
+    return (a + 180.0) % 360.0 - 180.0
+
+
+FAN_EDGE = 0.3                   # mm: a square pad this close to the outermost pads, along an axis of its IC, is on that side
+
+
+def fan_pins(ic: Footprint) -> dict[str, tuple[float, float, float, float]]:
+    """F44: pin number → (normal of its side in degrees on screen, angle of the pin round the centre of the IC's pads,
+    centre x, centre y). The side is where the long axis of its pad points away from the centre. A
+    square pad (the corner pins of a QFN are custom pads, of which only the square anchor is read; a ball) is on the side
+    whose outermost pads it is at, if it is (FAN_EDGE): the exposed pad and the inner balls have none."""
+    xs, ys = [p.x for p in ic.pads], [p.y for p in ic.pads]
+    cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    f = (-ic.angle) % 90.0                       # the IC's axes on screen (KiCad turns counterclockwise, y down)
+    c, s = math.cos(math.radians(ic.angle)), math.sin(math.radians(ic.angle))
+    local = {p.number: ((p.x - cx) * c - (p.y - cy) * s, (p.x - cx) * s + (p.y - cy) * c) for p in ic.pads}
+    lx = [v[0] for v in local.values()]
+    ly = [v[1] for v in local.values()]
+    edges = ((max(lx), 0, 1, -ic.angle), (-min(lx), 0, -1, 180.0 - ic.angle),       # (outermost, axis, sign, normal)
+             (max(ly), 1, 1, 90.0 - ic.angle), (-min(ly), 1, -1, 270.0 - ic.angle))
+    out = {}
+    for p in ic.pads:
+        if not p.net or is_ground(p.net):
+            continue
+        if abs(p.width - p.height) > 1e-6 and p.shape != "custom":
+            t = math.radians(p.angle)
+            ux, uy = (math.cos(t), -math.sin(t)) if p.width > p.height else (math.sin(t), math.cos(t))
+            if ux * (p.x - cx) + uy * (p.y - cy) < 0:
+                ux, uy = -ux, -uy
+            a = math.degrees(math.atan2(uy, ux))
+            n = (f + 90.0 * round((a - f) / 90.0)) % 360.0
+        else:
+            gap, n = min((far - sign * local[p.number][axis], normal % 360.0) for far, axis, sign, normal in edges)
+            if gap > FAN_EDGE:
+                continue
+        out[p.number] = (n, math.degrees(math.atan2(p.y - cy, p.x - cx)), cx, cy)
+    return out
+
+
+def fan_through(ic: Footprint, nets, extra: Footprint | None = None) -> dict[str, bool]:
+    """F44: per net of `ic`, whether its tracks go on past the small parts (≤ 4 pads) hanging from the IC: the net, or
+    the far pad of one of those parts, reaches something else (a rail to its source, an RF line through its series
+    inductor). A track that ends at its part can go round another one's part; one that goes on cannot. `extra`: a part
+    not in `nets` yet (the one being placed)."""
+    mine = {p.net for p in ic.pads if p.net and not is_ground(p.net)}
+    hang = {h.ref: h for net in mine for h, _ in nets.get(net, []) if h is not ic and len(h.pads) <= 4}
+    if extra is not None and len(extra.pads) <= 4 and any(q.net in mine for q in extra.pads):
+        hang[extra.ref] = extra
+
+    def beyond(net: str) -> bool:
+        return any(h is not ic and h.ref not in hang for h, _ in nets.get(net, []))
+
+    out = {}
+    for net in mine:
+        go = beyond(net)
+        for h in hang.values():
+            if not go and any(q.net == net for q in h.pads):
+                go = any(beyond(q.net) for q in h.pads if q.net and q.net != net and not is_ground(q.net)
+                         and q.net not in mine)
+        out[net] = go
+    return out
+
+
+class Track(NamedTuple):
+    """F44: a track from a pin of an IC to a part next to it."""
+    normal: float       # of the pin's side, degrees on screen
+    pin: str
+    net: str
+    a: float            # angle of the pin round the centre of the IC's pads
+    t: float            # angle of the target pad
+    goes_on: bool       # `fan_through`
+    target: str         # "ref:pad"
+    px: float
+    py: float
+    tx: float
+    ty: float
+
+
+def fan_tracks(ic: Footprint, nets, assigned: dict | None = None, skip=()) -> list[Track]:
+    """F44: the tracks leaving `ic`: from a pin to each part of at most 4 pads on its net within FAN_RADIUS (not to the
+    capacitor another pin owns, by `assigned`)."""
+    assigned = assigned or {}
+    through = fan_through(ic, nets)
+    out = []
+    for num, (n, a, cx, cy) in fan_pins(ic).items():
+        p = next(q for q in ic.pads if q.number == num)
+        for h, q in nets.get(p.net, []):
+            if h is ic or len(h.pads) > 4 or h.ref in skip:
+                continue
+            if (k := assigned.get(h.ref)) and k != f"{ic.ref}:{num}":
+                continue
+            if math.dist((q.x, q.y), (p.x, p.y)) > FAN_RADIUS:
+                continue
+            t = math.degrees(math.atan2(q.y - cy, q.x - cx))
+            if abs(wrap(t - n)) <= FAN_BEHIND:
+                out.append(Track(n, num, p.net, a, t, through.get(p.net, False), f"{h.ref}:{q.number}", p.x, p.y,
+                                 q.x, q.y))
+    return out
+
+
+def _turn(ax, ay, bx, by, cx, cy):
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def segments_cross(ax, ay, bx, by, cx, cy, dx, dy):
+    """Segments a-b and c-d cross (strictly; also with numpy arrays)."""
+    return ((_turn(ax, ay, bx, by, cx, cy) * _turn(ax, ay, bx, by, dx, dy) < 0)
+            & (_turn(cx, cy, dx, dy, ax, ay) * _turn(cx, cy, dx, dy, bx, by) < 0))
+
+
+def out_of_order(a1: float, t1, a2: float, t2):
+    """The targets, round the IC, are not in the order of their pins (angles from the direction between the two pins,
+    so that a corner does not wrap them; `t1` may be an array)."""
+    r = a1 + wrap(a2 - a1) / 2
+    return (wrap(a1 - r) - wrap(a2 - r)) * (wrap(t1 - r) - wrap(t2 - r)) < 0
+
+
+def crossing(t1: Track, t2: Track) -> bool:
+    """Two tracks of neighbouring pins cross: if one goes on past its part (a rail to its source, an RF line), when
+    their targets are not in the order of their pins; if both end at their parts, when their straight stretches cross
+    (a target beyond another one is reached going round it, and the local routing already measures that detour)."""
+    if t1.net == t2.net or abs(wrap(t1.a - t2.a)) > FAN_NEIGHBOURS:
+        return False
+    if t1.goes_on or t2.goes_on:
+        return bool(out_of_order(t1.a, t1.t, t2.a, t2.t))
+    return bool(segments_cross(t1.px, t1.py, t1.tx, t1.ty, t2.px, t2.py, t2.tx, t2.ty))
+
+
+def fanout_crossings(board: Board, assigned: dict | None = None) -> list[dict]:
+    """F44: pairs of tracks that cross as they leave an IC, each to a part next to its pin (a private board: the input
+    capacitor of pin 21 on the right of a QFN, its rail going on to its source, and the inductor and capacitors of pins
+    22-24 below it: three crossings in the loop of its DC/DC). An approximation: no obstacles, one layer."""
+    nets = board.nets()
+    assigned = assign_decoupling(board, assigned)
+    out = []
+    for ic in board.footprints:
+        if not is_fanned(ic):
+            continue
+        tr = fan_tracks(ic, nets, assigned)
+        for i, t1 in enumerate(tr):
+            for t2 in tr[i + 1:]:
+                if crossing(t1, t2):
+                    out.append({"ic": ic.ref, "a": f"{ic.ref}:{t1.pin} → {t1.target}",
+                                "b": f"{ic.ref}:{t2.pin} → {t2.target}"})
     return out
 
 

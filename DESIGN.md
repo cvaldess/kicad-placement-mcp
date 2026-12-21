@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F43 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F46 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -125,6 +125,15 @@ usually goes wrong: the orientation of the passives and the decoupling.
 - Decoupling: each capacitor's pin, the local route from the pin to the capacitor, whether the capacitor's own pad
   blocks it, and whether the assignment is ambiguous. IC power pins without a capacitor within 6 mm.
 - Constraints and by how much they are missed; isolation barriers.
+- Tracks that cross as they leave an IC (F44, `fanout_crossings`; not in the score). A track goes from a pin to each
+  part of at most 4 pads on its net within 6 mm (not to the capacitor another pin owns). The side of a pin is where
+  the long axis of its pad points; a square pad (the corner pins of a QFN are custom pads, read as their square
+  anchor) is on the side whose outermost pads it is at. Two tracks of pins up to 90° apart round the IC (so round a
+  corner too) cross when, if one of them goes on past its part (a rail to its source, an RF line through its series
+  inductor), their targets round the IC are not in the order of their pins; when both end at their parts, when
+  their straight stretches cross. A target beyond another one is reached going round it, and the local routing already
+  measures that detour. An approximation: no obstacles, one layer. On the designer's finished boards it finds 0 to 22
+  per board, out of 8 to 170 short tracks: tracks that go round a part, or through a via.
 - HPWL by net class (signal, power), and a weighted score.
 
 ## Orientation (`orient`)
@@ -226,8 +235,9 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    hot pad at its node, leaving the line as a T, alternating sides. When the end is no longer ahead the line turns
    towards it, and when the way is blocked it turns along the other axis. A part that a rule places elsewhere (a
    `zone`: the series inductor of a chip antenna, which its datasheet puts in the antenna's clearance), and what comes
-   after it, is laid from the far end backwards, its shunts at the far end's nodes. What has no room is left to the
-   greedy pass, and laid parts are not moved again by the improvement. On the private board, 28 parts of three
+   after it, is laid from the far end backwards, its shunts at the far end's nodes; an `outside` only forbids a place
+   and does not count (F46). What has no room is left to the greedy pass, and laid parts are not moved again by the
+   improvement. On the private board, 28 parts of three
    networks (the LR2012's transmit and receive lines to a U.FL, the nRF54LM20's to a chip antenna, a GNSS patch's
    π to its LNA) are laid as lines; from each chip, the first parts are 0.03–0.8 mm from where the makers put them
    (the ends differ: the connector and the antenna are elsewhere). Before, each part went on its own and the networks
@@ -271,6 +281,18 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    other quarter turns where they are; a turn stays if it fits and fewer capacitors within 6 mm are blocked (F43).
    Re-placing one blocked capacitor can block the next one, and a fixed capacitor (an anchor) is blocked by where its
    rail, a placed one, sits: only that one can free it.
+   **Order of the tracks leaving an IC** (F44): every cost the placer weighs a site with (the quick one, the
+   finalists', a part where it is) adds 3 mm per crossing (`fanout_crossings`), like a foreign pin exit stepped on: a
+   detour or two vias. After F43, a part placed in this run whose track still crosses another one is placed again
+   together with the other one, if it moved in this run too, and with each of those of the pins within 30° of its own,
+   both in either order; the pair stays the way it costs least, if that is less than now and no capacitor within 6 mm
+   ends up blocked. One part at a time cannot reorder two: each one's site is taken by the other. On a private board,
+   the input capacitor of pin 21 of a QFN stayed on its right, its rail going on to its source, with the inductor and
+   the capacitors of pins 22-24 below it; and the capacitor of pin 5 went behind the TCXO, across its track, because
+   the sites below crossed the tracks of pins 6 and 7. In `conservative`, a part that complies where it is does not
+   move for crossings alone (the designer's finished boards keep 0 to 22): its gain is counted without them.
+   The orientation pass does not take a rotation that makes a `near` of the part worse (F45): with a pad in the rule,
+   it turned the capacitor's pad away from the inductor pad it had been placed at.
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
    and says so. If that is more than 6 mm from the pin, it no longer decouples it: the capacitor first tries to share a
    pin of its kind that already has one, at a site where it is not blocked (F33). `no_room` always says why.
@@ -410,6 +432,8 @@ times including reading the board.)
 - Input RC filters have no criterion of their own, only the `decoupling` rule. An automatic one ("to the only IC pin
   that receives the net") would take crystal capacitors next to the microcontroller instead of the crystal.
 - One side; anchors are not placed; flipping through IPC is untested.
+- The order of the tracks leaving an IC (F44) is judged by angles round it and straight stretches, without obstacles
+  and on one layer; the pairs placed again together are those of a crossing, not a whole side.
 - RF, after M5–M9: M6 sees a line only when the parts at both ends are placed, and M7 only when both ends of the
   choke's line stay where they are. A matching network (M9) is laid only when its IC and its end are fixed, along
   the IC's axes (no diagonal lines), and turning at most where the end or a blocked way asks for it; the line is
@@ -470,3 +494,6 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F41 | KiCad's 0201 footprints (and many QFNs) carry their paste apertures as pads of their own, with no number and no copper: a 0201 capacitor had 4 pads and was not a passive, so it was never placed | a pad with no copper layer is not a pad (a hole is) |
 | F42 | values with the multiplier letter as the decimal point (IEC 60062): "4n3" was no inductance and "1p5" was 1 pF | 4n3 = 4.3 nH, 2u2 = 2.2 µH, 1p5 = 1.5 pF |
 | F43 | a capacitor re-placed because it was blocked blocked the next one, which also blocked an anchor capacitor; a quarter turn in place freed both | after re-placing, blocked capacitors and the placed rails of blocked fixed ones try their quarter turns in place |
+| F44 | the capacitors and the inductor of a QFN's DC/DC went in an order that crossed their tracks (the input one, whose rail goes on, on the right; the others below); another capacitor went behind the TCXO, across its track; nothing measured it | `measure` counts the tracks that cross leaving an IC; the placer pays 3 mm per crossing and places crossed pairs again together |
+| F45 | the orientation at the end turned a capacitor's pad away from the inductor pad a `near` tied it to | `orient` does not take a rotation that makes a `near` of the part worse |
+| F46 | an `outside` for C*, L*, R* (a path kept free next to a chip) made every part of the RF networks a ruled one: they were laid from their antennas backwards, 4 to 6.5 mm from the reference layouts | only a `near` or a `zone` lays a network from its far end |

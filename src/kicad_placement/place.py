@@ -42,7 +42,8 @@ from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _coun
                      gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
                      fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone,
                      mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin,
-                     rf_chains)
+                     rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
+                     Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -54,6 +55,7 @@ EXIT_PENALTY = 3.0         # cost per foreign pin exit stepped on
 CONSTRAINT_PENALTY = 100.0  # cost per mm a "near" is exceeded: the design rules rule over lengths
 FEW_PIECES = 8             # `_real_hits`: an obstacle in up to this many pieces has them all tried at once
 TOUCH_MM = 1e-4            # quick filter: overlapping by less than this is touching (boxes and separating axes)
+CROSS_PENALTY = 3.0        # cost per pair of tracks that cross leaving one side of an IC (F44): a detour or two vias
 
 
 @dataclass
@@ -78,7 +80,7 @@ def _costs(board: Board, refs, assigned: dict, rules: dict, exempt: set) -> dict
         h = hs[ref]
         pin = tuple(assigned[ref].split(":", 1)) if ref in assigned else None
         raster.lift(h)
-        out[ref] = round(_score(board, nets, h, ob, pin, _constraints_of(ref, rules), raster), 2)
+        out[ref] = round(_score(board, nets, h, ob, pin, _constraints_of(ref, rules), raster, assigned), 2)
         raster.put(h)
     return out
 
@@ -263,7 +265,7 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             ob = _Obstacles(others, exempt)
             pin = tuple(assigned[ref].split(":", 1)) if ref in assigned else None
             raster.lift(h)
-            now = _score(current, nets, h, ob, pin, restr, raster)
+            now = _score(current, nets, h, ob, pin, restr, raster, assigned)
             r = _place_one(current, nets, h, ob, interior, assigned, served, restr, raster)
             if r is None or r[4] >= now:
                 raster.put(h)
@@ -440,21 +442,25 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             pin = tuple(assigned[ref].split(":", 1)) if ref in assigned else None
             restr = constraints(ref, h, others) + surroundings(ref)
             raster.lift(h)
-            now = _score(current, nets, h, ob, pin, restr, raster)
+            now = _score(current, nets, h, ob, pin, restr, raster, assigned)
             r = _place_one(current, nets, h, ob, interior, assigned, served, restr, raster)
             required = threshold
-            if ref in complied:                                      # it complied where it was: moving it has a price
-                required += MOVE_PENALTY * math.dist((r[0].x, r[0].y), (pend[ref].x, pend[ref].y)) if r else 0.0
-            if r is None or r[4] > now - required or (ref in complied and _stretches_fb(nets, pend[ref], r[0])):
+            gain = now - r[4] if r else 0.0
+            if ref in complied and r:                                # it complied where it was: moving it has a price
+                required += MOVE_PENALTY * math.dist((r[0].x, r[0].y), (pend[ref].x, pend[ref].y))
+                # F44: and the crossings leaving an IC do not move it (the designer's finished boards keep 0 to 22)
+                gain -= CROSS_PENALTY * (_crossings_of(current, nets, h, pin, assigned)
+                                         - _crossings_of(current, nets, r[0], pin, assigned))
+            if r is None or gain < required or (ref in complied and _stretches_fb(nets, pend[ref], r[0])):
                 raster.put(h)
                 continue
             cand, reason, detail, _, _ = r
             if ref in complied and ref in staying:
-                why[ref] = f"complied, but gains {now - r[4]:.1f} mm of cost"
+                why[ref] = f"complied, but gains {gain:.1f} mm of cost"
             elif ref in nudged:
-                why[ref] = f"where it was: {nudged.pop(ref)}; nudged, but gains {now - r[4]:.1f} mm of cost"
+                why[ref] = f"where it was: {nudged.pop(ref)}; nudged, but gains {gain:.1f} mm of cost"
             elif ref in staying:
-                why[ref] = f"broke a \"near\" and now there is room: gains {now - r[4]:.1f} mm of cost"
+                why[ref] = f"broke a \"near\" and now there is room: gains {gain:.1f} mm of cost"
             if ref in why:
                 reason = f"{why[ref]} → {reason}"
             raster.put(cand)
@@ -528,6 +534,8 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
     if rotate:
         result = _turn_in_place(board, result, done, rotate, assigned, raster, interior, exempt,
                                 lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
+        result = _untangle(board, result, done, rotate, assigned, raster, interior, exempt, served,
+                           lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
     # M8: repeated sheets (4ch-RF-FE: its four channels): each copy takes the placement of the first, moved like its
     #     fixed parts, where it fits
     result = _replicate(board, result, done, pend, rotate, assigned, rules, exempt, interior,
@@ -618,6 +626,113 @@ def _turn_in_place(board: Board, result: Board, done: dict, rotate: set, assigne
     return replace(result, footprints=footprints)
 
 
+# ------------------------------------------------------------------ crossed pairs, placed again together (F44)
+
+UNTANGLE_ROUNDS = 2
+UNTANGLE_SPAN = 30.0       # degrees round the IC: a part crossed is also tried with the movable ones of pins this close
+
+
+def _untangle(board: Board, result: Board, done: dict, rotate: set, assigned: dict, raster, interior, exempt, served,
+              restr_of) -> Board:
+    """F44: a part placed in this run whose track crosses another one leaving an IC is placed again together with the
+    other one, if that one was placed in this run too, and with each of those of the pins next to its own
+    (UNTANGLE_SPAN), both in either order; the pair stays the way it costs least (`_score`, crossings included), if
+    that is less than now and no capacitor around ends up blocked. Re-placing one at a time cannot reorder them: on a
+    private board, the capacitor of pin 5 of a QFN went behind its TCXO, across the TCXO's track, because the sites
+    below it crossed the tracks of pins 6 and 7."""
+    footprints = list(result.footprints)
+
+    def at(fps, ref):
+        return next(k for k, h in enumerate(fps) if h.ref == ref)
+
+    def cost(fps, refs) -> float:
+        total = 0.0
+        for ref in refs:
+            k = at(fps, ref)
+            h, others = fps[k], fps[:k] + fps[k + 1:]
+            rest = replace(board, footprints=others)
+            pin = tuple(assigned[ref].split(":", 1)) if ref in assigned else None
+            raster.lift(h)
+            total += _score(rest, rest.nets(), h, _Obstacles(others, exempt), pin, restr_of(ref, h, others), raster,
+                            assigned)
+            raster.put(h)
+        return total
+
+    def blocked(fps, refs) -> int:
+        return sum(1 for d in decoupling(replace(board, footprints=fps), assigned, raster, only=refs) if d["blocked"])
+
+    for _ in range(UNTANGLE_ROUNDS):
+        pairs = []
+        current = replace(board, footprints=footprints)
+        nets, every = current.nets(), assign_decoupling(current, assigned)
+        for u in current.footprints:
+            if not is_fanned(u):
+                continue
+            tr = fan_tracks(u, nets, every)
+            for i, t1 in enumerate(tr):
+                for t2 in tr[i + 1:]:
+                    if not crossing(t1, t2):
+                        continue
+                    for x, y in ((t1, t2), (t2, t1)):
+                        rx, ry = x.target.split(":")[0], y.target.split(":")[0]
+                        if rx not in rotate:
+                            continue
+                        mates = [ry] if ry in rotate else []
+                        mates += [z.target.split(":")[0] for z in tr if abs(wrap(z.a - x.a)) <= UNTANGLE_SPAN]
+                        for rz in mates:
+                            if rz != rx and rz in rotate and (pair := (min(rx, rz), max(rx, rz), u.ref)) not in pairs:
+                                pairs.append(pair)
+        moved, touched = False, set()
+        for a, b, ic in pairs:
+            if {a, b} & touched:            # measured before one of them moved: next round
+                continue
+            ia, ib = at(footprints, a), at(footprints, b)
+            A, B = footprints[ia], footprints[ib]
+            rest = [x for k, x in enumerate(footprints) if k not in (ia, ib)]
+            around = {g.ref for g in footprints if _is_capacitor(g) and min(math.dist((g.x, g.y), (A.x, A.y)),
+                                                                             math.dist((g.x, g.y), (B.x, B.y))) <= TURN_AROUND}
+            now, stuck = cost(footprints, [a, b]), blocked(footprints, around)
+            raster.lift(A)
+            raster.lift(B)
+            best = None
+            for first, second in ((A, B), (B, A)):
+                cur = replace(board, footprints=rest)
+                r1 = _place_one(cur, cur.nets(), first, _Obstacles(rest, exempt), interior, assigned, served,
+                                restr_of(first.ref, first, rest), raster)
+                if r1 is None:
+                    continue
+                raster.put(r1[0])
+                cur = replace(board, footprints=rest + [r1[0]])
+                r2 = _place_one(cur, cur.nets(), second, _Obstacles(rest + [r1[0]], exempt), interior, assigned, served,
+                                restr_of(second.ref, second, rest + [r1[0]]), raster)
+                if r2 is not None:
+                    raster.put(r2[0])
+                    fps = rest + [r1[0], r2[0]]
+                    c = cost(fps, [a, b])
+                    if c < (best[0] if best else now - MIN_GAIN) and blocked(fps, around | {a, b}) <= stuck:
+                        best = (c, r1, r2)
+                    raster.lift(r2[0])
+                raster.lift(r1[0])
+            if best is None:
+                raster.put(A)
+                raster.put(B)
+                continue
+            _, r1, r2 = best
+            for r, mate in ((r1, r2[0].ref), (r2, r1[0].ref)):
+                cand, reason, detail, _, _ = r
+                raster.put(cand)
+                footprints[at(footprints, cand.ref)] = cand
+                d = done[cand.ref]
+                before = d.reason.split(" → ")[0] + " → " if " → " in d.reason else ""
+                d.x, d.y, d.angle, d.detail = round(cand.x, 3), round(cand.y, 3), cand.angle, detail
+                d.reason = f"{before}{reason} (placed again with {mate}: tracks crossed leaving {ic})"
+            moved = True
+            touched |= {a, b}
+        if not moved:
+            break
+    return replace(result, footprints=footprints)
+
+
 # ------------------------------------------------------------------ matching networks (M9)
 
 CHAIN_SLIDE = 2.0          # mm a part may slide along its line, from touching what comes before, to find room
@@ -668,6 +783,12 @@ def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: li
     todo = set(pending)
     nets = board.nets()
     out: dict[str, tuple[Footprint, str]] = {}
+
+    def ruled(ref: str) -> bool:
+        """A rule places it elsewhere: a "near" or a "zone". An "outside" only forbids a place (F46: on a private board,
+        one for C*, L*, R* turned every part of every chain into a ruled one, and the lines were laid from their
+        antennas backwards)."""
+        return any(c[0] in ("near", "zone") for c in _constraints_of(ref, rules))
 
     def put(h: Footprint, c: Footprint, why: str):
         placed.append(c)
@@ -734,8 +855,8 @@ def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: li
         name = f"{ic.ref}:{pin.number} → {ch.end[0].ref}:{ch.end[1].number}" if ch.end else f"{ic.ref}:{pin.number}"
         total = len(ch.steps)
         before = [pin.net] + [net for _, net in ch.steps[:-1]]          # the net before each series group
-        ruled = [i for i, (grp, _) in enumerate(ch.steps) if any(_constraints_of(h.ref, rules) for h in grp)]
-        cut = ruled[0] if ruled and ch.end else total
+        first = [i for i, (grp, _) in enumerate(ch.steps) if any(ruled(h.ref) for h in grp)]
+        cut = first[0] if first and ch.end else total
         end = (ch.end[1].x, ch.end[1].y) if ch.end else None
         nodes, whole = run(ch.steps[:cut], pin.net, pin, _axes(ic.angle), (end, _towards(ic, pin)), name, total,
                            list(range(1, cut + 1)))
@@ -750,7 +871,7 @@ def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: li
             for j, s in enumerate(h for h in shunts if h.ref in todo):
                 # at the node where its rules put it (the far end's), else at the near end's; if it has no room there,
                 # at the other one (the node between both ends has a pad at each)
-                where = [x for w in ((tail, nodes) if _constraints_of(s.ref, rules) else (nodes, tail))
+                where = [x for w in ((tail, nodes) if ruled(s.ref) else (nodes, tail))
                          for x in w.get(net, [])]
                 sides = (1, -1) if j % 2 == 0 else (-1, 1)
                 offs = sorted(((u, sg * (CHAIN_SIDE[0] + k * CHAIN_STEP)) for u in CHAIN_ALONG for sg in sides
@@ -1018,11 +1139,96 @@ class _Obstacles:
 # ------------------------------------------------------------------ placing one part
 
 def _score(board: Board, nets: dict, c: Footprint, obst: _Obstacles, pin: tuple | None, restr=(),
-           raster=None) -> float:
-    """Cost of a part where it is: local routing of its connections + foreign pin exits it steps on."""
+           raster=None, assigned: dict | None = None) -> float:
+    """Cost of a part where it is: local routing of its connections + foreign pin exits it steps on + "near" + tracks
+    it crosses leaving the side of an IC (F44)."""
     objs, _ = _targets(board, c, nets, f"{pin[0]}:{pin[1]}" if pin else None)
     cost = _evaluate(_window(board, c, objs, raster), c, objs)[0] if objs else 0.0
-    return cost + EXIT_PENALTY * _steps_on_exits(c, obst) + _exact_constraint_penalty(board, c, restr)
+    return (cost + EXIT_PENALTY * _steps_on_exits(c, obst) + _exact_constraint_penalty(board, c, restr)
+            + CROSS_PENALTY * _crossings_of(board, nets, c, pin, assigned))
+
+
+def _crossings_of(board: Board, nets: dict, c: Footprint, pin: tuple | None, assigned: dict | None) -> int:
+    """The tracks of part `c`, where it is, that cross others leaving an IC (F44)."""
+    keys = [tuple(pin)] if pin else []
+    return _crossings_at(_fan(board, c, nets, assigned or {}, keys), c, keys[0] if keys else None, keys)
+
+
+# ------------------------------------------------------------------ the order of the tracks leaving a side (F44)
+
+def _fan(board: Board, h: Footprint, nets: dict, assigned: dict, keys=()) -> list[tuple]:
+    """F44: the tracks `h` would bring to the ICs, with those already leaving each of them → [(pad of `h`, pin key,
+    its track with the target still to place (`verify.Track`), the tracks of that IC on other nets)]. On the net of the
+    pins in `keys` (those a decoupling capacitor may serve), its pad goes only to them. `nets`: without `h`."""
+    own = {tuple(k) for k in keys}
+    sides: dict[str, dict] = {}
+    tracks: dict[str, list] = {}
+    through: dict[str, dict] = {}
+    out = []
+    for q in h.pads:
+        if not q.net or is_ground(q.net):
+            continue
+        members = [(u, p) for u, p in nets.get(q.net, []) if u.ref != h.ref and is_fanned(u)]
+        if any((u.ref, p.number) in own for u, p in members):
+            members = [(u, p) for u, p in members if (u.ref, p.number) in own]
+        for u, p in members:
+            if u.ref not in sides:
+                sides[u.ref] = fan_pins(u)
+                tracks[u.ref] = fan_tracks(u, nets, assigned, skip={h.ref})
+                through[u.ref] = fan_through(u, nets, extra=h)
+            if p.number not in sides[u.ref]:
+                continue
+            n, a, cx, cy = sides[u.ref][p.number]
+            mine = Track(n, p.number, q.net, a, 0.0, through[u.ref].get(q.net, False), f"{h.ref}:{q.number}", p.x, p.y,
+                         cx, cy)               # tx, ty: the IC's centre, from which the target's angle is taken
+            out.append((q.number, (u.ref, p.number), mine, [o for o in tracks[u.ref] if o.net != q.net]))
+    return out
+
+
+def _crossing(m, t, x, y, o):
+    """`verify.crossing` of track `m` (its target at angle `t`, at `x`, `y`: arrays of candidates) with track `o`."""
+    if o.net == m.net or abs(wrap(m.a - o.a)) > FAN_NEIGHBOURS:
+        return np.zeros(len(t), dtype=bool)
+    if m.goes_on or o.goes_on:
+        return out_of_order(m.a, t, o.a, o.t)
+    return segments_cross(m.px, m.py, x, y, o.px, o.py, o.tx, o.ty)
+
+
+def _crossings(fan: list[tuple], pos: dict, ip=None, keys=()) -> np.ndarray:
+    """F44: per candidate, pairs of tracks that would cross leaving an IC (`verify.crossing`). `pos`: pad number →
+    (x, y) arrays of the candidates; `ip`: per candidate, the index in `keys` of the pin a decoupling capacitor goes
+    to."""
+    n = len(next(iter(pos.values()))[0])
+    out = np.zeros(n)
+    mine = []
+    for pad, key, m, others in fan:
+        x, y = pos[pad]
+        t = np.degrees(np.arctan2(y - m.ty, x - m.tx))
+        use = (np.hypot(x - m.px, y - m.py) <= FAN_RADIUS) & (np.abs(wrap(t - m.normal)) <= FAN_BEHIND)
+        if key in keys:
+            use = use & (ip == keys.index(key)) if ip is not None else np.zeros(n, dtype=bool)
+        for o in others:
+            out += use & _crossing(m, t, x, y, o)
+        mine.append((key, m, t, x, y, use))
+    for i, (k1, m1, t1, x1, y1, u1) in enumerate(mine):     # its own pads, to two pins of one IC (an inductor between them)
+        for k2, m2, t2, x2, y2, u2 in mine[i + 1:]:
+            if k1[0] != k2[0] or m1.net == m2.net or abs(wrap(m1.a - m2.a)) > FAN_NEIGHBOURS:
+                continue
+            if m1.goes_on or m2.goes_on:
+                out += u1 & u2 & out_of_order(m1.a, t1, m2.a, t2)
+            else:
+                out += u1 & u2 & segments_cross(m1.px, m1.py, x1, y1, m2.px, m2.py, x2, y2)
+    return out
+
+
+def _crossings_at(fan: list[tuple], c: Footprint, pin: tuple | None, keys=()) -> float:
+    """`_crossings` of a part where it is (`pin`: the one it decouples)."""
+    if not fan:
+        return 0.0
+    keys = [tuple(k) for k in keys]
+    pos = {p.number: (np.array([p.x]), np.array([p.y])) for p in c.pads}
+    ip = np.array([keys.index(tuple(pin))]) if pin is not None and tuple(pin) in keys else None
+    return float(_crossings(fan, pos, ip, keys)[0])
 
 
 def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interior, assigned: dict,
@@ -1061,10 +1267,12 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
             if other is not None:
                 parts.append(_fine_grid(other.bounds, margin=r[3] + 3.0, step=FINE_STEP))
     cand = _dedup(np.concatenate(parts))
+    keys = [k for k, _ in pins]
+    fan = _fan(board, h, nets, assigned, keys)          # F44
     for rel in ({g: h.move_to(0.0, 0.0, g) for g in r} for r in rels):
         rows = []
         for g, hr in rel.items():
-            rows.append(_filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board, restr, reserve))
+            rows.append(_filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board, restr, reserve, fan))
         every = [f for f in rows if f is not None]
         if not every:
             continue
@@ -1099,6 +1307,7 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
             if unblocked and meas and meas["blocked"]:
                 continue
             cost += EXIT_PENALTY * _steps_on_exits(c, obst) + _exact_constraint_penalty(board, c, restr)   # pin access, rules
+            cost += CROSS_PENALTY * _crossings_at(fan, c, pin, keys)                                        # F44
             evaluated.append((cost + cs[i] * 0.05, cost, i, c, reason, detail, pin))   # 0.05·quick = tie-break
         for _, cost, i, c, reason, detail, pin in sorted(evaluated, key=lambda e: round(e[0], 9)):
             if _valid(board, c, obst, interior, restr):
@@ -1269,7 +1478,7 @@ def _dedup(c: np.ndarray) -> np.ndarray:
     return c[idx]                     # in key order, like the np.unique by rows from before
 
 
-def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, restr=(), reserve=False):
+def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, restr=(), reserve=False, fan=()):
     """Candidates `cand` of `h` turned `g` (`hr`, at the origin) that pass the quick checks, with their quick cost. A
     part turned off the 90° steps fills about half of its box: against the edge, a barrier or a keepout area it is
     measured with its box along its own axes (`_own_box`), and against an "outside" zone with its convex hull, or it
@@ -1386,6 +1595,9 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
         if lst:
             d = np.min(np.stack([np.hypot(px - tx, py - ty) for _, (tx, ty) in lst], axis=1), axis=1)
             cost += lst[0][0] * d
+    if fan:                                                  # F44: tracks crossed leaving the side of an IC
+        cost += CROSS_PENALTY * _crossings(fan, {p.number: (X + p.x, Y + p.y) for p in hr.pads},
+                                           ip if pins else None, [k for k, _ in pins])
     return X, Y, np.full(len(X), g, dtype=float), cost, ip
 
 

@@ -229,6 +229,20 @@ def test_m9_a_part_with_a_rule_is_laid_from_the_far_end():
     assert math.dist((hot.x, hot.y), (far.x, far.y)) < 1.0
 
 
+def test_f46_an_outside_rule_does_not_lay_a_chain_from_the_far_end():
+    """F46 (a private board: an "outside" for C*, L*, R*, to keep a 0.8 mm path free next to another chip): a rule that
+    only forbids a place does not place a part elsewhere, so the chain is still laid from the IC's pin. Before, every
+    part of every chain counted as ruled and the lines were laid from their antennas backwards, 4 to 6.5 mm from the
+    reference layouts."""
+    free = place(_ladder(), improvements=1)[0].by_ref()
+    rules = {"constraints": [{"type": "outside", "refs": ["C*", "L*", "R*"], "rect": [1, 1, 2, 2]}]}
+    done, placed, no_room = place(_ladder(), rules, improvements=1)
+    hs = done.by_ref()
+    assert no_room == []
+    assert {r: (hs[r].x, hs[r].y, hs[r].angle) for r in ("L1", "L2", "R1", "C1", "C2", "C3")} == {
+        r: (free[r].x, free[r].y, free[r].angle) for r in ("L1", "L2", "R1", "C1", "C2", "C3")}
+
+
 def _self_fed(choke="12n"):
     """The LR2012's PA: its regulator output (U1:1, VR, power_out) feeds its own RF pin U1:3 through L4; the line goes on
     through L1 and C1 to J1, C2 to ground. On VR, 47 pF and 1 nF."""
