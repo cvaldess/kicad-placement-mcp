@@ -152,6 +152,10 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
         return _constraints_of(ref, rules) + _forbidden(bs, h, others) + with_vias + with_keepouts + tees.get(ref, [])
 
     hot = _hot_loops(board, pend, assigned, rules)          # F47, F49
+    # F52: an inductor between two switch pins goes outside its converter's capacitors: its input one does not leave
+    #      it the front of its pins (on a private board, the loop LXA → GND_DCC → VBAT went from 0.5 to 1.7 mm so)
+    hot = {c: (k, None if ind in pend and _two_switch_pins(pend[ind]) else ind, loop) for c, (k, ind, loop) in hot.items()}
+    hot.update(_switched_outputs(board, pend, assigned, hot))   # F52
     for c, (k, _, loop) in hot.items():
         assigned[c] = k
         if loop is not None:                                # F49: its ground pad, to its converter's
@@ -324,6 +328,19 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
                     for hh, q in feeds:
                         claimed.setdefault((hh.ref, q.number), set()).add(c.ref)
 
+    # F53: the pin each pending decoupling capacitor goes to, if only one (by a rule, or the only one it would serve)
+    wanted: dict[tuple[str, str], list[str]] = {}
+    for ref, h in pend.items():
+        net = _decoupling_of(h, nets0, assigned)
+        if not net or ref in staying:
+            continue
+        keys = [tuple(assigned[ref].split(":", 1))] if ref in assigned else \
+            [(x.ref, q.number) for x, q in decoupling_pads(board, h, net, nets0)[0]]
+        if len(keys) == 1:
+            wanted.setdefault(keys[0], []).append(ref)
+    leaves = {ref for ref, h in pend.items() if not _decoupling_of(h, nets0, assigned)
+              and any(x[0] == "near" for x in _constraints_of(ref, rules))}
+
     # M9: the matching networks, laid as their lines before anything else takes the room around the RF pins
     laid: set[str] = set()
     if not conservative:
@@ -362,6 +379,9 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
                                       raster, claimed=claimed) if r is not None else None
                     if free is not None and free[4] < r[4] - HOT_GAIN:
                         r = free
+            if r is None and ref in leaves:
+                r = _leave_room(current, ref, pend, wanted, placed, ob, interior, assigned, served, restr, raster,
+                                claimed, constraints)
             if r is None:
                 r = _place_one(current, current.nets(), pend[ref], ob, interior, assigned, served, restr, raster,
                                claimed=claimed)
@@ -1195,6 +1215,55 @@ def _hot_loops(board: Board, pend: dict, assigned: dict,
     return out
 
 
+LEAVE_TRIES = 4            # sites a part tries so as not to take a decoupling capacitor's (F53)
+OUTPUT_REACH = 1.5         # mm: from a switch pin, the outputs of a converter whose inductor joins two of them (F52)
+
+
+def _two_switch_pins(h: Footprint) -> bool:
+    """F52: inductor `h` joins two switch pins of its converter (a buck-boost, a SIMO)."""
+    return bool(h.loop and h.switch_pads and len(h.switch_pads) == len(h.pads))
+
+
+def _switched_outputs(board: Board, pend: dict, assigned: dict, hot: dict) -> dict[str, tuple[str, None, tuple]]:
+    """F52: the capacitors of the outputs of a converter whose inductor joins two of its switch pins (a buck-boost, the
+    SIMO of a LoRa radio: LXA and LXB). Its outputs are pins of the IC, the `power_out` ones next to the switch pins
+    (OUTPUT_REACH: VDCC1 and VPAX1, not the regulators of its PA or its TCXO on other sides), and their capacitors
+    close the switching loop: they go before the inductor, with the input one (`_order`), bound to their pin and to
+    the converter (`loop`: they may cover its IC's pin exits, `_steps_on_exits`), and the inductor outside. On a
+    private board, with the inductor first, at both its switch pins, it took the front of VPAX1 and its capacitor went
+    2.9 mm away (the designer: 1.95); the radio's notes ask the inductor at least 1.5 mm from the chip, and its
+    reference board has the capacitors against the pins and the inductor 4 mm out. One per output pin, as
+    `_output_loops`. Capacitor → (pin,
+    None, (IC, ground pad)): without the reservation of the inductor's site (`place`)"""
+    nets = board.nets()
+    hs = board.by_ref()
+    out: dict[str, tuple[str, None, tuple]] = {}
+    for r in sorted(pend):
+        h = pend[r]
+        if not _two_switch_pins(h) or h.loop[0] not in hs:
+            continue
+        ic = hs[h.loop[0]]
+        sws = [q for q in ic.pads if q.net in {p.net for p in h.pads}]
+        for pin in ic.pads:
+            if pin.pin_type != "power_out" or not pin.net or is_ground(pin.net) or pin.number in ic.taps \
+                    or pin in sws or min(math.dist((pin.x, pin.y), (q.x, q.y)) for q in sws) > OUTPUT_REACH:
+                continue
+            key = f"{ic.ref}:{pin.number}"
+            if any(c not in pend and v == key for c, v in assigned.items()):
+                continue
+            caps = [c for c in pend.values() if c.ref not in hot and c.ref not in out
+                    and _decoupling_of(c, nets, assigned) == pin.net
+                    and (assigned.get(c.ref) == key
+                         or (c.ref not in assigned and any(x.ref == ic.ref and q.number == pin.number
+                                                           for x, q in decoupling_pads(board, c, pin.net, nets)[0])))]
+            if caps:
+                best = min(caps, key=lambda c: (c.ref not in assigned, not is_bulk(c),
+                                                schematic_owner(board, c, pin.net, nets)[0] != ic.ref,
+                                                c.sheet_instance != ic.sheet_instance, _farads(c.value), c.ref))
+                out[best.ref] = (key, None, h.loop)
+    return out
+
+
 def _output_loops(board: Board, pend: dict, assigned: dict, hot: dict) -> dict[str, str]:
     """F49: the output capacitor of each converter whose inductor is placed in this run, bound to the inductor's output
     pad: it goes right after the inductor (`_order`), its ground pad to the converter's (`verify.loop_return`). Last,
@@ -1229,6 +1298,63 @@ def _output_loops(board: Board, pend: dict, assigned: dict, hot: dict) -> dict[s
                                             _farads(c.value), c.ref))
             out[best.ref] = key
     return out
+
+
+def _leave_room(current: Board, ref: str, pend: dict, wanted: dict, placed: list, ob, interior, assigned: dict,
+                served: set, restr, raster, claimed: dict, constraints) -> tuple | None:
+    """F53: a part a rule ties to another one (not a decoupling capacitor), placed before the decoupling, leaves free
+    the site each pending capacitor would take at its pin, if that pin is within DECOUPLING_RADIUS of what the rule
+    names; unless it then finds no site, or breaks its rule where it would keep it. Its new site must not take that
+    site from the capacitor either (its track crossing the capacitor's: it tries LEAVE_TRIES of them). Not for the
+    capacitors of an IC its rule names: tied to that IC, it has as much right to its side (on another private board,
+    pull resistors tied to pins of a microcontroller went off them, and its capacitors did not gain). On a private
+    board the NTC "glued to the crystal" took the only gap in front of the radio's VPAX2, and its 2.2 µF went 2.7 mm
+    away (the designer: 1.75, the NTC on the other side of the crystal). None: as before."""
+    hs = current.by_ref()
+    done = {h.ref for h in placed}
+    near = [g.centroid for x in restr if x[0] == "near" and (g := _other_geom(current, x[2])) is not None]
+    named = {x[2].split(":")[0] for x in restr if x[0] == "near"}
+    nets = current.nets()
+    sites, kept_for = [], []
+    for (icr, num), caps in wanted.items():
+        if icr in named:
+            continue
+        waiting = [c for c in caps if c != ref and c not in done and c in pend]
+        q = next((q for q in hs[icr].pads if q.number == num), None) if waiting and icr in hs else None
+        if q is None or not near or min(math.dist((q.x, q.y), (c.x, c.y)) for c in near) > DECOUPLING_RADIUS:
+            continue
+        s = _place_one(current, nets, pend[waiting[0]], ob, interior, assigned, served,
+                       constraints(waiting[0], pend[waiting[0]], placed), raster, claimed=claimed)
+        if s is not None:
+            sites.append(s[0])
+            kept_for.append(waiting[0])
+    if not sites:
+        return None
+    free = _place_one(current, nets, pend[ref], ob, interior, assigned, served, restr, raster, claimed=claimed)
+    if free is None or not any(s.body(0).intersects(free[0].body(0)) for s in sites):
+        return free                                  # it takes none of their sites
+    took = [(s, c) for s, c in zip(sites, kept_for) if s.body(0).intersects(free[0].body(0))]
+
+    def harmless(t: Footprint) -> bool:        # with `t` placed, each capacitor still goes to its site
+        cur = replace(current, footprints=[*current.footprints, t])
+        o = ob.plus([t])
+        for s, c in took:
+            again = _place_one(cur, cur.nets(), pend[c], o, interior, assigned, served,
+                               constraints(c, pend[c], [*placed, t]), raster, claimed=claimed)
+            if again is None or not again[0].body(0).intersects(s.body(0)):
+                return False
+        return True
+
+    tried: list[Footprint] = []
+    for _ in range(LEAVE_TRIES):
+        kept = _place_one(current, nets, pend[ref], ob.plus(sites + tried), interior, assigned, served, restr, raster,
+                          claimed=claimed)
+        if kept is None or (_near_failure(current, kept[0], restr) and not _near_failure(current, free[0], restr)):
+            return free
+        if harmless(kept[0]):
+            return (kept[0], f"{kept[1]}; leaves room for {', '.join(c for _, c in took)}", *kept[2:])
+        tried.append(kept[0])
+    return free
 
 
 # ------------------------------------------------------------------ obstacles (bodies and pin exits)

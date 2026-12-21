@@ -1614,3 +1614,101 @@ def test_f51_a_supply_ferrite_goes_at_the_pin_it_feeds():
     hs = done.by_ref()
     feed, pin = hs["FB2"].pads[1], hs["U1"].pads[4]
     assert math.dist((feed.x, feed.y), (pin.x, pin.y)) <= 1.5 and verify(done).summary()["overlaps"] == 0
+
+
+def _pin(n, net, x, y, kind, w=0.8, h=0.25):
+    from dataclasses import replace as rep
+    return rep(Pad(n, net, x, y, w, h, 0.0, "rect", "smd", ("F.Cu",)), pin_type=kind)
+
+
+def _two(ref, value, x, nets, size=(0.5, 0.5), pitch=1.0, y=44):
+    pads = [Pad(str(k + 1), net, x + (k - 0.5) * pitch, y, *size, 0.0, "rect", "smd", ("F.Cu",))
+            for k, net in enumerate(nets)]
+    half = pitch / 2 + size[0] / 2 + 0.25
+    return Footprint(ref, value, "", x, y, 0.0, "F", pads,
+                     box(x - half, y - size[1] / 2 - 0.25, x + half, y + size[1] / 2 + 0.25))
+
+
+def _small(ref, value, nets, half, pad, court, at=(30.0, 44.0, 0.0)):
+    """A 0201 or 0402 with its pads `half` from its centre, `pad` (w, h) and a courtyard of half sizes `court`."""
+    pads = [Pad(str(k + 1), net, (2 * k - 1) * half, 0.0, *pad, 0.0, "rect", "smd", ("F.Cu",))
+            for k, net in enumerate(nets)]
+    return Footprint(ref, value, "", 0.0, 0.0, 0.0, "F", pads,
+                     box(-court[0], -court[1], court[0], court[1])).move_to(*at)
+
+
+def _f52_board():
+    """U1, a radio with a single-inductor converter at (20, 20): on its left (pitch 0.5) 1 VDCC and 2 VPAX (power_out),
+    3 LXB, 4 GND, 5 LXA, 6 VBAT; 7 VREG (power_out) on its right. L1 (2.2 µH) from LXA to LXB; C1 on VBAT, C2 on VDCC,
+    C3 on VPAX, C4 on VREG, in a pile below."""
+    left = [("1", "VDCC", "power_out"), ("2", "VPAX", "power_out"), ("3", "LXB", "passive"), ("4", "GND", "power_in"),
+            ("5", "LXA", "passive"), ("6", "VBAT", "power_in")]
+    u1 = Footprint("U1", "RADIO", "QFN", 20, 20, 0.0, "F",
+                   [_pin(n, net, 17.6, 18.75 + 0.5 * k, kind) for k, (n, net, kind) in enumerate(left)]
+                   + [_pin("7", "VREG", 22.4, 20.0, "power_out")], box(17, 17, 23, 23))
+    parts = [u1, _two("L1", "2u2", 4, ("LXA", "LXB"), (0.8, 0.9), 1.6), _two("C1", "4u7", 9, ("VBAT", "GND")),
+             _two("C2", "1u", 12, ("VDCC", "GND")), _two("C3", "2u2", 15, ("VPAX", "GND")),
+             _two("C4", "1u", 18, ("VREG", "GND"))]
+    return Board("x", "", parts, box(0, 0, 40, 50))
+
+
+def test_f52_the_outputs_of_a_converter_go_against_their_pins_before_its_inductor():
+    """F52 (a private board: a LoRa radio whose SIMO converter has its inductor from LXA to LXB, with its outputs VDCC
+    and VPAX next to them; the inductor went first (F47), in front of VPAX, and its 1 µF went 2.9 mm away). An inductor
+    between two switch pins goes outside its converter's capacitors: the input one does not leave it its site (F47),
+    and the output pins within OUTPUT_REACH of a switch pin get their capacitor before it. Not the regulator on the far
+    side (C4). Without it C3 went to 2.45 mm; the inductor now ends 1.5-1.7 mm from the pins (the radio's notes ask for
+    1.5 at least)."""
+    from kicad_placement.place import place
+    done, placed, no_room = place(_f52_board(), {})
+    order = [c.ref for c in placed]
+    why = {c.ref: c.reason for c in placed}
+    assert no_room == [] and order.index("C2") < order.index("L1") and order.index("C3") < order.index("L1")
+    assert order.index("C4") > order.index("L1") and why["C3"] == "decoupling of U1:2"
+    rep = verify(done)
+    route = {d["ref"]: d["pin_route"] for d in rep.decoupling}
+    assert route["C2"] <= 0.5 and route["C3"] <= 1.5                          # 2.45 before
+    (lp,) = rep.loops
+    assert lp["input"] == "C1" and lp["input_mm"] <= 0.5
+    assert all(x["mm"] <= 2.0 for x in rep.switch)
+    s = rep.summary()
+    assert s["overlaps"] == 0 and s["fanout_crossings"] == 0 and s["decoupling_blocked"] == 0
+
+
+def _f53_board():
+    """U1 at (20, 20): on its top side 1 VDD (power_in) and 2 SENSE; A and B on its right, GND on its left. Y1, a crystal
+    on A and B (fixed), 2 mm above U1; B1 and B2 (fixed, 0201) close the gap between them at both ends. TH1 (an NTC on
+    SENSE, "near" Y1 ≤ 1 mm) and C1 (2.2 µF on VDD) start in the pile."""
+    top = [("1", "VDD", "power_in", 20.0), ("2", "SENSE", "input", 20.5)]
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(n, net, x, 17.6, kind, 0.25, 0.8) for n, net, kind, x in top]
+                   + [_pin("3", "A", 22.4, 18.5, "input"), _pin("4", "B", 22.4, 19.0, "input"),
+                      _pin("5", "GND", 17.6, 20.0, "power_in")], box(17, 17, 23, 23))
+    y1 = Footprint("Y1", "32MHz", "XTAL", 20.25, 14.2, 0.0, "F",
+                   [Pad(n, net, x, y, 0.75, 0.6, 0.0, "rect", "smd", ("F.Cu",)) for n, net, x, y in
+                    (("1", "B", 19.7, 14.6), ("2", "GND", 20.8, 14.6), ("3", "A", 20.8, 13.8), ("4", "GND", 19.7, 13.8))],
+                   box(19.0, 13.4, 21.5, 15.0))
+    o201 = dict(half=0.32, pad=(0.46, 0.4), court=(0.7, 0.35))
+    return Board("x", "", [u1, y1, _small("B1", "1n", ("N1", "GND"), at=(18.9, 15.7, 90.0), **o201),
+                           _small("B2", "1n", ("N2", "GND"), at=(21.85, 15.7, 90.0), **o201),
+                           _small("TH1", "100k NTC", ("SENSE", "GND"), **o201),
+                           _small("C1", "2u2", ("VDD", "GND"), 0.48, (0.56, 0.62), (0.91, 0.46), (34, 44, 0))],
+                 box(0, 0, 40, 50))
+
+
+def test_f53_a_part_tied_by_a_rule_leaves_room_for_a_decoupling_capacitor():
+    """F53 (a private board: the NTC "glued to the crystal", placed before the decoupling, took the only gap in front
+    of the radio's VPAX2, and its 2.2 µF went 2.7 mm away; the designer: 1.75, the NTC on the other side of the
+    crystal). A part a rule ties to another one leaves free the site of a capacitor whose pin is near what the rule
+    names, if it keeps its rule so, and not by crossing that capacitor's track with its own. Without it TH1 took the
+    middle of the gap and C1 went 1.65 mm from its pin."""
+    from kicad_placement.place import place
+    rules = {"constraints": [{"type": "near", "a": "TH1", "b": "Y1", "max": 1.0}]}
+    done, placed, no_room = place(_f53_board(), rules, movable={"TH1", "C1"}, improvements=0)
+    why = {c.ref: c.reason for c in placed}
+    assert no_room == [] and "leaves room for C1" in why["TH1"] and why["C1"] == "decoupling of U1:1"
+    for d in (done, place(_f53_board(), rules, movable={"TH1", "C1"})[0]):      # the improvements keep it
+        rep = verify(d, rules)
+        assert [x["pin_route"] for x in rep.decoupling] == [0.5]                  # 1.65 before
+        s = rep.summary()
+        assert s["constraints_broken"] == 0 and s["overlaps"] == 0 and s["fanout_crossings"] == 0

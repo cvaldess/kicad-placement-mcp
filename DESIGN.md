@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F51 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F53 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -206,9 +206,10 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
 
 Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 
-1. **Order**: the chokes of RF stages first (M5); then the input capacitor of each converter, then the inductors of
-   their switch nodes (F47), then their output capacitors (F49); then parts tied to an anchor by a rule, strictest
-   tolerance first; then decoupling,
+1. **Order**: the chokes of RF stages first (M5); then the input capacitor of each converter (and, if its inductor
+   joins two switch pins, the capacitors of the outputs next to them: F52), then the inductors of their switch nodes
+   (F47), then their output capacitors (F49); then parts tied to an anchor by a rule, strictest tolerance first (each
+   leaving room for the capacitors it would take a site from: F53); then decoupling,
    smallest value first; then the rest, each time the one with most connections to what is already placed. A
    capacitor that a `decoupling` rule ties to a pin of a part placed in the same run (the output of a filter resistor
    or an inductor) waits for that part. If the part finds no site, the capacitor has none either, and says why (F35).
@@ -252,6 +253,28 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    and the seventh stays at 3.2 mm; one buck's switch node went from 2.1 to 4 mm, its input capacitor having taken the
    inductor's site (its loop, 3.25 → 1.07 mm); two output capacitors went from 2.7 mm of their converter's ground to
    0.6–0.8 mm. Four boards stay identical; no score gets worse by more than 1 point.
+   **Single-inductor converters** (F52). The SIMO converter of a LoRa radio (LR20xx) has its inductor from LXA to LXB,
+   two switch pins, with its outputs VDCC and VPAX next to them. Its notes ask for the loop LXA → GND_DCC → VBAT as
+   small as possible, the inductor at least 1.5 mm from the chip and LXA/LXB on an inner layer; the reference layout
+   puts the output capacitors against the pins and the inductor 4 mm out. Placed before them (F47), the inductor took
+   the front of VPAX on a private board, and its 1 µF went 2.9 mm away. Such an inductor goes outside its converter's
+   capacitors: the input capacitor does not leave it its site (with that reservation the outputs took the site
+   instead, and the input loop went from 0.5 to 1.7 mm), and each `power_out` pin within 1.5 mm of a switch pin
+   (OUTPUT_REACH; not a tap, F49) gets one capacitor before the inductor: the one bound to it, or else one that would
+   go to it, small before bulk, from the converter's sheet first. On the private board the 1 µF went to 1.65 mm of
+   its pin (the designer: 1.95), the input loop stays at 0.6 mm (theirs: 1.75), and the inductor ends 1.7–1.9 mm from
+   its pins.
+   **Room for a capacitor** (F53). A part tied by a rule to another one goes before the decoupling. On the same board
+   the NTC "glued to the crystal" (a `near` of 1 mm) took the only gap in front of VPAX2, and its 2.2 µF went 2.7 mm
+   away; the designer put the NTC on the other side of the crystal and the capacitor at 1.75 mm. Now such a part (not
+   a decoupling capacitor) first finds where each pending capacitor bound to a single pin within 6 mm of what the rule
+   names would go. If its own best site takes one of those sites, it looks for another, and keeps the first where it
+   still meets its rule (if it met it before) and from where its track does not take the site from the capacitor
+   either (up to 4 tries; with the NTC's track across the front of the pin, the capacitor went elsewhere anyway). If
+   none, it stays where it was. Not for the capacitors of an IC its own rule names: tied to that IC, it has as much
+   right to its side (on another board, four pull resistors tied to a microcontroller's pins went off them, with 12
+   more crossings, and the capacitors they left room for went farther anyway, taken by the ones placed before them).
+   On the private board the 2.2 µF goes to 1.75 mm and the NTC above the crystal, 0.8 mm from it.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -518,6 +541,9 @@ times including reading the board.)
   and on one layer; the pairs placed again together are those of a crossing, not a whole side. The longer track of a
   supply ferrite between two pins of one IC (F50) is taken to leave by a via, without counting the via or its length
   on the inner layer.
+- A part tied by a rule leaves room (F53) only for capacitors already bound to a single pin near what the rule
+  names, and judges their site with what is placed so far: a capacitor placed before them may still take it. The
+  improvement pass may move the part back next to the capacitor, but not onto its site.
 - RF, after M5–M9: M6 sees a line only when the parts at both ends are placed, and M7 only when both ends of the
   choke's line stay where they are. A matching network (M9) is laid only when its IC and its end are fixed, along
   the IC's axes (no diagonal lines), and turning at most where the end or a blocked way asks for it; the line is
@@ -586,3 +612,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F49 | the two bucks of a PMIC share their input pin: one input capacitor for both, its ground 3 mm from either PVSS; the output capacitors went to the IC's VOUT pins, which only sense the output (one, tied by a rule, 7 mm from its inductor); the design notes needed seven rules | one input capacitor per converter, its ground pad pulling to the converter's ground pad; the output one after its inductor, at its output pad; both may cover the exits of their IC's pins; a `power_out` pin on its own inductor's output that goes on to other ICs senses it (no capacitor; a rule tying one gets a warning); `measure` reports the loops |
 | F50 | the placer moved two ferrites of a radio's supply filters (from its DC/DC output to inputs on the other side of the IC) just beyond 6 mm of their pin, where their tracks stopped counting; counted round the IC, they moved a decoupling capacitor from 0.95 to 2.2 mm of its pin | of the two tracks of a ferrite of a supply filter between two pins of one IC, on nets of its own, the longer one leaves by a via and crosses nothing, near or far |
 | F51 | a supply ferrite went 16 mm from the pin it filters: its pads pulled to their nets equally, and any point between the pin's capacitors and the rail's source cost the same | the pad on the filtered side pulls to the pin and its capacitors with a capacitor's weight (they keep the front of the pin), and the rail does not pull |
+| F52 | the inductor of a radio's SIMO converter (from LXA to LXB) went before the capacitors (F47) and took the front of VPAX: its 1 µF 2.9 mm from the pin | an inductor between two switch pins goes outside its converter's capacitors: the input one does not reserve its site, and the outputs within 1.5 mm of a switch pin get their capacitor before it |
+| F53 | an NTC tied by a `near` to the crystal, placed before the decoupling, took the only gap in front of a supply pin: its 2.2 µF 2.7 mm away | a part tied by a rule leaves free the site of each pending capacitor whose pin is near what the rule names (not on an IC the rule names), if it keeps its rule so and its track does not take that site either |
