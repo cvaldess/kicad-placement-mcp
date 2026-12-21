@@ -100,7 +100,7 @@ class Footprint:
     returns: tuple[tuple[str, str, str], ...] = field(default=(), compare=False)   # a converter IC: (input pin, ground
                                  # pad, switch pin) of each of its converters (PVDD, PVSS1, SW1; PVDD, PVSS2, SW2)
     loop: tuple[str, str] | None = field(default=None, compare=False)   # an inductor: (IC, ground pad) of its
-                                 # converter; a capacitor: the one its ground pad closes the loop at (place._hot_loops)
+                                 # converter; a capacitor: the converter it is bound to as its input or output one (place._hot_loops, place._output_loops)
     _boxes: dict = field(default_factory=dict, init=False, repr=False, compare=False)   # cache per margin
 
     @property

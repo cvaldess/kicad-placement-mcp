@@ -231,15 +231,19 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    ground pin on the rim, no loop) and takes one input capacitor, bound to that pad (the one a `near` ties to it, if
    any; then the one the schematic draws at the converter); a capacitor that does not move serves the converter whose
    ground pad it has nearest. Its ground pad pulls to that pad (see Orientation), it may sit over the exits of its IC's
-   switch pins (with them, 9 mm of cost kept it from the column), and it takes the inductor's site when it gains more
-   than 1 mm of cost so (F47's reservation, a fraction of a mm on a private board, still holds). The output capacitor
-   (bulk, on the inductor's output, and one the placer would send to that pad anyway, the one the schematic draws there
-   first: the smallest bulk on a buck's output was a microcontroller's) goes right after its inductor, at its output
-   pad; last, the room was taken and its ground ended 4.5 mm from PVSS1. If it does not fit there, it waits for its
-   reserve site behind the rest: first, it took an input capacitor's. Of the seven converters on the comparison boards,
-   six closed their input loop from 2.5–4 mm to 0.55–2.9 mm (the designers', where measured: 0.94 to 4.7 mm) and the
-   seventh stays at 3.2 mm; one buck's switch node went from 2.1 to 4 mm, its input capacitor having taken the
-   inductor's site (its loop, 3.25 → 1.07 mm). Four boards stay identical; no score gets worse by more than 1 point.
+   pins, like the output capacitor (the datasheet puts the loops first, and those pins leave by a via: with the exits
+   of the switch pins, 9 mm of cost kept it from the column; with those of two GPIOs below PVSS2, the second one stayed
+   behind the first, its ground 2.25 mm from PVSS2 instead of 0.75, and the exit of VOUT2's sense pin left the output
+   one of buck 1 1.55 mm from its inductor, the notes asking ≤ 2 and ≤ 1), and it takes the inductor's site when it
+   gains more than 1 mm of cost so (F47's reservation, a fraction of a mm on a private board, still holds). The output
+   capacitor (bulk, on the inductor's output, and one the placer would send to that pad anyway, the one the schematic
+   draws there first: the smallest bulk on a buck's output was a microcontroller's) goes right after its inductor, at
+   its output pad; last, the room was taken and its ground ended 4.5 mm from PVSS1. If it does not fit there, it waits
+   for its reserve site behind the rest: first, it took an input capacitor's. Of the seven converters on the comparison
+   boards, six closed their input loop from 2.5–4 mm to 0.55–2.9 mm (the designers', where measured: 0.94 to 4.7 mm)
+   and the seventh stays at 3.2 mm; one buck's switch node went from 2.1 to 4 mm, its input capacitor having taken the
+   inductor's site (its loop, 3.25 → 1.07 mm); two output capacitors went from 2.7 mm of their converter's ground to
+   0.6–0.8 mm. Four boards stay identical; no score gets worse by more than 1 point.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -562,4 +566,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F46 | an `outside` for C*, L*, R* (a path kept free next to a chip) made every part of the RF networks a ruled one: they were laid from their antennas backwards, 4 to 6.5 mm from the reference layouts | only a `near` or a `zone` lays a network from its far end |
 | F47 | the inductor of a GNSS chip's DC/DC (its switch pin `power_out` in the symbol) was placed like any part, after the capacitors of the next pins: its switch pad 3.9 mm from the pin, 1.2 mm with a `near` of 1 mm | `measure` reports each switch node; its pad pulls to its pin, and the inductor is placed after the converter's input capacitor and before the rest |
 | F48 | a capacitor tied by a `near` from its ground pad to PVSS1 of a PMIC was given another pin of its net 4 mm away (the pins were shared out as if the rule did not exist) and broke the rule; another capacitor took the pin by PVSS1 | a `near` from a decoupling capacitor to an IC names its pin: the one of its net on that IC nearest to what the rule names |
-| F49 | the two bucks of a PMIC share their input pin: one input capacitor for both, its ground 3 mm from either PVSS; the output capacitors went to the IC's VOUT pins, which only sense the output (one, tied by a rule, 7 mm from its inductor); the design notes needed seven rules | one input capacitor per converter, its ground pad pulling to the converter's ground pad, over the exits of the switch pins; the output one after its inductor, at its output pad; a `power_out` pin on its own inductor's output that goes on to other ICs senses it (no capacitor; a rule tying one gets a warning); `measure` reports the loops |
+| F49 | the two bucks of a PMIC share their input pin: one input capacitor for both, its ground 3 mm from either PVSS; the output capacitors went to the IC's VOUT pins, which only sense the output (one, tied by a rule, 7 mm from its inductor); the design notes needed seven rules | one input capacitor per converter, its ground pad pulling to the converter's ground pad; the output one after its inductor, at its output pad; both may cover the exits of their IC's pins; a `power_out` pin on its own inductor's output that goes on to other ICs senses it (no capacitor; a rule tying one gets a warning); `measure` reports the loops |

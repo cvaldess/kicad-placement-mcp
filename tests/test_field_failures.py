@@ -1433,11 +1433,13 @@ def test_f48_a_near_to_an_ic_chooses_the_capacitors_pin():
     assert rep.summary()["constraints_broken"] == 0
 
 
-def _f49_board(load2: bool = True):
+def _f49_board(load2: bool = True, gpio: bool = False, ep: bool = False, rim_ground: bool = True):
     """U1, a PMIC at (20, 20) with two bucks on its left side (pitch 0.5): 1 VOUT1 (power_out, it senses V1), 2 PVSS1,
     3 SW1, 4 PVDD, 5 SW2, 6 PVSS2; 7 VOUT2 (power_out) on its top side, far from SW2, as on the nPM1300. L1 and L2
     (2.2 µH), C1 and C2 (10 µF) on PVDD, C3 on V1 and C4 on V2 (10 µF). U2 and U3 take V1 and V2 elsewhere (`load2`:
-    False, V2 feeds no other IC). The passives start in a pile below the board."""
+    False, V2 feeds no other IC). `gpio`: 8 EN and 9 INT below PVSS2 (GNSS_EN and PMIC_INT on the private board);
+    `ep`: an exposed ground pad 33; `rim_ground`: False, pins 2 and 6 are not there (ground only on the exposed pad).
+    The passives start in a pile below the board."""
     from dataclasses import replace as rep
 
     def pin(n, net, x, y, kind, w=0.8, h=0.25):
@@ -1455,10 +1457,13 @@ def _f49_board(load2: bool = True):
                          [pin("1", net, 33, y, "power_in"), pin("2", "GND", 35, y, "power_in"),
                           pin("3", f"X{ref}", 34, y + 1, "input")], box(32, y - 1, 36, y + 2))
     left = [("1", "V1", "power_out"), ("2", "GND", "power_in"), ("3", "SW1", "passive"), ("4", "VSYS", "power_in"),
-            ("5", "SW2", "passive"), ("6", "GND", "power_in")]
+            ("5", "SW2", "passive"), ("6", "GND", "power_in"), ("8", "EN", "bidirectional"), ("9", "INT", "bidirectional")]
+    left = left[:6 + 2 * gpio]
     u1 = Footprint("U1", "PMIC", "QFN", 20, 20, 0.0, "F",
-                   [pin(n, net, 17.6, 18.75 + 0.5 * k, kind) for k, (n, net, kind) in enumerate(left)]
-                   + [pin("7", "V2", 21.5, 17.6, "power_out", 0.25, 0.8)], box(17, 17, 23, 23))
+                   [pin(n, net, 17.6, 18.75 + 0.5 * k, kind) for k, (n, net, kind) in enumerate(left)
+                    if rim_ground or net != "GND"]
+                   + [pin("7", "V2", 21.5, 17.6, "power_out", 0.25, 0.8)]
+                   + ([pin("33", "GND", 20, 20, "power_in", 3.5, 3.5)] if ep or not rim_ground else []), box(17, 17, 23, 23))
     parts = [u1, two("L1", "2u2", 4, ("SW1", "V1"), (1.0, 1.6), 2.4), two("L2", "2u2", 9, ("SW2", "V2"), (1.0, 1.6), 2.4),
              two("C1", "10u", 14, ("VSYS", "GND")), two("C2", "10u", 18, ("VSYS", "GND")),
              two("C3", "10u", 22, ("V1", "GND")), two("C4", "10u", 26, ("V2", "GND")), load("U2", "V1", 8)]
@@ -1470,7 +1475,9 @@ def test_f49_a_pmic_senses_its_outputs_and_each_buck_has_its_ground():
     power_out pin on the output of its own inductor senses it (a tap): no capacitor of its own, its output capacitors
     go at the inductor, where the current is, and a "decoupling" rule tying one to it gets a warning. Not when the
     output feeds only that IC (a radio SoC's DC/DC into its DECD: the load is inside, its capacitor goes at the pin).
-    Each converter knows its ground: the IC's ground pad nearest its switch pin (PVSS1, PVSS2)."""
+    Each converter knows its ground: the IC's ground pin nearest its switch pin (PVSS1, PVSS2), on its rim: not the
+    exposed pad under it, reached through vias (on a private board, with it as the target, a GNSS chip's input
+    capacitor pushed the next pin's 1 mm further). With ground only on the exposed pad, no converter marks."""
     from kicad_placement.verify import mark_switch, decoupling_warnings, pins_without_decoupling, decoupling_pads
     b = mark_switch(_f49_board())
     hs = b.by_ref()
@@ -1481,6 +1488,10 @@ def test_f49_a_pmic_senses_its_outputs_and_each_buck_has_its_ground():
     assert [(h.ref, p.number) for h, p in decoupling_pads(b, hs["C4"], "V2", nets)[0]] == [("L2", "2")]
     assert any("U1:7 senses the output" in w for w in decoupling_warnings(b, {"decoupling": {"C4": "U1:7"}}))
     assert mark_switch(_f49_board(load2=False)).by_ref()["U1"].taps == ("1",)
+    ep = mark_switch(_f49_board(ep=True)).by_ref()
+    assert (ep["L1"].loop, ep["L2"].loop) == (("U1", "2"), ("U1", "6"))
+    only = mark_switch(_f49_board(rim_ground=False)).by_ref()
+    assert (only["L1"].loop, only["L2"].loop, only["U1"].returns, only["U1"].taps) == (None, None, (), ())
 
 
 def test_f49_one_input_capacitor_per_converter_its_ground_at_its_own():
@@ -1495,8 +1506,7 @@ def test_f49_one_input_capacitor_per_converter_its_ground_at_its_own():
     rep = verify(done)
     loops = {d["inductor"]: d for d in rep.loops}
     assert {loops["L1"]["input"], loops["L2"]["input"]} == {"C1", "C2"}
-    near, far = sorted((loops["L1"]["input_mm"], loops["L2"]["input_mm"]))
-    assert near <= 1.0 and far <= 2.5               # two 0603 do not both fit against pins 0.5 mm apart
+    assert max(loops["L1"]["input_mm"], loops["L2"]["input_mm"]) <= 2.0       # the nPM1300 notes
     assert (loops["L1"]["output"], loops["L2"]["output"]) == ("C3", "C4")
     assert max(loops["L1"]["output_mm"], loops["L2"]["output_mm"]) <= 3.0
     assert why["C3"].startswith("decoupling of L1:2") and why["C4"].startswith("decoupling of L2:2")
@@ -1504,3 +1514,23 @@ def test_f49_one_input_capacitor_per_converter_its_ground_at_its_own():
     s = rep.summary()
     assert (s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"]) == (0, 0, 0)
     assert s["loop_mm"] == max(d["input_mm"] for d in rep.loops)
+
+
+def test_f49_a_converters_capacitors_may_cover_its_ics_pin_exits():
+    """F49: a converter's input and output capacitors may sit over the exits of its IC's pins: the datasheet puts the
+    loops first, and those pins leave by a via. With two GPIOs below PVSS2 (GNSS_EN and PMIC_INT on the private
+    board), their exits (3 of cost each) kept the input capacitor of buck 2 behind the other one, its ground 2.25 mm
+    from PVSS2 on the private board (the notes: ≤ 2); in front of the GPIOs it is 0.75 mm. The same for the output one
+    of buck 1 and the exit of VOUT2's sense pin: 1.55 mm from its inductor (≤ 1)."""
+    from dataclasses import replace
+    from kicad_placement.place import place, _Obstacles, _steps_on_exits
+    done, placed, no_room = place(_f49_board(gpio=True, ep=True), {})
+    rep = verify(done)
+    loops = {d["inductor"]: d for d in rep.loops}
+    assert (loops["L1"]["ground"], loops["L2"]["ground"]) == ("2", "6")
+    assert max(loops["L1"]["input_mm"], loops["L2"]["input_mm"]) <= 1.0, loops       # against the pins (2.0 before)
+    hs = done.by_ref()
+    c2 = hs[loops["L2"]["input"]]
+    assert _steps_on_exits(replace(c2, loop=None), _Obstacles([hs["U1"]], set())) == 2   # EN and INT: it covers them
+    s = rep.summary()
+    assert not no_room and (s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"]) == (0, 0, 0)

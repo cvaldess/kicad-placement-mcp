@@ -158,6 +158,8 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             pend[c] = replace(pend[c], loop=loop)
     outs = _output_loops(board, pend, assigned, hot)        # F49
     assigned.update(outs)
+    for c, k in outs.items():                               # bound to its converter too (`_steps_on_exits`)
+        pend[c] = replace(pend[c], loop=pend[k.split(":")[0]].loop)
     pending = _order(board, pend, placed, assigned, rules, first=list(hot), then=list(outs))
     tied = set(assigned)                       # by the rules
     waits = _waits(pend, assigned)             # F35: their "decoupling" pin is on a part placed in this run
@@ -1238,7 +1240,7 @@ class _Obstacles:
         self.refs: list[str] = []
         self.footprints: list[Footprint] = []
         self.not_box: list[bool] = []                    # its box is not its shape (`_fills_box`)
-        self.exits: list[tuple[str, object]] = []        # (net, stretch) in front of each IC pin
+        self.exits: list[tuple[str, object, str]] = []   # (net, stretch, IC) in front of each IC pin
         self._tree = self._not_box = None
         for h in placed:
             self.include(h, is_exempt=h.ref in exempt)
@@ -1267,14 +1269,14 @@ class _Obstacles:
                     ux, uy = tx - p.x, ty - p.y
                     n = math.hypot(ux, uy) or 1.0
                     seg = LineString([(tx, ty), (tx + ux / n * EXIT_MM, ty + uy / n * EXIT_MM)])
-                    self.exits.append((p.net, seg.buffer(0.1)))
+                    self.exits.append((p.net, seg.buffer(0.1), h.ref))
         self._tree = self._not_box = None
 
     @property
     def arrays(self):
         if self._tree is None:
             b = np.array([c.bounds for c in self.bodies]) if self.bodies else np.zeros((0, 4))
-            self._tree = (b, STRtree([g for _, g in self.exits]) if self.exits else None)
+            self._tree = (b, STRtree([g for _, g, _ in self.exits]) if self.exits else None)
         return self._tree
 
     @property
@@ -2082,15 +2084,14 @@ def _steps_on_exits(c: Footprint, obst: _Obstacles) -> int:
         return 0
     body = c.body(0)
     mine = {p.net for p in c.pads}
-    if c.loop is not None and _is_capacitor(c):
-        # F49: a converter's input capacitor may sit over the exits of its IC's switch pins: they go against the pins
-        # and the SW tracks pass under them to the inductors outside (nPM1300 reference; on a private board the
-        # one of PVSS1 kept away from the column by 3 foreign exits, 9 mm of cost)
-        ic = next((f for f in obst.footprints if f.ref == c.loop[0]), None)
-        if ic is not None:
-            sws = {s for _, _, s in ic.returns}
-            mine |= {p.net for p in ic.pads if p.number in sws}
-    return sum(1 for i in tree.query(body, predicate="intersects") if obst.exits[i][0] not in mine)
+    # F49: a converter's capacitors (its input and its output one, bound by `place`) may sit over the exits of its IC's
+    # pins: the datasheet puts the loops first, and those pins leave by a via (nPM1300 reference: the input capacitors
+    # against pins 2–6, the SW tracks under them). On a private board, 3 foreign exits kept the input capacitor of
+    # PVSS1 away from the column (9 mm of cost); those of two GPIOs kept the one of PVSS2 at 2.25 mm from it instead of
+    # 0.75, and that of VOUT2's sense pin kept the output one of buck 1 1.5 mm from its inductor
+    own = c.loop[0] if c.loop is not None and _is_capacitor(c) else None
+    return sum(1 for i in tree.query(body, predicate="intersects")
+               if obst.exits[i][0] not in mine and obst.exits[i][2] != own)
 
 
 def _clashes_with(c: Footprint, obst: _Obstacles) -> str | None:
