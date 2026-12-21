@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F49 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F51 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -133,7 +133,14 @@ usually goes wrong: the orientation of the passives and the decoupling.
   inductor), their targets round the IC are not in the order of their pins; when both end at their parts, when
   their straight stretches cross. A target beyond another one is reached going round it, and the local routing already
   measures that detour. An approximation: no obstacles, one layer. On the designer's finished boards it finds 0 to 22
-  per board, out of 8 to 170 short tracks: tracks that go round a part, or through a via.
+  per board, out of 8 to 170 short tracks: tracks that go round a part, or through a via. The track to the ferrite of
+  a supply filter of the IC whose other side is another pin of the same IC, on a net of its own (only the IC and
+  two-pad parts on it: from the output of its DC/DC to the input it filters, F50), counts however far it is: one of
+  its two tracks goes round the IC wherever the ferrite is. Beyond 6 mm it was not counted, and on a private board the
+  placer moved two such ferrites just out of it: 6 crossings left the count, not the board. Far, it goes on past its
+  neighbours' parts, like a rail. Not from a rail with other ICs on it: from a microcontroller's VDD pins to the
+  ferrite of its VDDA, the rail reaches it anywhere (18 crossings that are not there, on another private board).
+  Pull-ups, LEDs and inductors between two pins of the IC are reached from a rail and do not count.
 - The switch node of each converter (F47, `switch`; `switch_node_mm` is the largest, not in the score): the gap
   between the copper of the switch pin and the pad of its inductor. A switch node joins an IC pin (not `power_in`, not
   a connector) with a power inductor (0.2 µH or more, or a value that does not parse, and not an RF choke), and has no
@@ -170,7 +177,7 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
 - Feedback pins (F8: FB/VFB/ADJ/SENSE, or a net named *FB*), reset pins (F22: NRST, RESET, RST, MCLR, CHIP_PU, on the
   IC that receives it) and transistor control pins (F24: G/GATE/B/BASE, for a resistor to ground, supply or source)
   are targets with extra weight, like a decoupling pin. So is a converter's switch pin, for the switch pad of its
-  inductor (F47).
+  inductor (F47), and the pin a supply ferrite filters, for its pad on that side (F51).
 - Vision (the assistant looking at the render) is only a second opinion for doubtful cases: it missed C8 too.
 - **The rotations follow the part served** (`orient.rotations`). An RF chip is sometimes turned 45° so that its RF pin
   faces the antenna, and its capacitors then go along its sides, at 45° too. Each passive tries the four quarter turns
@@ -272,6 +279,13 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    source. On 4ch-RF-FE this gives what its designer did: 68 pF, 1.2 nF and 1 µF 1.4–2.5 mm from the cold end of each
    43 nH choke (theirs: 1.7–3.2 mm), and the three 10 µF at the regulator. Before, the ladders went 41–58 mm away to
    the regulator, the only IC pin on the rail, and the amplifier was taken for a buck.
+   **Supply ferrites** (F51): a ferrite (FB…, or an impedance at a frequency as its value, 600R@100MHz) one of whose
+   sides holds only power pins of one IC and their capacitors filters that IC's supply. That pad pulls to the pin and
+   its capacitors with a capacitor's weight, and the rail does not pull, as for a choke. Before, both pads pulled to
+   their nets equally, and any point between the capacitors and the rail's source cost the same: on a private board a
+   radio's ferrite went 16 mm from its pin. With a feedback resistor's weight (3) another one took the front of the
+   next pin from its 1 nF: the capacitors keep the front of the pin, and the ferrite goes behind them (0.8–1.35 mm
+   from one).
    **The choke leaves its line as a T** (M7). Its line runs from the pin it feeds, past the series parts on it, to the
    first part that is not one (`verify.rf_line`). The choke's axis is at 45° or more from that line, with the RF pad
    towards the line and the cold pad, and its ladder, away from it: the cold pad must be farther from the line than
@@ -500,7 +514,9 @@ times including reading the board.)
 - A buck's output net named after the part (U4_VOUT, on to the rail through a 0 Ω) is not a power net: its output
   capacitors are placed as plain passives, not at the inductor, and F49 does not bind them.
 - The order of the tracks leaving an IC (F44) is judged by angles round it and straight stretches, without obstacles
-  and on one layer; the pairs placed again together are those of a crossing, not a whole side.
+  and on one layer; the pairs placed again together are those of a crossing, not a whole side. The long track of a
+  supply ferrite between two pins of one IC (F50) counts against every neighbour's part it passes, also those it could
+  go round on the outside or pass under through a via.
 - RF, after M5–M9: M6 sees a line only when the parts at both ends are placed, and M7 only when both ends of the
   choke's line stay where they are. A matching network (M9) is laid only when its IC and its end are fixed, along
   the IC's axes (no diagonal lines), and turning at most where the end or a blocked way asks for it; the line is
@@ -567,3 +583,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F47 | the inductor of a GNSS chip's DC/DC (its switch pin `power_out` in the symbol) was placed like any part, after the capacitors of the next pins: its switch pad 3.9 mm from the pin, 1.2 mm with a `near` of 1 mm | `measure` reports each switch node; its pad pulls to its pin, and the inductor is placed after the converter's input capacitor and before the rest |
 | F48 | a capacitor tied by a `near` from its ground pad to PVSS1 of a PMIC was given another pin of its net 4 mm away (the pins were shared out as if the rule did not exist) and broke the rule; another capacitor took the pin by PVSS1 | a `near` from a decoupling capacitor to an IC names its pin: the one of its net on that IC nearest to what the rule names |
 | F49 | the two bucks of a PMIC share their input pin: one input capacitor for both, its ground 3 mm from either PVSS; the output capacitors went to the IC's VOUT pins, which only sense the output (one, tied by a rule, 7 mm from its inductor); the design notes needed seven rules | one input capacitor per converter, its ground pad pulling to the converter's ground pad; the output one after its inductor, at its output pad; both may cover the exits of their IC's pins; a `power_out` pin on its own inductor's output that goes on to other ICs senses it (no capacitor; a rule tying one gets a warning); `measure` reports the loops |
+| F50 | the placer moved two ferrites of a radio's supply filters (from its DC/DC output to inputs on the other side of the IC) just beyond 6 mm of their pin, and 6 crossings left the count, not the board | the track from an IC's pin, on a net of its own, to a ferrite of a supply filter of the same IC counts however far, going on past its neighbours' parts |
+| F51 | a supply ferrite went 16 mm from the pin it filters: its pads pulled to their nets equally, and any point between the pin's capacitors and the rail's source cost the same | the pad on the filtered side pulls to the pin and its capacitors with a capacitor's weight (they keep the front of the pin), and the rail does not pull |

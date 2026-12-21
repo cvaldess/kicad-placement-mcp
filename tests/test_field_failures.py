@@ -1534,3 +1534,80 @@ def test_f49_a_converters_capacitors_may_cover_its_ics_pin_exits():
     assert _steps_on_exits(replace(c2, loop=None), _Obstacles([hs["U1"]], set())) == 2   # EN and INT: it covers them
     s = rep.summary()
     assert not no_room and (s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"]) == (0, 0, 0)
+
+
+# ------------------------------------------------------------------ F50, F51
+
+def _f50_board(fb1=(25.5, 21.5, 90.0), fb2=(30.0, 34.0, 0.0), rail=False):
+    """U1, a radio at (20, 20): on its left, top to bottom, 1 VREG (power_out, its own regulator), 2 GND, 3 VDDA, 4 VDDB
+    and 5 VDDIO, each with its capacitor on the left; on its right 6 VDD_PA (with C1) and 8 EN. FB1 (120R@100MHz) from
+    VREG to VDD_PA, at pose `fb1`; FB2 from the +3V3 rail of U2, far below, to VDDIO, at `fb2` (in the pile); R1 a
+    pull-up from VREG to EN. `rail`: VREG is a rail that also feeds U3, far away."""
+    from dataclasses import replace as rep
+
+    def pin(n, net, x, y, kind):
+        return rep(Pad(n, net, x, y, 1.0, 0.3, 0.0, "rect", "smd", ("F.Cu",)), pin_type=kind)
+
+    def two(ref, value, nets, pose):
+        pads = [Pad("1", nets[0], -0.5, 0, 0.5, 0.5, 0.0, "rect", "smd", ("F.Cu",)),
+                Pad("2", nets[1], 0.5, 0, 0.5, 0.5, 0.0, "rect", "smd", ("F.Cu",))]
+        return Footprint(ref, value, "", 0, 0, 0.0, "F", pads, box(-1.0, -0.4, 1.0, 0.4)).move_to(*pose)
+    u1 = Footprint("U1", "RADIO", "QFN", 20, 20, 0.0, "F",
+                   [pin("1", "VREG", 16.6, 18.0, "power_out"), pin("2", "GND", 16.6, 19.0, "power_in"),
+                    pin("3", "VDDA", 16.6, 20.0, "power_in"), pin("4", "VDDB", 16.6, 21.0, "power_in"),
+                    pin("5", "VDDIO", 16.6, 22.0, "power_in"), pin("6", "VDD_PA", 23.4, 20.0, "power_in"),
+                    pin("8", "EN", 23.4, 18.0, "input")], box(16, 16, 24, 24))
+    u2 = Footprint("U2", "LDO", "SOT", 34, 34, 0.0, "F",
+                   [pin("1", "+3V3", 33.0, 34.0, "power_out"), pin("2", "GND", 34.0, 34.0, "power_in"),
+                    pin("3", "VIN", 35.0, 34.0, "power_in")], box(32, 33, 36, 35))
+    parts = [u1, u2, two("C2", "1u", ("VREG", "GND"), (14.0, 18.0, 180.0)),
+             two("C3", "100n", ("VDDA", "GND"), (14.0, 20.0, 180.0)),
+             two("C4", "100n", ("VDDB", "GND"), (14.0, 21.0, 180.0)),
+             two("C5", "100n", ("VDDIO", "GND"), (14.0, 22.0, 180.0)),
+             two("C1", "100n", ("VDD_PA", "GND"), (25.5, 20.0, 0.0)),
+             two("R1", "10k", ("VREG", "EN"), (25.5, 17.0, 0.0)),
+             two("FB1", "120R@100MHz", ("VREG", "VDD_PA"), fb1),
+             two("FB2", "600R@100MHz", ("+3V3", "VDDIO"), fb2)]
+    if rail:
+        parts.append(rep(u2, ref="U3", pads=[rep(q, net={"+3V3": "VREG"}.get(q.net, q.net), pin_type="power_in", y=4.0)
+                                            for q in u2.pads], y=4.0, courtyard=box(32, 3, 36, 5)))
+    return Board("x", "", parts, box(0, 0, 40, 40))
+
+
+@pytest.mark.parametrize("fb1, rail, expected", [
+    # at VDD_PA, below the middle of the right side: from VREG it goes round the bottom, past pins 3-5's capacitors
+    ((25.5, 21.5, 90.0), False, {("U1:1 → FB1:1", "U1:3 → C3:1"), ("U1:1 → FB1:1", "U1:4 → C4:1"),
+                                 ("U1:1 → FB1:1", "U1:5 → C5:1")}),
+    ((25.5, 18.8, 0.0), False, set()),                  # above it: round the top, where nothing leaves
+    ((25.5, 21.5, 90.0), True, set()),                  # VREG a rail to U3 too: it reaches the ferrite anywhere
+])
+def test_f50_measure_counts_the_long_track_of_a_supply_ferrite_between_two_pins(fb1, rail, expected):
+    """F50 (a private board: a LoRa radio's ferrites from its DC/DC output to its PA and analogue supplies, on the other
+    side of the IC; the placer moved two of them just beyond FAN_RADIUS and 6 crossings left the count, not the board).
+    The track from the IC's pin to a ferrite of a supply filter of the same IC counts however far it is, going on past
+    its neighbours' parts. Only from a net of the IC's own: not from a rail with other ICs on it (another private
+    board: a microcontroller's VDD pins round the ferrite to its VDDA, 18 crossings that are not there). Not a pull-up
+    between two pins (R1): it is reached from a rail."""
+    from kicad_placement.verify import filter_feed
+    b = _f50_board(fb1=fb1, rail=rail)
+    hs, nets = b.by_ref(), b.nets()
+    assert [(f[0].ref, f[1].number, f[2].number) for f in (filter_feed(hs[r], nets) for r in ("FB1", "FB2"))] \
+        == [("U1", "6", "2"), ("U1", "5", "2")]
+    assert filter_feed(hs["R1"], nets) is None and filter_feed(hs["C1"], nets) is None
+    rep = verify(b)
+    assert {(c["a"], c["b"]) for c in rep.fanout} == expected and rep.summary()["overlaps"] == 0
+
+
+def test_f51_a_supply_ferrite_goes_at_the_pin_it_feeds():
+    """F51 (the same private board: the radio's ferrite from the 3.3 V rail went 16 mm from its pin). A ferrite whose
+    one side holds only power pins of one IC and their capacitors filters that IC's supply: that pad pulls to the pin
+    and its capacitors as a capacitor to its pin, and the rail does not pull. Before, both pads pulled to their nets
+    equally, and any point between the capacitor and the rail's source cost the same: here it went 7.4 mm from its pin.
+    Not with a feedback resistor's weight (F8): on the private board it took the place of the next pin's 1 nF."""
+    import math
+    from kicad_placement.place import place
+    done, placed, no_room = place(_f50_board(), {}, movable={"FB2"})
+    assert not no_room and [c.reason for c in placed] == ["next to the power pin U1:5 it filters"]
+    hs = done.by_ref()
+    feed, pin = hs["FB2"].pads[1], hs["U1"].pads[4]
+    assert math.dist((feed.x, feed.y), (pin.x, pin.y)) <= 1.5 and verify(done).summary()["overlaps"] == 0

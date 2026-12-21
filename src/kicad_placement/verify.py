@@ -540,9 +540,19 @@ class Track(NamedTuple):
 
 def fan_tracks(ic: Footprint, nets, assigned: dict | None = None, skip=()) -> list[Track]:
     """F44: the tracks leaving `ic`: from a pin to each part of at most 4 pads on its net within FAN_RADIUS (not to the
-    capacitor another pin owns, by `assigned`)."""
+    capacitor another pin owns, by `assigned`).
+    F50: and to the ferrite of a supply filter of `ic` (`filter_feed`) whose other side is another pin of `ic` on a net
+    of its own (only `ic` and two-pad parts on it: the output of its DC/DC), however far (to the input it filters): one
+    of its two tracks goes round the IC wherever the ferrite is, and beyond FAN_RADIUS it was not counted (on a private
+    board the placer moved two such ferrites just out of it, and 6 crossings vanished from the count but not from the
+    board). Far, it goes on past its neighbours' parts, like a rail. Not from a rail with other ICs on it: a
+    microcontroller's VDD pins and the ferrite to its VDDA (the rail reaches it anywhere: on another private board, 18
+    crossings that are not there). Not any part between two pins of the IC: pull-ups, LEDs and inductors are reached
+    from a rail."""
     assigned = assigned or {}
     through = fan_through(ic, nets)
+    mine = {q.net for q in ic.pads if q.net and not is_ground(q.net)}
+    own = {net for net in mine if all(hh is ic or is_passive(hh) for hh, _ in nets.get(net, []))}
     out = []
     for num, (n, a, cx, cy) in fan_pins(ic).items():
         p = next(q for q in ic.pads if q.number == num)
@@ -551,12 +561,15 @@ def fan_tracks(ic: Footprint, nets, assigned: dict | None = None, skip=()) -> li
                 continue
             if (k := assigned.get(h.ref)) and k != f"{ic.ref}:{num}":
                 continue
-            if math.dist((q.x, q.y), (p.x, p.y)) > FAN_RADIUS:
+            far = math.dist((q.x, q.y), (p.x, p.y)) > FAN_RADIUS
+            bridge = far and p.net in own and any(o.net != p.net and o.net in mine for o in h.pads) \
+                and (ff := filter_feed(h, nets)) is not None and ff[0].ref == ic.ref
+            if far and not bridge:
                 continue
             t = math.degrees(math.atan2(q.y - cy, q.x - cx))
-            if abs(wrap(t - n)) <= FAN_BEHIND:
-                out.append(Track(n, num, p.net, a, t, through.get(p.net, False), f"{h.ref}:{q.number}", p.x, p.y,
-                                 q.x, q.y))
+            if abs(wrap(t - n)) <= FAN_BEHIND or (far and bridge):
+                out.append(Track(n, num, p.net, a, t, through.get(p.net, False) or far, f"{h.ref}:{q.number}", p.x,
+                                 p.y, q.x, q.y))
     return out
 
 
@@ -884,6 +897,31 @@ def rf_choke(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
                 any(_is_capacitor(c) and ({x.net for x in c.pads} - {line.net}) & own for c, _ in members):
             continue
         return ic, ics[0][1], cold
+    return None
+
+
+def is_ferrite(h: Footprint) -> bool:
+    """A ferrite bead: FB1, or an impedance at a frequency as its value ("600R@100MHz", "120Ω @ 100 MHz")."""
+    return len(h.pads) == 2 and ((h.ref[:2] == "FB" and h.ref[2:3].isdigit())
+                                 or re.search(r"\d\s*(R|Ω|ohm)\s*@", h.value, re.I) is not None)
+
+
+def filter_feed(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
+    """F51: a ferrite in series with a supply, feeding the power pins of one IC: the net of one of its pads holds only
+    `power_in` pins of that IC and capacitors (the filter: the ferrite and the capacitors at the pin). → (the IC, its
+    pin, that pad of the ferrite). Its place is at that pin, by the capacitors; the rail side goes wherever: like any
+    other part, its pads pulled to their nets equally, and between the capacitors of VBAT and the 3.3 V rail any point
+    of the line cost the same (a private board: the radio's ferrite went 16 mm from its pin)."""
+    if not is_ferrite(h):
+        return None
+    for p in h.pads:
+        if not p.net or is_ground(p.net) or any(not q.net or is_ground(q.net) for q in h.pads):
+            return None
+        members = [(hh, q) for hh, q in nets.get(p.net, []) if hh.ref != h.ref]
+        ics = [(hh, q) for hh, q in members if q.pin_type == "power_in" and len(hh.pads) >= 3 and not is_connector(hh)]
+        if ics and len({hh.ref for hh, _ in ics}) == 1 and all(_is_capacitor(hh) for hh, q in members if (hh, q) not in ics):
+            hh, q = min(ics, key=lambda t: (len(t[1].number), t[1].number))     # pin 2 before pin 10
+            return hh, q, p
     return None
 
 

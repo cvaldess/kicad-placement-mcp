@@ -44,7 +44,7 @@ from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _coun
                      mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin,
                      rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
                      Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing, switch_pin, mark_switch,
-                     decoupling_rules, loop_return)
+                     decoupling_rules, loop_return, filter_feed)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -1591,6 +1591,7 @@ def _stretches_fb(nets, before: Footprint, after: Footprint) -> bool:
 def _destinations(nets, h, power_net) -> dict[str, list[tuple[float, tuple[float, float]]]]:
     out = {}
     rf = rf_choke(h, nets)
+    ff = filter_feed(h, nets)
     for p in h.pads:
         if not p.net or is_ground(p.net) or p.net == power_net:
             continue
@@ -1598,6 +1599,10 @@ def _destinations(nets, h, power_net) -> dict[str, list[tuple[float, tuple[float
             if p.number != rf[2].number:
                 out[p.number] = [(WEIGHT["fb"], (rf[1].x, rf[1].y))]
             continue
+        if ff is not None:          # F51: a supply's ferrite by the pin it feeds and its capacitors, which keep the front
+            if p.number == ff[2].number:    # of the pin (as a capacitor to its pin: with "fb" it took the 1 nF's place
+                out[p.number] = [(WEIGHT["pin"], (q.x, q.y)) for hh, q in nets.get(p.net, []) if hh.ref != h.ref]
+            continue                        # on a private board); the rail does not pull (it is far, as for a choke)
         sw = switch_pin(h, p, nets)
         if sw is not None:                                            # F47: the switch pad, to its pin
             out[p.number] = [(WEIGHT["fb"], (sw[1].x, sw[1].y))]
