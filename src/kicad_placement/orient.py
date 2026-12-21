@@ -22,7 +22,7 @@ from .local_routing import MARGIN, Raster, Window, gap, length, blocks
 from .verify import (_constraint, EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
                      mark_not_decoupling,
                      is_connector, is_source, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
-                     decoupling_net, rf_choke, rf_series_ends, tee_line, tee_margin)
+                     decoupling_net, rf_choke, rf_series_ends, tee_line, tee_margin, switch_pin)
 from .copper import AREA_MIN, BoardCopper
 
 ANGLES = (0, 90, 180, 270)      # in the board's frame; see `rotations`
@@ -290,9 +290,14 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
         line = next(p for p in h.pads if p.number != cold.number)
         return [Target(line.number, pin, WEIGHT["fb"], f"RF {ic.ref}:{pin.number}")], \
             f"next to the RF pin {ic.ref}:{pin.number}"
-    objs, fbs, gates = [], [], []
+    objs, fbs, gates, sws = [], [], [], []
     for p in h.pads:
         if not p.net or is_ground(p.net):
+            continue
+        sw = switch_pin(h, p, nets)
+        if sw is not None:                                   # F47: the switch pad of a converter's inductor, at its pin
+            objs.append(Target(p.number, sw[1], WEIGHT["fb"], f"switch {sw[0].ref}:{sw[1].number}"))
+            sws.append(f"{sw[0].ref}:{sw[1].number}")
             continue
         fb = fb_pin(p.net, nets)
         if fb is not None and fb[0].ref != h.ref:
@@ -310,6 +315,8 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
         hh, q = min(others, key=lambda t: math.dist((t[1].x, t[1].y), (h.x, h.y)))
         weight = WEIGHT["power"] if _is_power_net(p.net, nets) else WEIGHT["signal"]
         objs.append(Target(p.number, q, weight, f"{p.net.rsplit('/', 1)[-1]} → {hh.ref}"))
+    if sws:
+        return objs, f"next to the switch pin {', '.join(sws)}"
     if fbs:
         return objs, f"next to the FB pin {', '.join(fbs)}"
     if gates:

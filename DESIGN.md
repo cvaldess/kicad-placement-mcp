@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F46 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F47 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -134,6 +134,12 @@ usually goes wrong: the orientation of the passives and the decoupling.
   their straight stretches cross. A target beyond another one is reached going round it, and the local routing already
   measures that detour. An approximation: no obstacles, one layer. On the designer's finished boards it finds 0 to 22
   per board, out of 8 to 170 short tracks: tracks that go round a part, or through a via.
+- The switch node of each converter (F47, `switch`; `switch_node_mm` is the largest, not in the score): the gap
+  between the copper of the switch pin and the pad of its inductor. A switch node joins an IC pin (not `power_in`, not
+  a connector) with a power inductor (0.2 µH or more, or a value that does not parse, and not an RF choke), and has no
+  capacitor to ground: the output side has its capacitors, and an LC filter on a supply has them on both sides. The
+  pin may be `power_out` in the symbol (DX_OUT of a GNSS chip, DCC of a radio SoC): those nets were taken for
+  supplies. On the designer's finished boards the switch pad is 0.7 to 4 mm from its pin.
 - HPWL by net class (signal, power), and a weighted score.
 
 ## Orientation (`orient`)
@@ -155,7 +161,8 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
   least 0.15 mm).
 - Feedback pins (F8: FB/VFB/ADJ/SENSE, or a net named *FB*), reset pins (F22: NRST, RESET, RST, MCLR, CHIP_PU, on the
   IC that receives it) and transistor control pins (F24: G/GATE/B/BASE, for a resistor to ground, supply or source)
-  are targets with extra weight, like a decoupling pin.
+  are targets with extra weight, like a decoupling pin. So is a converter's switch pin, for the switch pad of its
+  inductor (F47).
 - Vision (the assistant looking at the render) is only a second opinion for doubtful cases: it missed C8 too.
 - **The rotations follow the part served** (`orient.rotations`). An RF chip is sometimes turned 45° so that its RF pin
   faces the antenna, and its capacitors then go along its sides, at 45° too. Each passive tries the four quarter turns
@@ -183,11 +190,28 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
 
 Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 
-1. **Order**: the chokes of RF stages first (M5); then decoupling, smallest value first; then parts tied to an anchor
-   by a rule, strictest tolerance first;
-   then the rest, each time the one with most connections to what is already placed. A capacitor that a `decoupling`
-   rule ties to a pin of a part placed in the same run (the output of a filter resistor or an inductor) waits for that
-   part. If the part finds no site, the capacitor has none either, and says why (F35).
+1. **Order**: the chokes of RF stages first (M5); then the input capacitor of each converter, then the inductors of
+   their switch nodes (F47); then parts tied to an anchor by a rule, strictest tolerance first; then decoupling,
+   smallest value first; then the rest, each time the one with most connections to what is already placed. A
+   capacitor that a `decoupling` rule ties to a pin of a part placed in the same run (the output of a filter resistor
+   or an inductor) waits for that part. If the part finds no site, the capacitor has none either, and says why (F35).
+   **Switch node** (F47): the switch pad of a converter's inductor pulls to its pin like a feedback resistor (weight
+   3). Placed among the other parts, after the decoupling, the inductor of a GNSS chip's DC/DC on a private board found
+   the front of its pin taken by the capacitors of the next pins: its switch pad went 3.9 mm away, and 1.2 mm with a
+   `near` of 1 mm. Going first, a buck's inductor took the room of its input capacitors instead, which went 8 and
+   14 mm away: the input capacitor closes the hot loop, so it is bound to the converter's input pin and goes before
+   the inductor. The input is the `power_in` pin of the IC nearest the switch pin, off the inductor's nets (VIN of a
+   buck, PVDD of a PMIC, VDD of a SoC's DC/DC, VBAT of a radio): so it is on all 13 converters of the six boards
+   with one. One capacitor per input pin without one, bulk if there is one (it supplies the switching current), from the
+   converter's sheet first, the smallest. The input is often a rail with many more capacitors: with all of them first,
+   on a private board the parts tied by a rule to the pins of the microcontroller on it lost their sites (2 more
+   `near` broken), and the 100 nF of the input net may be another pin's (a GNSS chip's VCC). While it is placed, the
+   capacitor leaves free the site the inductor would take at its switch pin, if it still fits within its radius so;
+   if not, the capacitor wins. On a private board it took that site by a fraction of a mm, and the switch pad went
+   7 mm from its pin (4.5 before F47); now 3.95 mm, as the designer did. The placer works with
+   what is already placed, where the output capacitors may be missing and the output would look like a second switch
+   node (it reaches the enable pin of an LDO): which pads are on one is decided on the whole board first
+   (`verify.mark_switch`).
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -432,6 +456,8 @@ times including reading the board.)
 - Input RC filters have no criterion of their own, only the `decoupling` rule. An automatic one ("to the only IC pin
   that receives the net") would take crystal capacitors next to the microcontroller instead of the crystal.
 - One side; anchors are not placed; flipping through IPC is untested.
+- The switch node (F47) is measured by its gap only, and the hot loop of a converter (input capacitor, input pin,
+  ground) only by the order: its capacitor goes first, as decoupling.
 - The order of the tracks leaving an IC (F44) is judged by angles round it and straight stretches, without obstacles
   and on one layer; the pairs placed again together are those of a crossing, not a whole side.
 - RF, after M5–M9: M6 sees a line only when the parts at both ends are placed, and M7 only when both ends of the
@@ -497,3 +523,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F44 | the capacitors and the inductor of a QFN's DC/DC went in an order that crossed their tracks (the input one, whose rail goes on, on the right; the others below); another capacitor went behind the TCXO, across its track; nothing measured it | `measure` counts the tracks that cross leaving an IC; the placer pays 3 mm per crossing and places crossed pairs again together |
 | F45 | the orientation at the end turned a capacitor's pad away from the inductor pad a `near` tied it to | `orient` does not take a rotation that makes a `near` of the part worse |
 | F46 | an `outside` for C*, L*, R* (a path kept free next to a chip) made every part of the RF networks a ruled one: they were laid from their antennas backwards, 4 to 6.5 mm from the reference layouts | only a `near` or a `zone` lays a network from its far end |
+| F47 | the inductor of a GNSS chip's DC/DC (its switch pin `power_out` in the symbol) was placed like any part, after the capacitors of the next pins: its switch pad 3.9 mm from the pin, 1.2 mm with a `near` of 1 mm | `measure` reports each switch node; its pad pulls to its pin, and the inductor is placed after the converter's input capacitor and before the rest |

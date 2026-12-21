@@ -92,6 +92,8 @@ class Footprint:
     sheet_file: str = ""         # sheetfile: the .kicad_sch holding its symbol (schematic.py)
     path: str = ""               # sheet instances / symbol ("/5E5AB76A/5E6BF56D"): on repeated sheets, the same symbol
     not_decoupling: bool = field(default=False, compare=False)   # F34: a "near" ties it to something else (verify)
+    switch_pads: tuple[str, ...] | None = field(default=None, compare=False)   # F47: its pads on a converter's switch
+                                 # node, decided on the whole board (verify.mark_switch); None: not decided
     _boxes: dict = field(default_factory=dict, init=False, repr=False, compare=False)   # cache per margin
 
     @property

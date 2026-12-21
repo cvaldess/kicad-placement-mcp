@@ -33,6 +33,7 @@ class Report:
     no_decoupling: list[dict] = field(default_factory=list) # power pins without a capacitor within the radius
     keepouts: list[dict] = field(default_factory=list)      # parts inside a KiCad keepout area (F18)
     fanout: list[dict] = field(default_factory=list)        # tracks that cross leaving a side of an IC (F44)
+    switch: list[dict] = field(default_factory=list)        # converters' switch nodes, pin → inductor (F47)
     warnings: list[str] = field(default_factory=list)
 
     def summary(self) -> dict:
@@ -55,6 +56,7 @@ class Report:
             "mst_signal": round(self.hpwl.get("mst_signal", 0), 1),
             "hpwl_power": round(self.hpwl.get("power", 0), 1),
             "fanout_crossings": len(self.fanout),
+            "switch_node_mm": max((d["mm"] for d in self.switch), default=0.0),
         }
         r["score"] = round(WEIGHTS["overlap"] * r["overlaps"] + WEIGHTS["overlap_mm2"] * r["overlap_mm2"]
                            + WEIGHTS["edge"] * r["edge"] + WEIGHTS["blocked"] * r["decoupling_blocked"]
@@ -83,6 +85,7 @@ def verify(board: Board, rules: dict | None = None) -> Report:
     rep.vias, rep.tracks = foreign_copper(board, [h for h in board.footprints if _counts(h)])
     rep.keepouts = in_keepouts(board)
     rep.fanout = fanout_crossings(board, rules.get("decoupling"))
+    rep.switch = switch_nodes(board)
     from .kicad_pcb import OUTLINE_WARNINGS, outline_warning    # the reader's speak of the board as read: measure the current one
     rep.warnings = [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \
         + dru_warnings(board, rules) + routed_warning(board) + decoupling_warnings(board, rules)
@@ -607,6 +610,62 @@ def is_switcher(h: Footprint, nets) -> bool:
                     if other.net and _is_power_net(other.net, nets):
                         return True
     return False
+
+
+# ------------------------------------------------------------------ the switch node of a converter (F47)
+
+SWITCH_HENRIES = 0.2e-6    # H: below this an inductor is an RF part (in series or a choke), not a converter's
+
+
+def switch_pin(h: Footprint, p: Pad, nets) -> tuple[Footprint, Pad] | None:
+    """F47: the IC pin that drives pad `p` of inductor `h`, if that pad is on a converter's switch node (the nearest
+    one if several drive it). A switch node joins an IC pin with a power inductor and has no capacitor to ground: the
+    output side has its capacitors, and an LC filter on a supply has them on both sides. The pin may be power_out in
+    the symbol (DX_OUT of a GNSS chip, DCC of a radio SoC): those nets were taken for supplies, and the inductor was
+    placed like any part, its switch pad 3.9 mm from the pin.
+    While placing, `nets` holds only what is placed: the capacitors of the output side may not be there yet, and the
+    output would look like a second switch node. Then which pads are on one comes from `h.switch_pads`, decided on the
+    whole board (`mark_switch`)."""
+    if not _is_inductor(h) or not p.net or is_ground(p.net):
+        return None
+    if h.switch_pads is not None and p.number not in h.switch_pads:
+        return None
+    members = nets.get(p.net, [])
+    if h.switch_pads is None:
+        v = henries(h.value)
+        if v is not None and v < SWITCH_HENRIES:
+            return None
+        if any(_is_capacitor(hh) and any(is_ground(q.net) for q in hh.pads) for hh, _ in members):
+            return None
+    pins = [(hh, q) for hh, q in members if hh.ref != h.ref and len(hh.pads) >= 3 and not is_connector(hh)
+            and q.pin_type != "power_in"]
+    if not pins or (h.switch_pads is None and rf_choke(h, nets) is not None):
+        return None
+    return min(pins, key=lambda t: math.dist((t[1].x, t[1].y), (p.x, p.y)))
+
+
+def mark_switch(board: Board) -> Board:
+    """F47: each inductor learns, from the whole board, which of its pads are on a switch node (`switch_pin` then
+    needs only the pins of the partial boards the placer works with)."""
+    nets = board.nets()
+    return replace(board, footprints=[replace(h, switch_pads=tuple(p.number for p in h.pads
+                                                                   if switch_pin(h, p, nets) is not None))
+                                      if _is_inductor(h) and h.switch_pads is None else h
+                                      for h in board.footprints])
+
+
+def switch_nodes(board: Board) -> list[dict]:
+    """F47: each converter's switch node, pin → inductor pad, with the gap between their copper in mm (what the
+    datasheets ask to keep as short as possible)."""
+    nets = board.nets()
+    out = []
+    for h in board.footprints:
+        for p in h.pads:
+            if (sw := switch_pin(h, p, nets)) is not None:
+                ic, q = sw
+                out.append({"ic": ic.ref, "pin": q.number, "inductor": h.ref, "pad": p.number,
+                            "mm": round(p.polygon().distance(q.polygon()), 2)})
+    return sorted(out, key=lambda d: (d["ic"], d["inductor"], d["pad"]))
 
 
 # ------------------------------------------------------------------ the RF choke (M5)

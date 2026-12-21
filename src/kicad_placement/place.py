@@ -43,7 +43,7 @@ from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _coun
                      fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone,
                      mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin,
                      rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
-                     Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing)
+                     Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing, switch_pin, mark_switch)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -114,7 +114,7 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
     `report`: if a dict is given, it is filled with `no_room` (ref → why) and `warnings` (doubtful owners in the
     schematic)."""
     rules = rules or {}
-    board = mark_not_decoupling(board, rules)          # F34
+    board = mark_switch(mark_not_decoupling(board, rules))   # F34, F47
     threshold = (CONSERVATIVE_THRESHOLD if conservative else MIN_GAIN) if threshold is None else threshold
     if movable is None:                    # by default the 2-pad passives, plus those the rules ask for
         movable = {h.ref for h in board.footprints if is_movable(h, rules)} | set(rules.get("movable", []))
@@ -149,7 +149,9 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
         bs = still_barriers if still else barriers
         return _constraints_of(ref, rules) + _forbidden(bs, h, others) + with_vias + with_keepouts + tees.get(ref, [])
 
-    pending = _order(board, pend, placed, assigned, rules)
+    hot = _hot_loops(board, pend, assigned)                 # F47
+    assigned.update({c: k for c, (k, _) in hot.items()})
+    pending = _order(board, pend, placed, assigned, rules, first=list(hot))
     tied = set(assigned)                       # by the rules
     waits = _waits(pend, assigned)             # F35: their "decoupling" pin is on a part placed in this run
 
@@ -335,8 +337,19 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             if conservative:                   # F15: the site of those not placed yet stays reserved
                 already = {h.ref for h in placed}
                 ob = obst.plus([pend[x] for x in pend if x != ref and x not in already])
-            r = _place_one(current, current.nets(), pend[ref], ob, interior, assigned, served, restr, raster,
-                           claimed=claimed)
+            r = None
+            ind = hot[ref][1] if ref in hot else None
+            if ind in pend and ind not in {h.ref for h in placed}:
+                # F47: the input capacitor leaves the inductor's best site at its switch pin free, if it fits so (a
+                # private board: by a fraction of a mm, it sent the switch pad 7 mm from its pin, 4.5 before)
+                site = _place_one(current, current.nets(), pend[ind], ob, interior, assigned, served,
+                                  constraints(ind, pend[ind], placed) + surroundings(ind), raster, claimed=claimed)
+                if site is not None:
+                    r = _place_one(current, current.nets(), pend[ref], ob.plus([site[0]]), interior, assigned, served,
+                                   restr, raster, claimed=claimed)
+            if r is None:
+                r = _place_one(current, current.nets(), pend[ref], ob, interior, assigned, served, restr, raster,
+                               claimed=claimed)
             if r is None and ref in own:       # does not fit next to the pin without decoupling: next to its own
                 assigned[ref] = own.pop(ref)
                 why[ref] = why[ref].split(";")[0] + f"; does not fit next to the other pin: stays with {assigned[ref]}"
@@ -1032,9 +1045,12 @@ def _waits(pend: dict, assigned: dict) -> dict[str, str]:
     return {r: t for r in pend if r in assigned and (t := assigned[r].split(":", 1)[0]) in pend and t != r}
 
 
-def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, rules: dict) -> list[str]:
+def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, rules: dict,
+           first: list[str] = ()) -> list[str]:
     """1) The parts tied by a "near" to an anchor, from the strictest tolerance to the loosest (in a tight gap, what has
     the least margin chooses first). 2) The rest of the decoupling with an IC pin, from lowest to highest value.
+    Before them, the RF chokes (M5), and the inductors of converters' switch nodes after `first`, the capacitors of
+    their converters' inputs (F47).
     3) The rest: each time the one tied to something already placed and, if none, the one with the most connections to
     what is already placed.
     F35: a capacitor that a "decoupling" rule ties to a pin of a part placed in this run waits for that part, with the
@@ -1049,13 +1065,19 @@ def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, ru
         return min(ts) if ts else None
 
     chokes = [r for r in pend if rf_choke(pend[r], nets) is not None]     # M5: before the capacitors that go to them
-    tied = sorted((r for r in pend if r not in chokes and r not in waits and tolerance(r) is not None),
+    # F47: a converter's inductor before the other capacitors, which would take the front of its switch pin
+    switching = [r for r in pend if r not in chokes and r not in waits
+                 and any(switch_pin(pend[r], p, nets) is not None for p in pend[r].pads)]
+    tied = sorted((r for r in pend if r not in chokes and r not in switching and r not in waits
+                   and tolerance(r) is not None),
                   key=lambda r: (tolerance(r), _farads(pend[r].value), r))
-    dec = sorted((r for r, h in pend.items() if r not in tied and r not in chokes and r not in waits
-                  and _decoupling_of(h, nets, assigned)
+    dec = sorted((r for r, h in pend.items() if r not in tied and r not in chokes and r not in switching
+                  and r not in waits and _decoupling_of(h, nets, assigned)
                   and (r in assigned or decoupling_pads(board, h, _decoupling_of(h, nets, assigned), nets)[1])),
                  key=lambda r: (_farads(pend[r].value), r))
-    order = chokes + tied + dec
+    # F47: but after the capacitor of each converter's input, its hot loop (see `_hot_loops`)
+    first = [r for r in first if r in pend]
+    order = chokes + first + switching + [r for r in tied + dec if r not in first]
     rest = [r for r in pend if r not in order]
     placed_refs = anchors | set(order)
     placed_nets = {p.net for h in placed for p in h.pads if p.net}
@@ -1073,6 +1095,47 @@ def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, ru
         placed_refs.add(r)
         placed_nets |= {p.net for p in pend[r].pads if p.net}
     return order
+
+
+def _converter_inputs(h: Footprint, nets: dict) -> list[tuple[Footprint, Pad]]:
+    """F47: the input of each converter whose switch node inductor `h` is on: the power_in pin of its IC nearest the
+    switch pin, off the inductor's nets (VIN of a buck, PVDD of a PMIC, VDD of a SoC's DC/DC, VBAT of a radio)."""
+    own = {p.net for p in h.pads}
+    out = []
+    for p in h.pads:
+        if (sw := switch_pin(h, p, nets)) is None:
+            continue
+        ic, q = sw
+        ins = [x for x in ic.pads if x.pin_type == "power_in" and x.net and not is_ground(x.net) and x.net not in own]
+        if ins:
+            pin = min(ins, key=lambda x: math.dist((x.x, x.y), (q.x, q.y)))
+            if (ic, pin) not in out:
+                out.append((ic, pin))
+    return out
+
+
+def _hot_loops(board: Board, pend: dict, assigned: dict) -> dict[str, tuple[str, str]]:
+    """F47: the input capacitor of each converter whose inductor is placed in this run, bound to its input pin: it
+    closes the hot loop, and goes before the inductor (`_order`). Going first, a buck's inductor took the room of its
+    input capacitors, which went 8 and 14 mm away. One per input pin without one, bulk if there is one (it supplies the
+    switching current), from the converter's sheet first, the smallest: the input is often a rail with many more
+    capacitors (a microcontroller's), and with all of them first the parts tied to its pins by a rule lost their
+    sites; the 100 nF of the same pin may be another pin's (a GNSS chip's VCC on the same net). Capacitor →
+    (its pin, the inductor)."""
+    nets = board.nets()
+    out: dict[str, tuple[str, str]] = {}
+    for r in sorted(pend):
+        for ic, pin in _converter_inputs(pend[r], nets):
+            key = f"{ic.ref}:{pin.number}"
+            if key in assigned.values() or key in {k for k, _ in out.values()}:
+                continue
+            caps = [h for h in pend.values() if h.ref not in assigned and h.ref not in out
+                    and _decoupling_of(h, nets) == pin.net]
+            if caps:
+                best = min(caps, key=lambda h: (not is_bulk(h), h.sheet_instance != ic.sheet_instance,
+                                                _farads(h.value), h.ref))
+                out[best.ref] = (key, r)
+    return out
 
 
 # ------------------------------------------------------------------ obstacles (bodies and pin exits)
@@ -1435,6 +1498,10 @@ def _destinations(nets, h, power_net) -> dict[str, list[tuple[float, tuple[float
         if rf is not None:          # M5: the choke next to the pin it feeds; the rail (its far regulator) does not pull
             if p.number != rf[2].number:
                 out[p.number] = [(WEIGHT["fb"], (rf[1].x, rf[1].y))]
+            continue
+        sw = switch_pin(h, p, nets)
+        if sw is not None:                                            # F47: the switch pad, to its pin
+            out[p.number] = [(WEIGHT["fb"], (sw[1].x, sw[1].y))]
             continue
         fb = fb_pin(p.net, nets)
         if fb is not None and fb[0].ref != h.ref:                     # F8: to its FB pin, with a high weight

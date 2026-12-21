@@ -1295,3 +1295,106 @@ def test_f44_conservative_does_not_move_for_crossings_alone():
     assert verify(done, F44_RULES).summary()["fanout_crossings"] == 3
     done, placed, _ = place(b, F44_RULES)
     assert verify(done, F44_RULES).summary()["fanout_crossings"] == 0
+
+
+# ------------------------------------------------------------------ F47
+
+def _f47_board():
+    """U1, a converter at (10, 10): on its right side, pin 1 VIN (power_in), 2 SW (power_out, as some symbols draw a
+    DC/DC's output) and 3 VOUT (power_in, the voltage it regulates); 4 GND and 5 RFO on its left. L1 (2.2 µH) from SW
+    to VOUT, C1 (10 µF) on VOUT, C2 (4.7 µF) on VIN; L2 (4.7 nH) in series from RFO; L3 (2.2 µH) with C3 a filter
+    after VIN. The passives start in a pile below the board."""
+    from dataclasses import replace as rep
+
+    def pin(n, net, x, y, kind):
+        return rep(Pad(n, net, x, y, 1.0, 0.3, 0.0, "rect", "smd", ("F.Cu",)), pin_type=kind)
+
+    def two(ref, value, x, nets, size=(0.5, 0.5), pitch=1.0):
+        pads = [Pad(str(k + 1), net, x + (k - 0.5) * pitch, 34, *size, 0.0, "rect", "smd", ("F.Cu",))
+                for k, net in enumerate(nets)]
+        half = pitch / 2 + size[0] / 2 + 0.25
+        return Footprint(ref, value, "", x, 34, 0.0, "F", pads, box(x - half, 34 - size[1] / 2 - 0.25,
+                                                                    x + half, 34 + size[1] / 2 + 0.25))
+    u1 = Footprint("U1", "DCDC", "QFN", 10, 10, 0.0, "F",
+                   [pin("1", "VIN", 11.4, 9.4, "power_in"), pin("2", "SW", 11.4, 10.0, "power_out"),
+                    pin("3", "VOUT", 11.4, 10.6, "power_in"), pin("4", "GND", 8.6, 9.8, "power_in"),
+                    pin("5", "RFO", 8.6, 10.2, "output")], box(8, 8, 12, 12))
+    return Board("x", "", [u1, two("L1", "2u2", 4, ("SW", "VOUT"), (1.0, 1.6), 2.4),
+                           two("C1", "10u", 9, ("VOUT", "GND")), two("C2", "4u7", 12, ("VIN", "GND")),
+                           two("L2", "4n7", 15, ("RFO", "RF1")), two("L3", "2u2", 18, ("VIN", "VIN_F"), (1.0, 1.6), 2.4),
+                           two("C3", "1u", 23, ("VIN_F", "GND"))], box(0, 0, 30, 30))
+
+
+def test_f47_measure_sees_the_switch_node_of_a_converter():
+    """F47 (a private board: the inductor of a GNSS chip's DC/DC, whose DX_OUT pin is power_out in the symbol, was
+    placed like any part, its switch pad 3.9 mm from the pin; the design notes ask for it next to the pin). The switch
+    node joins an IC pin and a power inductor, and has no capacitor to ground: not the RF inductor (nH) nor the filter
+    on a supply, which has capacitors on both sides."""
+    from kicad_placement.verify import switch_nodes
+    found = switch_nodes(_f47_board())
+    assert [(d["ic"], d["pin"], d["inductor"], d["pad"]) for d in found] == [("U1", "2", "L1", "1")]
+    assert verify(_f47_board()).summary()["switch_node_mm"] == found[0]["mm"]
+
+
+def test_f47_the_inductor_goes_to_its_switch_pin_before_the_capacitors():
+    """F47: the inductor's switch pad pulls to its pin like a feedback resistor (F8), and the inductor is placed before
+    the decoupling capacitors, which took the front of the switch pin: on the private board it ended up 1.2 mm away
+    even with a "near" of 1 mm."""
+    from kicad_placement.place import place
+    from kicad_placement.verify import switch_nodes
+    done, placed, no_room = place(_f47_board(), {})
+    why = {c.ref: c.reason for c in placed}
+    assert no_room == [] and why["L1"] == "next to the switch pin U1:2"
+    (sw,) = switch_nodes(done)
+    rep = verify(done).summary()
+    assert sw["mm"] < 1.0 and rep["overlaps"] == 0 and rep["decoupling_blocked"] == 0     # 2.3 mm before
+
+
+def test_f47_the_output_is_not_a_switch_node_while_its_capacitors_wait():
+    """F47: the placer works with the parts already placed. On a private board the inductor went first, before its
+    output capacitors, and the output (which reaches the enable pin of an LDO, an input) looked like a second switch
+    node: the inductor was pulled to the LDO too. Which pads are on a switch node is decided on the whole board."""
+    from dataclasses import replace as rep
+    from kicad_placement.place import place
+    from kicad_placement.verify import mark_switch, switch_nodes, switch_pin
+
+    def pin(n, net, x, y, kind):
+        return rep(Pad(n, net, x, y, 1.0, 0.3, 0.0, "rect", "smd", ("F.Cu",)), pin_type=kind)
+    u2 = Footprint("U2", "LDO", "SOT", 20, 20, 0.0, "F",
+                   [pin("1", "VOUT", 18.6, 19.4, "input"), pin("2", "VOUT", 18.6, 20.0, "power_in"),
+                    pin("3", "GND", 18.6, 20.6, "power_in"), pin("4", "VLDO", 21.4, 20.0, "power_out")],
+                   box(18, 18, 22, 22))
+    b = _f47_board()
+    b = rep(b, footprints=b.footprints + [u2])
+    assert [(d["inductor"], d["pad"]) for d in switch_nodes(b)] == [("L1", "1")]
+    without_c1 = [h for h in b.footprints if h.ref != "C1"]
+    l1 = b.by_ref()["L1"]
+    partial = rep(b, footprints=without_c1).nets()
+    assert switch_pin(l1, l1.pads[1], partial) is not None                 # the trap: VOUT has no capacitor yet
+    marked = mark_switch(b).by_ref()["L1"]
+    assert marked.switch_pads == ("1",) and switch_pin(marked, marked.pads[1], partial) is None
+    done, placed, no_room = place(b, {}, improvements=0, orient_at_end=False)    # the greedy pass: the improvement,
+    assert {c.ref: c.reason for c in placed}["L1"] == "next to the switch pin U1:2"   # with all placed, hid it
+
+
+def test_f47_the_input_capacitors_go_before_the_inductor():
+    """F47: the input capacitor of a converter closes its hot loop: it is bound to the input pin and goes before the
+    inductor, and the other capacitors after it. On a private board the inductor of a buck went first and took the
+    room of the input capacitors, which went 8 and 14 mm away. The input is the power_in pin of the IC nearest the
+    switch pin, off the inductor's nets: VIN of a buck, PVDD of a PMIC, VDD of a SoC's DC/DC, VBAT of a radio. Only
+    one, bulk if there is one: on another private board the input was the main rail, and with all its capacitors first
+    the parts tied by a rule to the microcontroller's pins lost their sites (2 more "near" broken)."""
+    from dataclasses import replace as rep
+    from kicad_placement.place import _hot_loops, _order, place
+    from kicad_placement.verify import mark_switch
+    b = _f47_board()
+    c2 = b.by_ref()["C2"]
+    c4 = rep(c2, ref="C4", value="100n", x=27, pads=[rep(q, x=q.x + 15) for q in c2.pads])
+    b = mark_switch(rep(b, footprints=b.footprints + [c4]))
+    pend = {h.ref: h for h in b.footprints if h.ref != "U1"}
+    hot = _hot_loops(b, pend, {})
+    assert hot == {"C2": ("U1:1", "L1")}                # the 4.7 µF, not the 100 nF
+    order = _order(b, pend, [b.by_ref()["U1"]], {"C2": "U1:1"}, {}, first=list(hot))
+    assert order.index("C2") < order.index("L1") < min(order.index("C1"), order.index("C4"))
+    done, placed, no_room = place(_f47_board(), {})
+    assert {c.ref: c.reason for c in placed}["C2"].startswith("decoupling of U1:1")
