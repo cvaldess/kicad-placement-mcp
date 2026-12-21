@@ -541,18 +541,10 @@ class Track(NamedTuple):
 def fan_tracks(ic: Footprint, nets, assigned: dict | None = None, skip=()) -> list[Track]:
     """F44: the tracks leaving `ic`: from a pin to each part of at most 4 pads on its net within FAN_RADIUS (not to the
     capacitor another pin owns, by `assigned`).
-    F50: and to the ferrite of a supply filter of `ic` (`filter_feed`) whose other side is another pin of `ic` on a net
-    of its own (only `ic` and two-pad parts on it: the output of its DC/DC), however far (to the input it filters): one
-    of its two tracks goes round the IC wherever the ferrite is, and beyond FAN_RADIUS it was not counted (on a private
-    board the placer moved two such ferrites just out of it, and 6 crossings vanished from the count but not from the
-    board). Far, it goes on past its neighbours' parts, like a rail. Not from a rail with other ICs on it: a
-    microcontroller's VDD pins and the ferrite to its VDDA (the rail reaches it anywhere: on another private board, 18
-    crossings that are not there). Not any part between two pins of the IC: pull-ups, LEDs and inductors are reached
-    from a rail."""
+    F50: not the longer track of a ferrite between two pins of `ic` (`via_pads`): it leaves by a via."""
     assigned = assigned or {}
     through = fan_through(ic, nets)
-    mine = {q.net for q in ic.pads if q.net and not is_ground(q.net)}
-    own = {net for net in mine if all(hh is ic or is_passive(hh) for hh, _ in nets.get(net, []))}
+    vias = via_pads(ic, nets)
     out = []
     for num, (n, a, cx, cy) in fan_pins(ic).items():
         p = next(q for q in ic.pads if q.number == num)
@@ -561,15 +553,46 @@ def fan_tracks(ic: Footprint, nets, assigned: dict | None = None, skip=()) -> li
                 continue
             if (k := assigned.get(h.ref)) and k != f"{ic.ref}:{num}":
                 continue
-            far = math.dist((q.x, q.y), (p.x, p.y)) > FAN_RADIUS
-            bridge = far and p.net in own and any(o.net != p.net and o.net in mine for o in h.pads) \
-                and (ff := filter_feed(h, nets)) is not None and ff[0].ref == ic.ref
-            if far and not bridge:
+            if (h.ref, q.number) in vias or math.dist((q.x, q.y), (p.x, p.y)) > FAN_RADIUS:
                 continue
             t = math.degrees(math.atan2(q.y - cy, q.x - cx))
-            if abs(wrap(t - n)) <= FAN_BEHIND or (far and bridge):
-                out.append(Track(n, num, p.net, a, t, through.get(p.net, False) or far, f"{h.ref}:{q.number}", p.x,
-                                 p.y, q.x, q.y))
+            if abs(wrap(t - n)) <= FAN_BEHIND:
+                out.append(Track(n, num, p.net, a, t, through.get(p.net, False), f"{h.ref}:{q.number}", p.x, p.y,
+                                 q.x, q.y))
+    return out
+
+
+def own_nets(ic: Footprint, nets) -> set[str]:
+    """F50: the nets of `ic` with nothing on them but `ic` and two-pad parts: the output of its own DC/DC, its own
+    filtered inputs; not a rail."""
+    return {p.net for p in ic.pads if p.net and not is_ground(p.net)
+            and all(hh is ic or is_passive(hh) for hh, _ in nets.get(p.net, []))}
+
+
+def is_bridge(h: Footprint, ic: Footprint, nets, own: set[str] | None = None) -> bool:
+    """F50: `h` is the ferrite of a supply filter of `ic` (`filter_feed`) between two nets of its own (`own_nets`):
+    from the output of its DC/DC to the input it filters, often on the other side of the IC."""
+    own = own_nets(ic, nets) if own is None else own
+    return (len(h.pads) == 2 and all(q.net in own for q in h.pads) and h.pads[0].net != h.pads[1].net
+            and (ff := filter_feed(h, nets)) is not None and ff[0].ref == ic.ref)
+
+
+def via_pads(ic: Footprint, nets) -> set[tuple[str, str]]:
+    """F50: (ref, pad) of the ferrites between two pins of `ic` (`is_bridge`) whose track to `ic` is the longer one:
+    it leaves by a via, a supply on an inner layer, and crosses nothing leaving the IC, near or far. One of the two
+    goes round the IC wherever the ferrite is. Counted round it on one layer, past every part of the pins between, on
+    a private board it was 10 of the radio's 15 crossings, and the placer moved a decoupling capacitor from 0.95 to
+    2.2 mm of its pin to dodge it; within FAN_RADIUS it counted and beyond it did not, and the placer had moved two
+    ferrites just out of it. Not from a rail with other ICs on it (the VDD pins of a microcontroller and the ferrite
+    of its VDDA): the rail reaches it anywhere."""
+    own = own_nets(ic, nets)
+    out = set()
+    for h in {hh.ref: hh for net in own for hh, _ in nets.get(net, []) if hh is not ic}.values():
+        if is_bridge(h, ic, nets, own):
+            (a, da), (b, db) = ((q.number, min(math.dist((q.x, q.y), (p.x, p.y)) for p in ic.pads if p.net == q.net))
+                                for q in h.pads)
+            if da != db:
+                out.add((h.ref, a if da > db else b))
     return out
 
 

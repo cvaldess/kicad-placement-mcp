@@ -44,7 +44,7 @@ from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _coun
                      mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin,
                      rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
                      Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing, switch_pin, mark_switch,
-                     decoupling_rules, loop_return, filter_feed)
+                     decoupling_rules, loop_return, filter_feed, is_bridge, own_nets)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -1314,12 +1314,14 @@ def _crossings_of(board: Board, nets: dict, c: Footprint, pin: tuple | None, ass
 
 def _fan(board: Board, h: Footprint, nets: dict, assigned: dict, keys=()) -> list[tuple]:
     """F44: the tracks `h` would bring to the ICs, with those already leaving each of them → [(pad of `h`, pin key,
-    its track with the target still to place (`verify.Track`), the tracks of that IC on other nets)]. On the net of the
+    its track with the target still to place (`verify.Track`), the tracks of that IC on other nets, whether `h` is a
+    ferrite between two of its pins (F50: its longer track leaves by a via, `verify.via_pads`))]. On the net of the
     pins in `keys` (those a decoupling capacitor may serve), its pad goes only to them. `nets`: without `h`."""
     own = {tuple(k) for k in keys}
     sides: dict[str, dict] = {}
     tracks: dict[str, list] = {}
     through: dict[str, dict] = {}
+    bridge: dict[str, bool] = {}
     out = []
     for q in h.pads:
         if not q.net or is_ground(q.net):
@@ -1332,12 +1334,13 @@ def _fan(board: Board, h: Footprint, nets: dict, assigned: dict, keys=()) -> lis
                 sides[u.ref] = fan_pins(u)
                 tracks[u.ref] = fan_tracks(u, nets, assigned, skip={h.ref})
                 through[u.ref] = fan_through(u, nets, extra=h)
+                bridge[u.ref] = is_bridge(h, u, nets, own_nets(u, nets))
             if p.number not in sides[u.ref]:
                 continue
             n, a, cx, cy = sides[u.ref][p.number]
             mine = Track(n, p.number, q.net, a, 0.0, through[u.ref].get(q.net, False), f"{h.ref}:{q.number}", p.x, p.y,
                          cx, cy)               # tx, ty: the IC's centre, from which the target's angle is taken
-            out.append((q.number, (u.ref, p.number), mine, [o for o in tracks[u.ref] if o.net != q.net]))
+            out.append((q.number, (u.ref, p.number), mine, [o for o in tracks[u.ref] if o.net != q.net], bridge[u.ref]))
     return out
 
 
@@ -1357,10 +1360,18 @@ def _crossings(fan: list[tuple], pos: dict, ip=None, keys=()) -> np.ndarray:
     n = len(next(iter(pos.values()))[0])
     out = np.zeros(n)
     mine = []
-    for pad, key, m, others in fan:
+    gap: dict[str, dict] = {}           # F50: per IC, each pad of a ferrite between two of its pins → to the nearest one
+    for pad, key, m, _, bridge in fan:
+        if bridge:
+            d = np.hypot(pos[pad][0] - m.px, pos[pad][1] - m.py)
+            g = gap.setdefault(key[0], {})
+            g[pad] = np.minimum(g[pad], d) if pad in g else d
+    for pad, key, m, others, bridge in fan:
         x, y = pos[pad]
         t = np.degrees(np.arctan2(y - m.ty, x - m.tx))
         use = (np.hypot(x - m.px, y - m.py) <= FAN_RADIUS) & (np.abs(wrap(t - m.normal)) <= FAN_BEHIND)
+        if bridge and len(g := gap[key[0]]) == 2:          # the longer track leaves by a via
+            use = use & ~(g[pad] > next(v for k, v in g.items() if k != pad))
         if key in keys:
             use = use & (ip == keys.index(key)) if ip is not None else np.zeros(n, dtype=bool)
         for o in others:

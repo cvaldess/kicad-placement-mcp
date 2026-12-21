@@ -1574,28 +1574,31 @@ def _f50_board(fb1=(25.5, 21.5, 90.0), fb2=(30.0, 34.0, 0.0), rail=False):
     return Board("x", "", parts, box(0, 0, 40, 40))
 
 
-@pytest.mark.parametrize("fb1, rail, expected", [
-    # at VDD_PA, below the middle of the right side: from VREG it goes round the bottom, past pins 3-5's capacitors
-    ((25.5, 21.5, 90.0), False, {("U1:1 → FB1:1", "U1:3 → C3:1"), ("U1:1 → FB1:1", "U1:4 → C4:1"),
-                                 ("U1:1 → FB1:1", "U1:5 → C5:1")}),
-    ((25.5, 18.8, 0.0), False, set()),                  # above it: round the top, where nothing leaves
-    ((25.5, 21.5, 90.0), True, set()),                  # VREG a rail to U3 too: it reaches the ferrite anywhere
-])
-def test_f50_measure_counts_the_long_track_of_a_supply_ferrite_between_two_pins(fb1, rail, expected):
+def test_f50_the_longer_track_of_a_ferrite_between_two_pins_leaves_by_a_via():
     """F50 (a private board: a LoRa radio's ferrites from its DC/DC output to its PA and analogue supplies, on the other
-    side of the IC; the placer moved two of them just beyond FAN_RADIUS and 6 crossings left the count, not the board).
-    The track from the IC's pin to a ferrite of a supply filter of the same IC counts however far it is, going on past
-    its neighbours' parts. Only from a net of the IC's own: not from a rail with other ICs on it (another private
-    board: a microcontroller's VDD pins round the ferrite to its VDDA, 18 crossings that are not there). Not a pull-up
-    between two pins (R1): it is reached from a rail."""
-    from kicad_placement.verify import filter_feed
-    b = _f50_board(fb1=fb1, rail=rail)
+    side of the IC). Of the two tracks of a ferrite of a supply filter between two pins of one IC, on nets of its own,
+    one goes round the IC wherever the ferrite is: the longer one leaves by a via (a supply on an inner layer) and
+    crosses nothing, near or far. Counted within 6 mm and not beyond, the placer had moved two such ferrites just out;
+    counted round the IC past every part of the pins between, it was 10 of the radio's 15 crossings, and a decoupling
+    capacitor went from 0.95 to 2.2 mm of its pin to dodge it. Not from a rail with other ICs on it (another private
+    board: a microcontroller's VDD pins and the ferrite of its VDDA), nor a pull-up between two pins (R1)."""
+    from dataclasses import replace
+    from kicad_placement.place import _crossings_of
+    from kicad_placement.verify import filter_feed, via_pads
+    b = _f50_board()                                    # FB1 at VDD_PA, below the middle of the right side
     hs, nets = b.by_ref(), b.nets()
     assert [(f[0].ref, f[1].number, f[2].number) for f in (filter_feed(hs[r], nets) for r in ("FB1", "FB2"))] \
         == [("U1", "6", "2"), ("U1", "5", "2")]
     assert filter_feed(hs["R1"], nets) is None and filter_feed(hs["C1"], nets) is None
+    assert via_pads(hs["U1"], nets) == {("FB1", "1")}
     rep = verify(b)
-    assert {(c["a"], c["b"]) for c in rep.fanout} == expected and rep.summary()["overlaps"] == 0
+    assert rep.fanout == [] and rep.summary()["overlaps"] == 0     # round the bottom, past pins 3-5's capacitors: 3
+    rest = replace(b, footprints=[h for h in b.footprints if h.ref != "C3"])
+    assert _crossings_of(rest, rest.nets(), hs["C3"], ("U1", "3"), {}) == 0      # nor does it push C3 from its pin
+    left = _f50_board(fb1=(13.0, 17.0, 0.0))            # at VREG: the track to VDD_PA is the longer one
+    assert via_pads(left.by_ref()["U1"], left.nets()) == {("FB1", "2")}
+    rail = _f50_board(rail=True)                        # VREG, a rail to U3 too, reaches the ferrite anywhere
+    assert via_pads(rail.by_ref()["U1"], rail.nets()) == set()
 
 
 def test_f51_a_supply_ferrite_goes_at_the_pin_it_feeds():
