@@ -1836,3 +1836,48 @@ def test_f57_orient_does_not_turn_a_pad_towards_what_a_separate_names():
     assert verify(turned, rules).constraints[0]["measured"] < 2.0
     kept, _ = orient(b, rules, only={"C1"})
     assert verify(kept, rules).constraints[0]["measured"] >= 2.5
+
+
+def _f58_board(n, pitch=0.4):
+    """U1 at (20, 20) with `n` supplies of its own on its left, `pitch` mm apart, and a 100 nF 0402 for each in a pile."""
+    ys = [20 + (i - (n - 1) / 2) * pitch for i in range(n)]
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(str(i + 1), f"V{i + 1}", 17.6, y, "power_in", 0.8, 0.2) for i, y in enumerate(ys)]
+                   + [_pin("20", "GND", 22.4, 20.0, "power_in", 0.8, 0.2),
+                      _pin("21", "IO", 22.4, 20.4, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    caps = [_small(f"C{i + 1}", "100n", (f"V{i + 1}", "GND"), 0.48, (0.56, 0.62), (0.91, 0.46), (30, 30 + 2 * i, 0))
+            for i in range(n)]
+    return Board("x", "", [u1, *caps], box(0, 0, 40, 40))
+
+
+@pytest.mark.parametrize("n, most", [(3, 0.6), (4, 0.8)])
+def test_f58_parts_whose_rules_compete_are_placed_at_once(n, most, monkeypatch):
+    """F58 (a private board: four capacitors and the inductor of a radio SoC, tied by "near" rules to five pins 0.4 mm
+    apart: two rules broken by 0.15 and 0.27 mm, and no single move fixed one without breaking another). One at a time,
+    the first ones take the front of their neighbours' pins; searched together, they all fit."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    rules = {"constraints": [{"type": "near", "a": f"C{i + 1}:1", "b": f"U1:{i + 1}", "max": most} for i in range(n)]}
+    with monkeypatch.context() as m:
+        m.setattr(together, "place_together", lambda board, result, *rest: result)
+        alone, _, _ = place(_f58_board(n), rules)
+    assert verify(alone, rules).summary()["constraints_broken"] >= 1                         # as it was
+    done, placed, no_room = place(_f58_board(n), rules)
+    s = verify(done, rules).summary()
+    assert no_room == [] and (s["constraints_broken"], s["overlaps"], s["decoupling_blocked"]) == (0, 0, 0)
+    assert all(d["pin_route"] <= most + 0.1 for d in verify(done, rules).decoupling)         # and with a way to each pin
+    told = {c.ref: c for c in placed}
+    hs = done.by_ref()
+    assert any("placed together with" in c.reason for c in placed)
+    assert all((round(hs[r].x, 3), round(hs[r].y, 3), hs[r].angle) == (c.x, c.y, c.angle) for r, c in told.items())
+
+
+def test_f58_what_no_way_improves_stays():
+    """F58: a rule nothing can meet (the pad of C1 on that of its pin) moves nobody else out of theirs."""
+    from kicad_placement.place import place
+    rules = {"constraints": [{"type": "near", "a": "C1:1", "b": "U1:1", "max": 0.0},
+                             {"type": "near", "a": "C2:1", "b": "U1:2", "max": 1.0}]}
+    done, _, no_room = place(_f58_board(2), rules)
+    rep = verify(done, rules)
+    assert no_room == [] and rep.summary()["overlaps"] == 0 and rep.summary()["decoupling_blocked"] == 0
+    assert [c["a"] for c in rep.constraints if c["excess"] > 1e-3] == ["C1:1"]

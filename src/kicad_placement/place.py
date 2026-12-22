@@ -599,6 +599,9 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
                                 lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
         result = _untangle(board, result, done, rotate, assigned, raster, interior, exempt, served,
                            lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
+        from .together import place_together   # (it imports this module)
+        result = place_together(board, result, done, rotate, assigned, raster, interior, exempt, served,
+                                lambda x, f, rest: constraints(x, f, rest) + surroundings(x), rules)      # F58
     # M8: repeated sheets (4ch-RF-FE: its four channels): each copy takes the placement of the first, moved like its
     #     fixed parts, where it fits
     result = _replicate(board, result, done, pend, rotate, assigned, rules, exempt, interior,
@@ -1456,10 +1459,18 @@ def _score(board: Board, nets: dict, c: Footprint, obst: _Obstacles, pin: tuple 
            raster=None, assigned: dict | None = None) -> float:
     """Cost of a part where it is: local routing of its connections + foreign pin exits it steps on + "near" + tracks
     it crosses leaving the side of an IC (F44)."""
+    return _score_routes(board, nets, c, obst, pin, restr, raster, assigned)[0]
+
+
+def _score_routes(board: Board, nets: dict, c: Footprint, obst: _Obstacles, pin: tuple | None, restr=(),
+                  raster=None, assigned: dict | None = None) -> tuple[float, list[tuple]]:
+    """→ (`_score`, [(name of each connection, mm in a straight line, mm of its local route or None)])."""
     objs, _ = _targets(board, c, nets, f"{pin[0]}:{pin[1]}" if pin else None)
-    cost = _evaluate(_window(board, c, objs, raster), c, objs)[0] if objs else 0.0
-    return (cost + EXIT_PENALTY * _steps_on_exits(c, obst) + _exact_constraint_penalty(board, c, restr)
-            + CROSS_PENALTY * _crossings_of(board, nets, c, pin, assigned))
+    cost, _, meas = _evaluate(_window(board, c, objs, raster), c, objs) if objs else (0.0, "", {"routes": {}})
+    cost += (EXIT_PENALTY * _steps_on_exits(c, obst) + _exact_constraint_penalty(board, c, restr)
+             + CROSS_PENALTY * _crossings_of(board, nets, c, pin, assigned))
+    pads = {p.number: p.polygon() for p in c.pads}
+    return cost, [(o.name, pads[o.pad].distance(o.dest.polygon()), meas["routes"][o.name]) for o in objs]
 
 
 def _crossings_of(board: Board, nets: dict, c: Footprint, pin: tuple | None, assigned: dict | None) -> int:
@@ -1562,17 +1573,7 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
     """`reserve` (F20): a decoupling capacitor may end up farther from its pin than DECOUPLING_RADIUS - 1. `unblocked`
     (F21): only a site where it is not blocked is valid, measured with everyone's assignment (the rail may be another
     capacitor). `claimed` (F33): pins pending capacitors are bound to."""
-    power_net = _decoupling_of(h, nets, assigned)
-    pins = _target_pins(board, nets, h, power_net, assigned, served, claimed) if power_net else []
-    if power_net and not pins:          # capacitor without an IC pin on its net (e.g. an input one): a normal passive
-        power_net = None
-    dests = _destinations(nets, h, power_net)
-    if power_net and pins:          # F49: the ground pad of a converter's capacitor, to the converter's ground pad
-        rets = {(r[0].ref, r[1].number, r[1].x, r[1].y, r[2])
-                if (r := loop_return(board, h, f"{k[0]}:{k[1]}", bound=True)) is not None else None for k, _ in pins}
-        if len(rets) == 1 and (ret := next(iter(rets))) is not None:
-            gp = next(p for p in h.pads if is_ground(p.net))
-            dests = {**dests, gp.number: [(WEIGHT["return" if ret[4] == "input" else "return_out"], (ret[2], ret[3]))]}
+    power_net, pins, dests = _aims(board, nets, h, assigned, served, claimed)
     if not pins and not dests and not any(r[0] == "near" for r in restr):
         return None
     centres = [t for _, t in pins] or [q for lst in dests.values() for _, q in lst]
@@ -1655,6 +1656,23 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
         return _place_one(board, nets, h, obst, interior, assigned, served, [r for r in restr if r[0] != "tee"],
                           raster, reserve, unblocked, claimed)
     return None
+
+
+def _aims(board: Board, nets: dict, h: Footprint, assigned: dict, served: set,
+          claimed: dict | None = None) -> tuple[str | None, list, dict]:
+    """→ (the net `h` decouples, None if it is a normal passive; the pins it may go to; where its other pads pull)."""
+    power_net = _decoupling_of(h, nets, assigned)
+    pins = _target_pins(board, nets, h, power_net, assigned, served, claimed) if power_net else []
+    if power_net and not pins:          # capacitor without an IC pin on its net (e.g. an input one): a normal passive
+        power_net = None
+    dests = _destinations(nets, h, power_net)
+    if power_net and pins:          # F49: the ground pad of a converter's capacitor, to the converter's ground pad
+        rets = {(r[0].ref, r[1].number, r[1].x, r[1].y, r[2])
+                if (r := loop_return(board, h, f"{k[0]}:{k[1]}", bound=True)) is not None else None for k, _ in pins}
+        if len(rets) == 1 and (ret := next(iter(rets))) is not None:
+            gp = next(p for p in h.pads if is_ground(p.net))
+            dests = {**dests, gp.number: [(WEIGHT["return" if ret[4] == "input" else "return_out"], (ret[2], ret[3]))]}
+    return power_net, pins, dests
 
 
 def _the_other_way_round(board: Board, footprints: list[Footprint], i: int, assigned: dict, rotate: set, raster,

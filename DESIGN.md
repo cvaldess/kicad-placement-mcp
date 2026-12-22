@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F57 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F58 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -419,6 +419,24 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    The orientation pass does not take a rotation that makes a `near` of the part worse (F45): with a pad in the rule,
    it turned the capacitor's pad away from the inductor pad it had been placed at. Nor one that brings a pad closer to
    what a `separate` keeps it from, when it falls short of its minimum (F57).
+   **Parts whose rules compete** (F58, `together.py`): where the `near` rules of several parts name neighbouring pins,
+   one part at a time is not enough, nor two. On a private board, four capacitors and the inductor of a radio SoC, tied
+   at 1 to 1.8 mm to five pins 0.4 mm apart, ended up with two rules broken by 0.15 and 0.27 mm, and one of the
+   capacitors with no route to its pin. So, for each part that still breaks a `near` or a `separate`, its group (up to 5
+   parts placed in this run: itself, those tied to it, and those whose rules name a pad within 2 mm of the one of the
+   broken rule) is lifted, with the parts without rules that lie among them or up to 1 mm from one of them (a ferrite
+   against the inductor closed its best site), and searched at once: the 600 cheapest sites of each on a grid of 0.1 mm,
+   by the placer's own filter and quick cost; the cost of each pair of sites of two of them (overlap, the rules between
+   them, tracks that cross or run into the other's pads); and a beam search, bounded by the cheapest compatible site of
+   each part still to come, in two orders: tightest first, and that of the pins (with the outer ones of a row first, the
+   ways that left no room for the inner ones filled the beam). Of the ways found, 16 that are not nearly the same are
+   measured like any other (`_score`, blocked decoupling), with the parts beside them whose tracks go to the next pins;
+   the best 8 are searched again on a grid of 0.025 mm, and the best 3 finished with the loose parts. It stays the one
+   with fewest tracks blocked on their way to the pin they decouple or switch (no route, or 1.5 mm longer than straight)
+   or, for the parts beside them, to anywhere (a way that met every rule left a 32 kHz crystal with no route to its
+   pin), then with fewest rules broken, then the cheapest; and only if it costs less than before and is no worse in
+   either. On that board, the five parts meet all their rules, all have a route, and the group costs 47 instead of 114.
+   The sizes are fixed, not a time limit: the result is the same on every machine.
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
    and says so. If that is more than 6 mm from the pin, it no longer decouples it: the capacitor first tries to share a
    pin of its kind that already has one, at a site where it is not blocked (F33). `no_room` always says why.
@@ -573,6 +591,9 @@ times including reading the board.)
 - A SoC's DC/DC (F55) is known by an inductor back to a `power_out` pin of its IC: a symbol that draws that pin as
   `power_in` or passive makes it a plain buck. A supply-filter resistor (F56) is known by its value and its nets, not
   by the schematic's intent: a 47 Ω in series with one IC's analog supply counts, one of 120 Ω does not.
+- The parts searched at once (F58) are up to 5, and only where a rule stays broken; a beam search may miss a way that
+  exists. Each track is measured without the others: two that need the same gap both count as routed. It takes 10 to
+  15 s per group.
 - RF, after M5–M9: M6 sees a line only when the parts at both ends are placed, and M7 only when both ends of the
   choke's line stay where they are. A matching network (M9) is laid only when its IC and its end are fixed, along
   the IC's axes (no diagonal lines), and turning at most where the end or a blocked way asks for it; the line is
@@ -647,3 +668,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F55 | the DC/DC of a radio SoC (DCC → inductor → DECD, an output pin of its own): the input capacitor, its ground bound to VSS beyond DCC, lay across the front of DCC and the inductor went 1.75 mm from it; the output capacitor, bound to the inductor, 2.1 mm from DECD | for an inductor back to a `power_out` pin of its IC, the input capacitor has no ground loop (it keeps F47's reservation), and the output one is bound to that pin |
 | F56 | a 2.2 Ω before the VBUS pin of a radio SoC, and its 4.7 µF, stayed 34 mm from the pin, by the PMIC at the other end of the line | a resistor above 0 Ω and up to 100 Ω that feeds the power pins of one IC and their capacitors is placed as a supply ferrite (F51) |
 | F57 | the placer did not read the `separate` rules, only `measure` did: a 10 nF 0.75 mm from a crystal (its rule: at least 0.8), and the inductor of a DC/DC met its 2 mm from it by chance | a `separate` costs 100 per mm it falls short, like a `near`, for the parts on either side of it, and `orient` does not turn a pad towards what it names |
+| F58 | four capacitors and the inductor of a radio SoC, tied by `near` rules to five pins 0.4 mm apart: two rules broken by 0.15 and 0.27 mm, and a capacitor with no route to its pin; no part, moved alone, fixed one without breaking another | the parts whose rules compete are searched at once (`together.py`): up to 5, a beam search over their sites, measured like the rest; a way stays if it blocks and breaks no more than before and costs less |
