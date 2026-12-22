@@ -1,13 +1,12 @@
 """Approximate local routing: what a designer "sees" when looking at a small area of the board.
 
 It is not a router: it estimates whether a track can go from one pad to another through the free space and how long it
-is, in a small window and on a fine grid. Alternating cross/square wavefront (octagonal metric, ≈ Euclidean ±8 %), in
-numpy. It also tells whether the part itself blocks the straight line between two pads, and how much free space a
+is, in a small window and on a fine grid. Alternating cross/square wavefront (octagonal metric, ≈ Euclidean ±8 %). It
+also tells whether the part itself blocks the straight line between two pads, and how much free space a
 ground pad has for the fill to reach it (GND vias are placed at the end; see DESIGN.md).
 """
 from __future__ import annotations
 
-import itertools
 import math
 
 import numpy as np
@@ -46,21 +45,21 @@ def on_front(p) -> bool:
     return any(c in ("F.Cu", "*.Cu") for c in p.layers)
 
 
-def _cell(v: float) -> int:
+def _cell(v: float, step: float = STEP) -> int:
     """Global index of the cell holding coordinate `v`."""
-    return math.floor(v / STEP)
+    return math.floor(v / step)
 
 
-def _centres(kx: int, ky: int, j0: int, j1: int, i0: int, i1: int):
+def _centres(kx: int, ky: int, j0: int, j1: int, i0: int, i1: int, step: float = STEP):
     """Centres of the cells [j0, j1) × [i0, i1) of a grid whose first cell is the global (kx, ky): always the same
     numbers for the same global cell."""
-    return np.meshgrid((kx + np.arange(i0, i1) + 0.5) * STEP, (ky + np.arange(j0, j1) + 0.5) * STEP)
+    return np.meshgrid((kx + np.arange(i0, i1) + 0.5) * step, (ky + np.arange(j0, j1) + 0.5) * step)
 
 
-def _range(b, kx: int, ky: int, nx: int, ny: int) -> tuple[int, int, int, int]:
+def _range(b, kx: int, ky: int, nx: int, ny: int, step: float = STEP) -> tuple[int, int, int, int]:
     """Cells (j0, j1, i0, i1) of a grid starting at the global (kx, ky), of nx × ny, that cover the box `b`."""
-    return (max(0, _cell(b[1]) - ky), min(ny, _cell(b[3]) - ky + 2),
-            max(0, _cell(b[0]) - kx), min(nx, _cell(b[2]) - kx + 2))
+    return (max(0, _cell(b[1], step) - ky), min(ny, _cell(b[3], step) - ky + 2),
+            max(0, _cell(b[0], step) - kx), min(nx, _cell(b[2], step) - kx + 2))
 
 
 class Raster:
@@ -172,6 +171,8 @@ class Raster:
 class Window:
     """A crop of a Raster: what length(), gap() and blocks() see."""
 
+    step = STEP
+
     def __init__(self, r: Raster, j0: int, j1: int, i0: int, i1: int):
         self.r, self.j0, self.i0 = r, j0, i0
         self.ny, self.nx = j1 - j0, i1 - i0
@@ -183,10 +184,16 @@ class Window:
     def mask(self, g: BaseGeometry) -> np.ndarray:
         """Cells of the window inside `g` (only the box of `g` is evaluated)."""
         m = np.zeros((self.ny, self.nx), dtype=bool)
-        j0, j1, i0, i1 = _range(g.bounds, self.kx, self.ky, self.nx, self.ny)
+        j0, j1, i0, i1 = self.range(g.bounds)
         if i1 > i0 and j1 > j0:
-            m[j0:j1, i0:i1] = shapely.contains_xy(g, *_centres(self.kx, self.ky, j0, j1, i0, i1))
+            m[j0:j1, i0:i1] = shapely.contains_xy(g, *self.centres(j0, j1, i0, i1))
         return m
+
+    def range(self, b) -> tuple[int, int, int, int]:
+        return _range(b, self.kx, self.ky, self.nx, self.ny, self.step)
+
+    def centres(self, j0: int, j1: int, i0: int, i1: int):
+        return _centres(self.kx, self.ky, j0, j1, i0, i1, self.step)
 
     def blocked(self, net: str, extra: list[tuple[str, BaseGeometry]] = ()) -> np.ndarray:
         """Cells a track of `net` can NOT pass through (copper of other nets + off board)."""
@@ -200,100 +207,95 @@ class Window:
         return b
 
 
-def _dilate(m: np.ndarray, square: bool) -> np.ndarray:
-    o = m.copy()
-    o[1:, :] |= m[:-1, :]
-    o[:-1, :] |= m[1:, :]
-    o[:, 1:] |= m[:, :-1]
-    o[:, :-1] |= m[:, 1:]
-    if square:
-        o[1:, 1:] |= m[:-1, :-1]
-        o[1:, :-1] |= m[:-1, 1:]
-        o[:-1, 1:] |= m[1:, :-1]
-        o[:-1, :-1] |= m[1:, 1:]
-    return o
+def _bits(m: np.ndarray) -> int:
+    """The cells of `m` as one integer, row after row, each with a spare bit at its end that is always 0: so a step left
+    or right does not come out at the other side of the window."""
+    w = np.zeros((m.shape[0], m.shape[1] + 1), dtype=bool)
+    w[:, :-1] = m
+    return int.from_bytes(np.packbits(w, bitorder="little").tobytes(), "little")
 
 
-def _front(reached: np.ndarray, free: np.ndarray, stop, step_limit: int) -> tuple[int | None, np.ndarray]:
-    """Alternating cross/square wavefront from `reached` through `free`. Work is done only in the box of the front
-    (+1 cell), which grows step by step: it is small at first. `stop(reached, j0, j1, i0, i1)` → True to cut.
-    Returns (steps taken, or None if it runs out without stopping; reached)."""
-    ny, nx = reached.shape
-    jj, ii = np.nonzero(reached)
-    j0, j1, i0, i1 = jj.min(), jj.max() + 1, ii.min(), ii.max() + 1
+def _cells(bits: int, ny: int, nx: int) -> np.ndarray:
+    """The opposite of `_bits`."""
+    n = ny * (nx + 1)
+    b = np.frombuffer(bits.to_bytes((n + 7) // 8, "little"), dtype=np.uint8)
+    return np.unpackbits(b, count=n, bitorder="little").reshape(ny, nx + 1)[:, :-1].astype(bool)
+
+
+def _front(ini: int, free: int, w: int, step_limit: int):
+    """Alternating square/cross wavefront from the cells `ini` through `free`, with rows of `w` bits (`_bits`): the cells
+    reached after each step, until nothing new is or there are no more steps. A step is a few shifts of the whole window,
+    several times faster than with arrays. It takes two steps without anything new to know: a cross does not go on along
+    a pass one cell wide at 45°, and the square after it does (F62)."""
+    m, stuck = ini, False
     for k in range(1, step_limit):
-        a0, a1, b0, b1 = max(0, j0 - 1), min(ny, j1 + 1), max(0, i0 - 1), min(nx, i1 + 1)
-        zone = reached[a0:a1, b0:b1]
-        new = _dilate(zone, square=bool(k % 2)) & free[a0:a1, b0:b1]
-        if (new == zone).all():
-            return None, reached
-        reached[a0:a1, b0:b1] = new
-        j0, j1, i0, i1 = a0, a1, b0, b1
-        if stop(reached, j0, j1, i0, i1):
-            return k, reached
-    return None, reached
+        m, last = m | m << 1 | m >> 1, m
+        m = (m | m << w | m >> w if k % 2 else m | last << w | last >> w) & free
+        if m == last and stuck:
+            return
+        stuck = m == last
+        yield m
 
 
 def length(v: Window, blocked: np.ndarray, a: BaseGeometry, b: BaseGeometry, limit: float = 30.0) -> float | None:
     """Length (mm) of the shortest track from the border of `a` to the border of `b` through free cells; None if it
     does not get there."""
-    ini, end = v.mask(a), v.mask(b)
-    if not ini.any() or not end.any():
+    ini, end = _bits(v.mask(a)), _bits(v.mask(b))
+    if not ini or not end:
         return None
-    if (ini & end).any():
+    if ini & end:
         return 0.0
-    free = ~blocked | ini | end
-    k, _ = _front(ini.copy(), free, lambda m, j0, j1, i0, i1: (m[j0:j1, i0:i1] & end[j0:j1, i0:i1]).any(),
-                  int(limit / STEP))
-    return None if k is None else k * STEP
+    for k, m in enumerate(_front(ini, _bits(~blocked) | ini | end, v.nx + 1, int(limit / v.step)), 1):
+        if m & end:
+            return k * v.step
+    return None
 
 
 def path(v: Window, blocked: np.ndarray, a: BaseGeometry, b: BaseGeometry,
          limit: float = 30.0) -> tuple[float, list[tuple[float, float]]] | None:
     """Like `length`, with the way it goes: (mm, its points on the board, from `b` to `a`)."""
-    ini, end = v.mask(a), v.mask(b)
-    if not ini.any() or not end.any():
+    ini, end = _bits(v.mask(a)), _bits(v.mask(b))
+    if not ini or not end:
         return None
-    if (ini & end).any():
+    if ini & end:
         return 0.0, []
-    free = ~blocked | ini | end
-    at = np.where(ini, 0, -1)                        # the step each cell was reached at
-    step = itertools.count(1)
-
-    def stop(m, j0, j1, i0, i1):
-        new = m[j0:j1, i0:i1] & (at[j0:j1, i0:i1] < 0)
-        at[j0:j1, i0:i1][new] = next(step)
-        return (new & end[j0:j1, i0:i1]).any()
-
-    k, _ = _front(ini.copy(), free, stop, int(limit / STEP))
-    if k is None:
+    w, steps = v.nx + 1, [ini]                       # the cells reached at each one
+    for m in _front(ini, _bits(~blocked) | ini | end, w, int(limit / v.step)):
+        steps.append(m)
+        if m & end:
+            break
+    else:
         return None
-    ny, nx = at.shape
-    j, i = (int(q[0]) for q in np.nonzero(end & (at == k)))
-    out, last, n = [(j, i)], None, k
+    k = n = len(steps) - 1
+    first = steps[k] & end
+    at, last = (first & -first).bit_length() - 1, None
+    out, around = [divmod(at, w)], 7 | 7 << w | 7 << 2 * w
     while n > 0:                                     # back, step by step; straight on where it can
+        def there(m) -> int:                         # the 3 × 3 cells around `at`
+            s = at - w - 1
+            return (m >> s if s >= 0 else m << -s) & around
+        # a cell reached at step n comes from one of n - 1, or, past a corner, of n - 2 (that step was a cross)
+        now, before = there(steps[n - 1]), there(steps[n - 2]) if n > 1 else 0
         near = [(0, -1), (0, 1), (-1, 0), (1, 0)] + ([(-1, -1), (-1, 1), (1, -1), (1, 1)] if n % 2 else [])
-        n, _, _, dj, di = min((int(at[j + dj, i + di]), (dj, di) != last, abs(dj) + abs(di), dj, di) for dj, di in near
-                              if 0 <= j + dj < ny and 0 <= i + di < nx and 0 <= at[j + dj, i + di] < n)
-        last, j, i = (dj, di), j + dj, i + di
-        out.append((j, i))
-    return k * STEP, [((v.kx + i + 0.5) * STEP, (v.ky + j + 0.5) * STEP) for j, i in out]
+        n, _, _, dj, di = min((n - 1 - (before >> bit & 1), (dj, di) != last, abs(dj) + abs(di), dj, di)
+                              for dj, di in near if now >> (bit := (dj + 1) * w + di + 1) & 1)
+        last, at = (dj, di), at + dj * w + di
+        out.append(divmod(at, w))
+    return k * v.step, [((v.kx + i + 0.5) * v.step, (v.ky + j + 0.5) * v.step) for j, i in out]
 
 
 def distances(v: Window, blocked: np.ndarray, a: BaseGeometry, limit: float = 30.0) -> np.ndarray:
     """`length` from the border of `a` to every cell of the window at once (F61): mm, inf where no track gets to."""
-    ini = v.mask(a)
-    out = np.where(ini, 0.0, np.inf)
-    step = itertools.count(1)
-
-    def note(m, j0, j1, i0, i1):
-        z = out[j0:j1, i0:i1]
-        z[m[j0:j1, i0:i1] & np.isinf(z)] = next(step) * STEP
-        return False
-
-    if ini.any():
-        _front(ini.copy(), ~blocked | ini, note, int(limit / STEP))
-    return out
+    last = ini = _bits(v.mask(a))
+    planes: list[int] = []                           # the step each cell is reached at, one integer per binary digit
+    for k, m in enumerate(_front(ini, _bits(~blocked) | ini, v.nx + 1, int(limit / v.step)), 1):
+        planes += [0] * (k.bit_length() - len(planes))
+        for d in range(len(planes)):
+            if k >> d & 1:
+                planes[d] |= m ^ last
+        last = m
+    at = sum((_cells(p, v.ny, v.nx) * float(1 << d) for d, p in enumerate(planes)), np.zeros((v.ny, v.nx)))
+    return np.where(_cells(last, v.ny, v.nx), at * v.step, np.inf)
 
 
 def blocks(own: BaseGeometry, a: BaseGeometry, b: BaseGeometry) -> bool:
@@ -301,15 +303,20 @@ def blocks(own: BaseGeometry, a: BaseGeometry, b: BaseGeometry) -> bool:
     line = shapely.shortest_line(a, b)
     if line is None or line.length == 0:
         return False
+    d, reach = line.distance(own), HALF_TRACK + CLEARANCE
+    if not 0.99 * reach < d < 1.01 * reach:          # the buffers, polygons, only tell in between
+        return d < reach
     return line.buffer(HALF_TRACK).intersects(own.buffer(CLEARANCE))
 
 
 def gap(v: Window, blocked: np.ndarray, pad: BaseGeometry, enough: float = math.inf) -> float:
     """mm² of free space connected to the pad (what the fill could take), inside the window. With `enough`, counting
     stops as soon as that area is reached (all that matters is whether there is enough)."""
-    ini = v.mask(pad)
-    n_ini = int(ini.sum())
-    free = ~blocked | ini
+    ini = _bits(v.mask(pad))
+    n_ini = n = ini.bit_count()
     cells = enough / (STEP * STEP)
-    _, reached = _front(ini.copy(), free, lambda m, *_: m.sum() - n_ini >= cells, 4 * max(v.nx, v.ny))
-    return float(reached.sum() - n_ini) * STEP * STEP
+    for m in _front(ini, _bits(~blocked) | ini, v.nx + 1, 4 * max(v.nx, v.ny)):
+        n = m.bit_count()
+        if n - n_ini >= cells:
+            break
+    return float(n - n_ini) * STEP * STEP

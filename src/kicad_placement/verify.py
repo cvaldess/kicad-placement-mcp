@@ -34,6 +34,7 @@ class Report:
     keepouts: list[dict] = field(default_factory=list)      # parts inside a KiCad keepout area (F18)
     fanout: list[dict] = field(default_factory=list)        # tracks that cross leaving a side of an IC (F44)
     passes: list[dict] = field(default_factory=list)        # tracks that do not fit in the pass they go through (F59)
+    left_out: list[dict] = field(default_factory=list)      # short tracks that do not fit on F.Cu with the others (F62)
     switch: list[dict] = field(default_factory=list)        # converters' switch nodes, pin → inductor (F47)
     loops: list[dict] = field(default_factory=list)         # converters' input and output loops, to their ground (F49)
     warnings: list[str] = field(default_factory=list)
@@ -59,6 +60,7 @@ class Report:
             "hpwl_power": round(self.hpwl.get("power", 0), 1),
             "fanout_crossings": len(self.fanout),
             "tight_passes": len(self.passes),
+            "tracks_left_out": len(self.left_out),
             "switch_node_mm": max((d["mm"] for d in self.switch), default=0.0),
             "loop_mm": max((d["input_mm"] for d in self.loops if d["input_mm"] is not None), default=0.0),
         }
@@ -94,6 +96,8 @@ def verify(board: Board, rules: dict | None = None) -> Report:
     rep.fanout = fanout_crossings(board, fixed)
     from .passes import tight_passes
     rep.passes = tight_passes(board, fixed, raster)
+    from .joint import left_out
+    rep.left_out = left_out(board, assign_decoupling(board, fixed), rules)
     rep.switch = switch_nodes(board)
     rep.loops = converter_loops(board)
     from .kicad_pcb import OUTLINE_WARNINGS, outline_warning    # the reader's speak of the board as read: measure the current one

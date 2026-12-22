@@ -8,8 +8,9 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
-from shapely.geometry import Point, box
+from shapely.geometry import LineString, Point, box
 
 from kicad_placement import actions
 from kicad_placement.apply import Move, apply, read_moves
@@ -1988,6 +1989,8 @@ def test_f59_the_placer_leaves_the_pass_wide_enough(monkeypatch):
     caps = ["C1", "C2", "C3"]
     with monkeypatch.context() as m:
         m.setattr(together, "tight_passes", lambda *a, **k: [])
+        m.setattr(together, "LAID_GROUPS", 0)                                                # (F62 opens it too)
+        m.setattr(together._Group, "left_out", lambda *a: 0)
         before, _, _ = place(_f59_board(), {}, movable=caps)
     assert verify(before).summary()["tight_passes"] == 1                                    # as it was
     done, placed, no_room = place(_f59_board(), {}, movable=caps)
@@ -2079,6 +2082,89 @@ def test_f61_distances_to_everywhere_are_those_of_one_track():
         mm = distances(v, blocked, a.polygon())[v.mask(b.polygon())].min()
         assert mm == pytest.approx(length(v, blocked, a.polygon(), b.polygon()))
     assert mm > 3.0                                                                          # C1's goes round R2
+
+
+def _f62_board(at=((30, 26, 0), (30, 28, 0), (30, 30, 0), (30, 32, 0), (30, 34, 0))):
+    """U1 at (20, 20), on its left (pitch 0.5) 1 V1, 2 S2, 3 S3, 4 V4, 5 S5; J1, a connector 3.3 mm in front of them, with
+    the signals S2, S3 and S5 past R2, R3 and R5; C1 and C4 are the capacitors of V1 and V4."""
+    left = [("V1", "power_in"), ("S2", "bidirectional"), ("S3", "bidirectional"), ("V4", "power_in"), ("S5", "bidirectional")]
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(str(i + 1), net, 17.6, 19 + 0.5 * i, kind, 0.8, 0.2) for i, (net, kind) in enumerate(left)]
+                   + [_pin("20", "GND", 22.4, 20.0, "power_in", 0.8, 0.2),
+                      _pin("21", "IO", 22.4, 20.4, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    j1 = Footprint("J1", "CONN", "", 13.5, 20, 0.0, "F",
+                   [_pin(str(i + 1), net, 13.5, 19.5 + 0.5 * i, "passive", 0.8, 0.3) for i, net in enumerate(("X2", "X3", "X5"))]
+                   + [_pin("9", "GND", 13.5, 24.0, "passive", 0.8, 0.3)], box(12.9, 17.0, 14.1, 24.5))
+    parts = [("C1", "100n", ("V1", "GND")), ("R2", "33", ("S2", "X2")), ("R3", "33", ("S3", "X3")),
+             ("C4", "100n", ("V4", "GND")), ("R5", "33", ("S5", "X5"))]
+    return Board("x", "", [u1, j1, *(_small(ref, value, nets, 0.48, (0.56, 0.62), (0.91, 0.46), xy)
+                                     for (ref, value, nets), xy in zip(parts, at))], box(0, 0, 40, 40))
+
+
+F62_RULES = {"anchors": ["J1"], "constraints": [{"type": "near", "a": "C1:1", "b": "U1:1", "max": 2.0},
+                                                {"type": "near", "a": "R2:1", "b": "U1:2", "max": 1.5},
+                                                {"type": "near", "a": "C4:1", "b": "U1:4", "max": 1.0},
+                                                {"type": "near", "a": "R5:1", "b": "U1:5", "max": 3.0}]}
+F62_BEFORE = ((16.5, 18.25, 90), (15.1, 19.2, 180), (12.25, 20.25, 90), (16.5, 21.3, 270), (15.1, 21.8, 180))
+F62_AFTER = ((16.525, 18.475, 90), (15.15, 19.175, 180), (15.15, 20.1, 180), (16.525, 21.025, 270), (15.15, 21.025, 180))
+
+
+def test_f62_tracks_that_each_have_a_way_but_not_all_of_them():
+    """F62 (a private board: seven parts in front of a radio; every track but one had a route of its own, and three could
+    not be laid once the others were there)."""
+    from kicad_placement.joint import CUT, LONGER, NECK, lay, links
+    tied = [(("C1", "1"), ("U1", "1")), (("C4", "1"), ("U1", "4"))]
+    before = verify(_f62_board(F62_BEFORE), F62_RULES)
+    assert before.summary()["tracks_left_out"] == 1 and before.summary()["tight_passes"] == 0        # nothing else saw it
+    out, = before.left_out
+    assert out["track"] == "U1:3 → R3:1" and 4.0 < out["mm"] < 6.0 and set(out["with"]) == {"U1:4 → C4:1", "J1:3 → R5:2"}
+    assert verify(_f62_board(F62_AFTER), F62_RULES).left_out == []
+    for at in (F62_BEFORE, F62_AFTER):                         # what it lays keeps every clearance
+        board = _f62_board(at)
+        todo = lay(board, links(board, {}, tied))
+        assert len(todo) == 8 and all(q.alone is not None for q in todo)
+        done = [q for q in todo if q.mm is not None]
+        assert all(q.mm <= q.alone + LONGER + 1e-9 for q in done)
+        lines = [(q, LineString(q.line)) for q in done]
+        for i, (q, g) in enumerate(lines):
+            assert g.distance(q.a[1].polygon()) < 0.03 and g.distance(q.b[1].polygon()) < 0.03
+            assert all(g.distance(p.polygon()) >= 0.2 + NECK / 2 - CUT for h in board.footprints for p in h.pads
+                       if p.net != q.net)
+            assert all(g.distance(o) >= 0.2 + NECK - 2 * CUT for r, o in lines[i + 1:] if r.net != q.net)
+
+
+def test_f62_the_placer_makes_room_for_all_the_tracks(monkeypatch):
+    """F62: R3, the only one without a rule, was placed last and went behind the connector: its track to the pin had to
+    go past those of C4 and R5, that left no room for it. Placed at once, the three resistors make a row."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    with monkeypatch.context() as m:
+        m.setattr(together, "LAID_GROUPS", 0)
+        m.setattr(together._Group, "left_out", lambda *a: 0)
+        before, _, _ = place(_f62_board(), F62_RULES)
+    assert verify(before, F62_RULES).summary()["tracks_left_out"] == 1                       # as it was
+    done, placed, no_room = place(_f62_board(), F62_RULES)
+    s = verify(done, F62_RULES).summary()
+    assert no_room == [] and s["tracks_left_out"] == 0
+    assert (s["constraints_broken"], s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"], s["tight_passes"]) == (0,) * 5
+    assert any("U1:3–R3:1 did not fit with the tracks beside it" in c.reason for c in placed)
+
+
+def test_f62_a_pass_one_cell_wide_at_45_degrees():
+    """F62: the wavefront gave up after one step that reached nothing new; along a diagonal one cell wide every other
+    step, the cross, is like that, and the tracks that needed it had "no route"."""
+    from kicad_placement.joint import _Area
+    from kicad_placement.local_routing import STEP, distances, length, path
+    v, n = _Area((0.0, 0.0, 1.0, 1.0), STEP), 15
+    blocked = np.ones((v.ny, v.nx), dtype=bool)
+    blocked[range(2, 2 + n), range(2, 2 + n)] = False
+    a, b = (box((k + 0.1) * STEP, (k + 0.1) * STEP, (k + 0.9) * STEP, (k + 0.9) * STEP) for k in (2, 1 + n))
+    mm = length(v, blocked, a, b)
+    assert mm == pytest.approx((2 * (n - 1) - 1) * STEP) == distances(v, blocked, a)[1 + n, 1 + n]
+    far, way = path(v, blocked, a, b)
+    assert far == mm and len(way) == n and all(x == pytest.approx(y) for x, y in way)
+    blocked[8, 8] = True                                       # shut, it has none
+    assert length(v, blocked, a, b) is None and path(v, blocked, a, b) is None
 
 
 # ------------------------------------------------------------------ F63

@@ -11,7 +11,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize, unary_union
 
 from . import sexpr as sx
-from .model import Keepout, Footprint, Pad, Board, Track, Via, Zone, to_absolute
+from .model import TRACK, Keepout, Footprint, Pad, Board, Track, Via, Zone, to_absolute
 
 CRTYD = {"F.CrtYd", "B.CrtYd"}
 N_ARC = 64
@@ -36,6 +36,7 @@ def read_board(path: str | Path) -> Board:
     if pro.exists():
         board.net_class = _net_classes(pro, {p.net for h in footprints for p in h.pads if p.net})
         board.clearances = _class_clearances(pro)
+        board.track, board.min_track = _tracks(pro)
     dru = path.with_suffix(".kicad_dru")
     if dru.exists():
         board.dru_clearances = dru_clearances(dru.read_text(encoding="utf-8"))
@@ -370,6 +371,19 @@ def _net_classes(pro: Path, nets: set[str]) -> dict[str, str]:
                 out[r] = cls
                 break
     return out
+
+
+def _tracks(pro: Path) -> tuple[float, float]:
+    """Track widths in the .kicad_pro: (that of the Default net class, the narrowest the board's rules allow)."""
+    try:
+        d = json.loads(pro.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return TRACK, 0.0
+    of = next((c for c in d.get("net_settings", {}).get("classes") or []
+               if isinstance(c, dict) and c.get("name") == "Default"), {})
+    least = d.get("board", {}).get("design_settings", {}).get("rules", {}).get("min_track_width")
+    return (float(of["track_width"]) if isinstance(of.get("track_width"), (int, float)) else TRACK,
+            float(least) if isinstance(least, (int, float)) else 0.0)
 
 
 def _class_clearances(pro: Path) -> dict[str, float]:

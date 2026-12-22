@@ -150,6 +150,15 @@ usually goes wrong: the orientation of the passives and the decoupling.
   pass closed (none: there is no other way). A detour under 0.5 mm is not told. On the designer's finished boards it
   finds none on seven, and one on each of the other two; on one of these, the routed board does take one of the two
   tracks to an inner layer.
+- The short tracks that do not all fit on F.Cu (F62, `left_out`; `tracks_left_out` counts them, not in the score): those
+  that need a via or another layer once the others are there. The short tracks are those up to 6 mm between pads: of
+  each signal (its shortest tree), of the nets with one IC on them, from each decoupling capacitor to its pin, and those
+  a `near` joins. `joint.py` lays them together on a grid of 0.025 mm, with the clearance of each net's class and a
+  track of 0.15 mm (or the board's, if it is narrower, or the narrowest the board allows, if it is wider): the shortest
+  first; one that finds no way, or only one over 3 mm longer than it would have alone, lifts one that is in it, or all
+  of them, up to twice. Each is told with the way it would have alone (none, if not even so) and the tracks laid there.
+  It is not a router for the board, but what it lays keeps the rules: the 1139 short tracks that run whole on F.Cu in
+  eight boards already routed are all laid, but for two that go round by 8 and 9 mm on the board too.
 - The switch node of each converter (F47, `switch`; `switch_node_mm` is the largest, not in the score): the gap
   between the copper of the switch pin and the pad of its inductor. A switch node joins an IC pin (not `power_in`, not
   a connector) with a power inductor (0.2 µH or more, or a value that does not parse, and not an RF choke), and has no
@@ -477,6 +486,25 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    round went from 96 to 29 and those that cross from 19 to 6; none ended up with more tracks going round, nor more
    rules broken. The nine boards used to check each change came out identical, part by part, but none of them has a
    `near` between two pads of one net: what checks this one is the private board and the random ones.
+   **Tracks that each have a way, but not all of them** (F62, `joint.py`): on that same sheet, F61 took a way of
+   placing the seven parts where every track but one had a route of its own; laid together, three did not fit. A pass
+   between two pads (F59) is only the simplest case of it. Now each way the group search measures costs also the short
+   tracks around it that do not fit with the others (like a crossing, 3 each). And, last of all, each track left out
+   is a reason to search on its own: the group is the parts at its ends, at those of the tracks laid where it would go
+   and of the pins next to them, up to 6, without rules or with them. There the tracks are laid at every step of the
+   beam search, not only at its end: that is what makes it slow, and why its beam is short (40) and at most 12 groups
+   are tried. A way found so must leave out fewer tracks than before, on top of what every group must meet (no more
+   tracks blocked, no more rules broken, a lower cost) and of what F59 asks (left out, crossed and in too narrow a
+   pass, no more in all). A converter's inductor, the capacitors of its loops and the RF chokes do not move for this:
+   the first version took an input capacitor from 0.6 to 1.7 mm of the converter's ground, and its inductor right next
+   to a radio that asks for 1.5 mm, for a track between two capacitors of a supply that can take a via. On 210 random
+   boards (an IC with 4 to 6 pins on a side, half of them or so signals that go to a connector past a series resistor,
+   and a capacitor on each of the others), the tracks left out went from 75, on 58 boards, to 28, on 23; none has more
+   of them than before, nor more rules broken, and two have one and two crossings more. It takes 11 s per board
+   instead of 6. Of the nine boards used to check each change, two had no track left out and the other seven have
+   fewer now (7 to 4 on one, where the overlaps went from 5 to 3 too). The board it was found on gets no better: of
+   474 ways of placing those parts tried apart, all the tracks fit in 31, and the search does not come upon them; one
+   that does was chosen by hand.
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
    and says so. If that is more than 6 mm from the pin, it no longer decouples it: the capacitor first tries to share a
    pin of its kind that already has one, at a site where it is not blocked (F33). `no_room` always says why.
@@ -590,6 +618,10 @@ Measured with cProfile before each change, and results checked identical afterwa
   once on a label grid (free, net N, several nets). Lifting or placing a part repaints only its area; each routing
   window is a slice of it.
 - Wavefront limited to its box; the fast filter uses `argpartition` and integer keys on a global grid.
+- The wavefront's cells are the bits of one integer, and a step is a few shifts and an "or" of the whole window (F62): 5
+  times faster than with numpy arrays; in 1500 random windows it only differs where the other one gave up too soon
+  (F62). With the exits of each part kept from one site to the next, and the keepouts looked at only where their boxes
+  touch, a full placement takes about a quarter less where F62 has little to do, and up to a third more where it does.
 - Parts turned off the 90° steps, and bodies that do not fill their box: the pairs whose boxes touch are measured with
   separating axes in numpy (two convex shapes do not overlap if their projections on the normal of some side do not),
   all at once. First along the normals of the part being placed (a capacitor has two, and they leave almost only the
@@ -635,9 +667,14 @@ times including reading the board.)
   by the schematic's intent: a 47 Ω in series with one IC's analog supply counts, one of 120 Ω does not.
 - The parts searched at once (F58, F59) are up to 5, or 8 if that is not enough (F61), and only where a rule stays
   broken, a pass is too narrow or a track goes round; a beam search may miss a way that exists. It takes 10 to 35 s per
-  group, and up to 80 s for a wide one.
+  group, and up to 80 s for a wide one; one of F62, 4 to 60 s.
 - The track of a `near` (F61) is looked for only on F.Cu, between pads that are on it, 0.2 mm wide with 0.2 mm of clearance, whatever the
   net class: where the board allows 0.15 mm, one that fits may be told as having no route.
+- The tracks laid together (F62) are the short ones, up to 6 mm: a long one that goes through the same place is not seen.
+  Straight and 45° stretches on F.Cu only, without vias; the ground is left to the pour. In 3 of 31 ways of placing a
+  crowded group that a slower router laid whole, it left one out. The parts at the ends of such a track may be all fixed,
+  or their rules may leave them no other place: then the track stays told, and it is for the designer to choose which one
+  takes the via.
 - A pass (F59) is measured between two pads, for tracks of 0.15 mm with 0.15 mm on each side, whatever the net class: a
   wide supply needs more. Only the tracks from an IC to a part at most 6 mm away count, each along its shortest way; two
   that share a pass in different places are not added up, and the ways through a via are not looked for.
@@ -719,4 +756,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F59 | the output capacitor of a radio SoC's DC/DC, with every rule met, left 0.65 mm for three tracks (switch node, output and supply), where one fits: each had a route measured alone, and the way with the pass free cost the same | `measure` tells the tracks that do not fit in the pass they go through (`passes.py`); the group search of F58 adds their detour, searches again with the pass wide enough, and also starts where a pass is too narrow with no rule broken |
 | F60 | on the placer's grid of copper, lifting a part freed a cell or two (0.05-0.1 mm) beyond its copper, and only what touched the copper itself was painted again: its neighbours lost that edge, more of them the longer the run, and a track could go through where it does not fit | everything that touches the cells freed is painted again; a part lifted and put back leaves the grid as it was |
 | F61 | a decoupling capacitor met its `near` (2 mm, straight) from behind an inductor, with 6 mm of track to its pin or none, since six series resistors held the front of the row; no rule was broken, so the group search did not start | a `near` met with a track that has no route or goes round by more than 1.5 mm starts the group search too, with up to 8 parts if 5 are not enough; the detour counts in the quick cost, and a way that frees a track may cost a little more |
+| F62 | seven parts in front of a radio, every rule met and every track but one with a route of its own: laid together, three of them did not fit. And the wavefront of the local routing gave up after one step that reached nothing new, as every other one is along a pass one cell wide at 45°: "no route" where there was one | `measure` tells the short tracks that do not fit on F.Cu with the others (`joint.py`, `tracks_left_out`); the group search counts them, and also starts from each; the wavefront gives up after two such steps |
 | F63 | one `--force` for two refusals: on a routed board it is always needed because of the tracks, and it also accepted a part moved by hand, which went back to where the file has it; the report did not tell it from the parts the proposal moves (issue #1) | `force_routed` and `force_mismatched`, each refusal names its own; `moved_back` lists the parts that went back |

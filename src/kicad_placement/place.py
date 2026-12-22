@@ -1394,6 +1394,14 @@ def _leave_room(current: Board, ref: str, pend: dict, wanted: dict, placed: list
 
 # ------------------------------------------------------------------ obstacles (bodies and pin exits)
 
+def _exit(p: Pad, h: Footprint):
+    """The stretch in front of pin `p` of `h` its track leaves through."""
+    tx, ty = _tip(p, h)
+    ux, uy = tx - p.x, ty - p.y
+    n = math.hypot(ux, uy) or 1.0
+    return LineString([(tx, ty), (tx + ux / n * EXIT_MM, ty + uy / n * EXIT_MM)]).buffer(0.1)
+
+
 class _Obstacles:
     def __init__(self, placed: list[Footprint], exempt: set[str]):
         self.bodies: list = []
@@ -1424,13 +1432,10 @@ class _Obstacles:
                 self.footprints.append(h)
                 self.not_box.append(bool(frame(h.angle)) or not _fills_box(g, h._boxes))
         if len(h.pads) >= 3:
-            for p in h.pads:
-                if p.net and p.copper and abs(p.width - p.height) > 1e-6:
-                    tx, ty = _tip(p, h)
-                    ux, uy = tx - p.x, ty - p.y
-                    n = math.hypot(ux, uy) or 1.0
-                    seg = LineString([(tx, ty), (tx + ux / n * EXIT_MM, ty + uy / n * EXIT_MM)])
-                    self.exits.append((p.net, seg.buffer(0.1), h.ref))
+            if "exits" not in h._boxes:                  # kept in the part: the obstacles are built anew for each one
+                h._boxes["exits"] = [(p.net, _exit(p, h), h.ref) for p in h.pads
+                                     if p.net and p.copper and abs(p.width - p.height) > 1e-6]
+            self.exits += h._boxes["exits"]
         self._tree = self._not_box = None
 
     @property
@@ -1868,6 +1873,8 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
         ob = b[use]
         gx0, gy0, gx1, gy1 = geom.bounds
         ax0, ay0, ax1, ay1 = X + gx0, Y + gy0, X + gx1, Y + gy1
+        near = np.flatnonzero((ob[:, 0] < ax1.max()) & (ob[:, 2] > ax0.min()) & (ob[:, 1] < ay1.max()) & (ob[:, 3] > ay0.min()))
+        use, ob = [use[j] for j in near], ob[near]           # those some candidate can touch
         real = np.ones(len(use), dtype=bool) if tilted or not _fills_box(geom, hr._boxes) else obst.not_boxes[use]
 
         def hits(i, o):          # candidates `i` × obstacles `o`: their boxes overlap by TOUCH_MM or more (courtyards
@@ -1916,6 +1923,7 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
             i = np.flatnonzero(ok)
             shapes = _at(copper, g, X[i], Y[i]) if tilted else \
                 shapely.box(X[i] + px0, Y[i] + py0, X[i] + px1, Y[i] + py1)
+            shapely.prepare(r[1])
             ok[i] = ~shapely.intersects(r[1], shapes)
         elif r[0] == "centers" and ok.any():                 # barrier with planes: pad centres (F23, exact)
             i = np.flatnonzero(ok)
@@ -1928,7 +1936,9 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
                 gx0, gy0, gx1, gy1 = geo.bounds
                 shapes = _at(geo, g, X[i], Y[i]) if tilted else \
                     shapely.box(X[i] + gx0, Y[i] + gy0, X[i] + gx1, Y[i] + gy1)
-                ok[i] = shapely.area(shapely.intersection(r[1].polygon, shapes)) <= AREA_MIN_MM2
+                shapely.prepare(r[1].polygon)
+                cut = shapely.intersects(r[1].polygon, shapes)
+                ok[i[cut]] = shapely.area(shapely.intersection(r[1].polygon, shapes[cut])) <= AREA_MIN_MM2
         elif r[0] == "via" and ok.any():                     # vias and tracks: the pads against foreign copper
             i = np.flatnonzero(ok)
             ok[i] = r[1].free_at(hr, h.ref, X[i], Y[i])
