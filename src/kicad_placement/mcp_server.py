@@ -146,16 +146,21 @@ def place(board: str, rules: str | None = None, movable: str | None = None, cons
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False,
                                          open_world_hint=False))
-def apply(board: str, proposal: str, force: bool = False) -> dict:
+def apply(board: str, proposal: str, force_routed: bool = False, force_mismatched: bool = False) -> dict:
     """Takes a proposal from `place` or `orient` to the board open in KiCad, in one commit (one Ctrl+Z undoes it).
 
     It does not save: saving is the user's decision. Only when the user asks for it. Needs KiCad open with the IPC API
     server enabled and the PCB editor open with that board. It refuses if the open board does not match the file
     (`mismatched`) or if a part that changes has tracks connected (`routed`: they would be left unconnected).
     board: the .kicad_pcb that was measured (the same one KiCad has open). proposal: the JSON returned by `place` or
-    `orient`. force: apply even if one of those two things happens (only if the user asks for it knowingly).
-    Returns the report: applied, mismatched (if it refused), locked_refs, read-back check pad by pad. Parts turned 45°
-    (next to an IC turned 45°) are applied too; their courtyard and Fab rectangles become polygons of the same shape.
+    `orient`. force_routed: apply even if parts leave their tracks behind. force_mismatched: apply even if the open
+    board is not as the file says; parts moved by hand that the proposal leaves or only rotates go back to where the
+    file has them. Each one only if the user accepts that very thing, after seeing the list: accepting the tracks does
+    not accept the mismatch.
+    Returns the report: applied, refused (which of the two stopped it, if any), locked_refs, read-back check pad by pad.
+    moved_back: parts of `applied` that had been moved by hand and are back where the file has them; tell the user.
+    Parts turned 45° (next to an IC turned 45°) are applied too; their courtyard and Fab rectangles become polygons of
+    the same shape.
     library_mismatch_risk: parts turned to or from an angle that is not a multiple of 90° (ok is not affected). KiCad's
     API rounds their points to the nm and the DRC may then flag them as different from the library
     (lib_footprint_mismatch; KiCad 10.0.10 should no longer do so, KiCad 11 still may); tell the user to run the DRC
@@ -171,7 +176,8 @@ def apply(board: str, proposal: str, force: bool = False) -> dict:
             raise FileNotFoundError(f"the proposal {proposal} does not exist")
         from kipy.errors import ApiError, ConnectionError as NoConnection
         try:
-            rep = actions.apply(p, Path(proposal).expanduser(), force=force)
+            rep = actions.apply(p, Path(proposal).expanduser(), force_routed=force_routed,
+                                force_mismatched=force_mismatched)
         except NoConnection as e:
             raise RuntimeError(f"no connection with KiCad ({e}): is it open, with the API server enabled "
                                "(Preferences > Plugins)?") from e

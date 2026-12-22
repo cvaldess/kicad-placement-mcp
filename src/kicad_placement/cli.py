@@ -41,8 +41,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("board", help="the .kicad_pcb that was measured: the same one KiCad has open")
     p.add_argument("proposal", help="JSON from `place --json` or `orient --json`")
     p.add_argument("--socket", help="IPC socket (default: KiCad's: KICAD_API_SOCKET or the platform's)")
-    p.add_argument("--force", action="store_true",
-                   help="apply even if the open board does not match the file")
+    p.add_argument("--force-routed", action="store_true",
+                   help="apply even if parts that change have tracks connected: they are left behind")
+    p.add_argument("--force-mismatched", action="store_true",
+                   help="apply even if the open board does not match the file: a part moved by hand that the proposal "
+                        "leaves or only rotates goes back to where the file has it")
     p.add_argument("--save-as", help="save a copy after applying (for headless KiCad: kicad-cli api-server)")
     p.add_argument("--json", help="the whole report as JSON")
     a = ap.parse_args(argv)
@@ -58,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(a) -> int:
     if a.command == "apply":
-        rep = actions.apply(a.board, a.proposal, a.socket, a.force, a.save_as, a.json)
+        rep = actions.apply(a.board, a.proposal, a.socket, a.force_routed, a.force_mismatched, a.save_as, a.json)
         _applied(rep, a.proposal)
         _warnings(rep)
         return 0 if rep.ok else 1
@@ -92,6 +95,7 @@ def _run(a) -> int:
 
 
 APPLY_LISTS = {"mismatched": "does not match the file", "routed": "tracks connected",
+               "moved_back": "had been moved in KiCad, back to where the file has it",
                "locked_refs": "locked in KiCad, not touched",
                "not_found": "not on the board", "duplicated": "repeated reference, not touched",
                "failures": "read-back check", "lost_models": "3D models lost",
@@ -114,8 +118,8 @@ def _applied(rep, proposal) -> None:
     end = f"applied {len(rep.applied)}, unchanged {len(rep.unchanged)}"
     if rep.commit:
         end += f"; commit \"{rep.commit}\", not saved; max deviation {rep.max_deviation_um:g} µm"
-    elif rep.mismatched or rep.routed:
-        end += "; refused, nothing applied (--force to apply anyway)"
+    elif rep.refused:
+        end += f"; refused, nothing applied ({' '.join('--force-' + k for k in rep.refused)} to apply anyway)"
     print(end + ("; ok" if rep.ok else "; NOT ok"))
 
 

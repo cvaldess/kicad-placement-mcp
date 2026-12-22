@@ -2,14 +2,17 @@
 
 Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: saving is the user's decision.
 1. Before touching anything, the open board has to be the one in the file the tool measured: every footprint where it
-   was. Otherwise nothing is applied (unless `force`): the proposal was computed for another situation. Those that get
+   was. Otherwise nothing is applied (`mismatched`): the proposal was computed for another situation. Those that get
    a new position (`place`) do not count: the placer places them from scratch, so where they are changes nothing (a new
    placement can be applied on top of another). Those that are only rotated (`orient`) do: the rotation was computed
    where they are. So do those the proposal leaves where they are in the file (F31): conservative mode lists them in
    `placed` too, and leaving them was decided on where they were in the file; one moved by hand in KiCad would go back
    without a word.
-   Nothing is applied either (unless `force`) if a part that changes has tracks connected: they would be left
-   unconnected (BY1515, already routed: the placer moved 47 parts with no warning at all).
+   Nothing is applied either (`routed`) if a part that changes has tracks connected: they would be left unconnected
+   (BY1515, already routed: the placer moved 47 parts with no warning at all).
+   Each refusal is accepted on its own (F63): `force_mismatched` and `force_routed`. On a routed board the second one is
+   always needed, and it says nothing about the first. With the mismatch accepted, the parts moved by hand that the
+   proposal leaves or only rotates do go back to where the file has them: `moved_back` lists them.
 2. The footprints are moved and rotated in a single commit. Locked ones are not touched. Rotations that are not a
    multiple of 90° (a part next to an IC turned 45°): kipy turns the footprint's rectangles (courtyard, Fab) into
    polygons of the same shape, as KiCad does. With kipy 0.9.2 KiCad received those polygons empty and lost them on
@@ -85,6 +88,8 @@ class Report:
     duplicated: list[str] = field(default_factory=list)         # reference repeated in KiCad or in the file
     mismatched: list[str] = field(default_factory=list)         # the open board does not match the file
     routed: list[str] = field(default_factory=list)             # parts that change and have tracks connected
+    refused: list[str] = field(default_factory=list)            # which of those two nobody accepted: nothing is applied
+    moved_back: list[str] = field(default_factory=list)         # moved by hand, back to where the file has them (F63)
     lost_models: list[str] = field(default_factory=list)        # without their 3D models after the commit (F17)
     changed_footprints: list[str] = field(default_factory=list)  # the footprint, seen from the part, is not the same (F27)
     library_mismatch_risk: list[str] = field(default_factory=list)  # turned to or from a non-90° angle: point 2
@@ -95,8 +100,7 @@ class Report:
 
     @property
     def ok(self) -> bool:
-        return (not self.failures and not self.lost_models and not self.changed_footprints
-                and not ((self.mismatched or self.routed) and not self.commit))
+        return not (self.failures or self.lost_models or self.changed_footprints or self.refused)
 
     def to_dict(self) -> dict:
         d = {k: v for k, v in self.__dict__.items()}
@@ -289,9 +293,11 @@ def connected_tracks(board: Board, h: Footprint) -> int:
     return n
 
 
-def apply(board: Board, moves: list[Move], kboard, force: bool = False,
+def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, force_mismatched: bool = False,
           message: str | None = None) -> Report:
-    """Applies `moves` to the board open in KiCad (`kboard`, from kipy) in one commit. `board`: the model of the file."""
+    """Applies `moves` to the board open in KiCad (`kboard`, from kipy) in one commit. `board`: the model of the file.
+    `force_routed`: accept that parts leave their tracks behind. `force_mismatched`: accept that the open board is not
+    the one in the file."""
     from kipy.geometry import Vector2
 
     rep = Report()
@@ -318,7 +324,9 @@ def apply(board: Board, moves: list[Move], kboard, force: bool = False,
             continue
         if n := connected_tracks(board, h):
             rep.routed.append(f"{m.ref}: {n} track segments")
-    if (rep.mismatched or rep.routed) and not force:
+    rep.refused = [k for k, forced in (("mismatched", force_mismatched), ("routed", force_routed))
+                   if getattr(rep, k) and not forced]
+    if rep.refused:
         return rep
 
     # 2) move and rotate, in one commit
@@ -341,6 +349,8 @@ def apply(board: Board, moves: list[Move], kboard, force: bool = False,
         graphics[m.ref] = _graphics(f)
         models[m.ref] = len(f.definition.models)
         shapes[m.ref] = _shape(f)
+        by_hand = m.ref not in replaced and _mismatch(f, h) is not None
+        was_x, was_y = _mm(f.position)
         f.position = Vector2.from_xy(round(x * 1e6), round(y * 1e6))     # position first: the rotation is about it
         before = f.orientation.degrees
         turned = _angle_diff(m.angle, before) > TOL_DEG
@@ -349,6 +359,9 @@ def apply(board: Board, moves: list[Move], kboard, force: bool = False,
             continue                                         # only the local copy was changed: it is not sent
         changed.append(f)
         expected[m.ref] = new
+        if by_hand:
+            rep.moved_back.append(f"{m.ref}: from ({was_x:.3f}, {was_y:.3f}) {before:g}° "
+                                  f"to ({x:.3f}, {y:.3f}) {m.angle:g}°")
         if turned and _off_90(before, m.angle):
             rep.library_mismatch_risk.append(f"{m.ref}: {before % 360:g}° → {m.angle % 360:g}°")
     if not changed:

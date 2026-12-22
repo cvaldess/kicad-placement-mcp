@@ -48,10 +48,11 @@ def test_cli_says_what_it_applied(tmp_path, capsys):
         "turned to or from a non-90° angle, check the DRC (Update Footprints from Library if it differs): "
         "C8: 225° → 270°",
         "applied 2, unchanged 44; commit \"placement: 2 parts\", not saved; max deviation 0.001 µm; ok"]
-    _applied(Report(mismatched=["Q4: in KiCad (92.500, 58.000) 180°, in the file (90.500, 58.000) 180°"]), proposal)
+    _applied(Report(refused=["mismatched"],
+                    mismatched=["Q4: in KiCad (92.500, 58.000) 180°, in the file (90.500, 58.000) 180°"]), proposal)
     assert capsys.readouterr().out.splitlines() == [
         "does not match the file: Q4: in KiCad (92.500, 58.000) 180°, in the file (90.500, 58.000) 180°",
-        "applied 0, unchanged 0; refused, nothing applied (--force to apply anyway); NOT ok"]
+        "applied 0, unchanged 0; refused, nothing applied (--force-mismatched to apply anyway); NOT ok"]
 
 
 def test_f17_rotating_keeps_the_3d_models(monkeypatch):
@@ -233,15 +234,15 @@ def _docker_ready() -> bool:
 
 
 # Inside the container: headless IPC server; applied twice in the same session. The board is routed: the first one
-# goes with --force (otherwise it refuses: `routed`). The second, without it, has to refuse too, because R5 (rotation
-# only) is no longer as the file says (re-placed parts do not count: the placer puts them from scratch).
+# goes with --force-routed (otherwise it refuses: `routed`). The second, without it, has to refuse too, because R5
+# (rotation only) is no longer as the file says (re-placed parts do not count: the placer puts them from scratch).
 SCRIPT = """
 kicad-cli-nightly api-server --socket /tmp/api.sock /w/board.kicad_pcb >/dev/null 2>&1 &
 for i in $(seq 120); do
   python -c "from kipy import KiCad; KiCad(socket_path='ipc:///tmp/api.sock').ping()" 2>/dev/null && break; sleep 1
 done
 A="python -X utf8 -m kicad_placement apply /w/board.kicad_pcb /w/moves.json --socket ipc:///tmp/api.sock"
-$A --force --save-as /w/saved.kicad_pcb --json /w/rep1.json > /w/out1.txt; echo $? > /w/rc1
+$A --force-routed --save-as /w/saved.kicad_pcb --json /w/rep1.json > /w/out1.txt; echo $? > /w/rc1
 $A --json /w/rep2.json > /w/out2.txt; echo $? > /w/rc2
 """
 
@@ -333,7 +334,7 @@ def without_models(items):
     return original(items)
 kboard.update_items = without_models
 moves = [Move("C8", h["C8"].angle, h["C8"].x + 0.5, h["C8"].y), Move("R11", 270, h["R11"].x, h["R11"].y + 0.7)]
-rep = apply(board, moves, kboard, force=True).to_dict()
+rep = apply(board, moves, kboard, force_routed=True).to_dict()
 rep["calls"] = calls
 rep["with_model"] = sum(1 for f in kboard.get_footprints() if f.definition.models)
 kboard.save_as("/w/saved.kicad_pcb", overwrite=True, include_project=False)

@@ -112,6 +112,47 @@ def _kicad(board: Board, moved: dict | None = None):
     return KBoard()
 
 
+def _kicad_that_applies(board: Board, moved: dict | None = None):
+    """Like `_kicad`, but with kipy's own footprints (pads only) and it takes the commit. `where(ref)`: where KiCad has
+    the part now."""
+    from kipy.board_types import FootprintInstance, Pad as KiPad
+    from kipy.geometry import Angle, Vector2
+
+    def footprint(h):
+        fp = FootprintInstance()
+        fp.reference_field.text.value = h.ref
+        fp.position, fp.orientation = Vector2.from_xy(round(h.x * 1e6), round(h.y * 1e6)), Angle.from_degrees(h.angle)
+        for p in h.pads:
+            pad = KiPad()
+            pad.number, pad.position = p.number, Vector2.from_xy(round(p.x * 1e6), round(p.y * 1e6))
+            fp.definition.add_item(pad)
+        return fp
+
+    here = {h.ref: footprint(h.move_to(*moved[h.ref]) if h.ref in (moved or {}) else h) for h in board.footprints}
+
+    class KBoard:
+        name = Path(board.path).name
+        commits: list[str] = []
+
+        def get_footprints(self):
+            return [FootprintInstance(proto=f.proto) for f in here.values()]
+
+        def begin_commit(self):
+            return None
+
+        def update_items(self, items):
+            here.update({f.reference_field.text.value: f for f in items})
+
+        def push_commit(self, commit, message):
+            self.commits.append(message)
+
+        def where(self, ref):
+            f = here[ref]
+            return f.position.x / 1e6, f.position.y / 1e6, f.orientation.degrees
+
+    return KBoard()
+
+
 @missing_by
 def test_f3_apply_refuses_if_it_breaks_the_routing():
     board = read_board(BY)
@@ -2038,3 +2079,78 @@ def test_f61_distances_to_everywhere_are_those_of_one_track():
         mm = distances(v, blocked, a.polygon())[v.mask(b.polygon())].min()
         assert mm == pytest.approx(length(v, blocked, a.polygon(), b.polygon()))
     assert mm > 3.0                                                                          # C1's goes round R2
+
+
+# ------------------------------------------------------------------ F63
+
+@missing_by
+def test_f63_accepting_loose_tracks_does_not_accept_a_board_that_changed():
+    """F63 (issue #1): on a routed board `apply` always needs forcing, and the same `--force` also accepted parts moved
+    by hand: C20, 1 mm away in KiCad, went back to where the file has it inside the commit, and the report did not tell
+    it from the parts the proposal moves. Q4 (an anchor, not in the proposal) stayed where it was."""
+    board = read_board(BY)
+    h = board.by_ref()
+    res, _ = actions.place(BY, actions.read_rules(RULES_BY), conservative=True)
+    moves = read_moves(res)
+    changed = {m.ref for m in moves if m.ref not in res["unchanged"]}
+    assert "C20" in res["unchanged"] and "Q4" not in {m.ref for m in moves}
+    by_hand = {r: (h[r].x + 1, h[r].y, h[r].angle) for r in ("C20", "Q4")}
+
+    rep = apply(board, moves, _kicad(board, by_hand))                   # `_kicad` fails if anything is applied
+    assert rep.refused == ["mismatched", "routed"] and not rep.ok
+    rep = apply(board, moves, _kicad(board, by_hand), force_routed=True)
+    assert rep.refused == ["mismatched"] and [x.split(":")[0] for x in rep.mismatched] == ["C20", "Q4"] and not rep.ok
+    rep = apply(board, moves, _kicad(board, by_hand), force_mismatched=True)
+    assert rep.refused == ["routed"] and {x.split(":")[0] for x in rep.routed} == changed and not rep.ok
+
+    kboard = _kicad_that_applies(board, by_hand)
+    rep = apply(board, moves, kboard, force_routed=True, force_mismatched=True)
+    assert rep.ok and rep.refused == [] and set(rep.applied) == changed | {"C20"} and len(kboard.commits) == 1
+    c20 = h["C20"]
+    assert rep.moved_back == [f"C20: from ({c20.x + 1:.3f}, {c20.y:.3f}) {c20.angle:g}° "
+                              f"to ({c20.x:.3f}, {c20.y:.3f}) {c20.angle:g}°"]
+    assert kboard.where("C20") == pytest.approx((c20.x, c20.y, c20.angle))
+    assert kboard.where("Q4") == pytest.approx(by_hand["Q4"])
+
+    # a board that is as the file says: accepting the tracks is enough, and nothing goes back
+    rep = apply(board, moves, _kicad_that_applies(board), force_routed=True)
+    assert rep.ok and set(rep.applied) == changed and rep.moved_back == []
+
+
+@missing_by
+def test_f63_a_rotation_also_puts_back_a_part_moved_by_hand():
+    """`orient` gives only the angle, so a part moved by hand goes back to its position in the file, turned."""
+    board = read_board(BY)
+    c20 = board.by_ref()["C20"]
+    turned = (c20.angle + 180) % 360
+    kboard = _kicad_that_applies(board, {"C20": (c20.x + 1, c20.y, c20.angle)})
+    rep = apply(board, [Move("C20", turned)], kboard, force_routed=True, force_mismatched=True)
+    assert rep.ok and rep.applied == ["C20"] and [x.split(":")[0] for x in rep.moved_back] == ["C20"]
+    assert kboard.where("C20") == pytest.approx((c20.x, c20.y, turned))
+
+
+@missing_by
+def test_f63_nothing_left_to_apply_is_not_a_refusal():
+    """The mismatch was accepted and the proposal is already in KiCad: no commit, but nothing was refused either."""
+    board = read_board(BY)
+    h = board.by_ref()
+    c8 = h["C8"]
+    kboard = _kicad_that_applies(board, {r: (h[r].x + 1, h[r].y, h[r].angle) for r in ("C8", "Q4")})
+    rep = apply(board, [Move("C8", c8.angle, c8.x + 1, c8.y)], kboard, force_routed=True, force_mismatched=True)
+    assert rep.ok and rep.unchanged == ["C8"] and not rep.commit and kboard.commits == []
+
+
+def test_f63_the_command_line_names_the_option_that_is_missing(tmp_path, capsys):
+    from kicad_placement import cli
+    from kicad_placement.apply import Report as Applied
+    proposal = tmp_path / "place.json"
+    proposal.write_text('{"placed": []}', encoding="utf-8")
+    for refused, options in ((["routed"], "--force-routed"), (["mismatched"], "--force-mismatched"),
+                             (["mismatched", "routed"], "--force-mismatched --force-routed")):
+        cli._applied(Applied(refused=refused), proposal)
+        assert f"refused, nothing applied ({options} to apply anyway); NOT ok" in capsys.readouterr().out
+    # the old option accepted both things at once: now it is an error, and says which ones there are
+    with pytest.raises(SystemExit) as e:
+        cli.main(["apply", "b.kicad_pcb", str(proposal), "--force"])
+    err = capsys.readouterr().err
+    assert e.value.code == 2 and "--force-routed" in err and "--force-mismatched" in err
