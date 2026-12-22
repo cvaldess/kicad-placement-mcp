@@ -929,13 +929,36 @@ def is_ferrite(h: Footprint) -> bool:
                                  or re.search(r"\d\s*(R|Ω|ohm)\s*@", h.value, re.I) is not None)
 
 
+FILTER_R_MAX = 100.0       # Ω: up to this, a resistor in series with a supply, feeding one IC's power pin, filters it (F56)
+
+
+def ohms(v: str) -> float | None:
+    """A resistor's value in ohms: "2R2", "10R", "200R 1%", "4k7", "1M", "47", "2.2Ω", "10 ohm". None if it is not a
+    value (a part number, "DNP")."""
+    s = v.strip().replace(",", ".").replace("Ω", "R").replace("ohms", "R").replace("ohm", "R")
+    if m := re.match(r"(\d*\.?\d*)\s*([RkKM])(\d*)", s):
+        if not (m.group(1) or m.group(3)):
+            return None
+        return _rkm(m.group(1) or "0", m.group(3)) * {"R": 1.0, "k": 1e3, "K": 1e3, "M": 1e6}[m.group(2)]
+    m = re.match(r"(\d+\.?\d*)(?![\w.])", s)
+    return float(m.group(1)) if m else None
+
+
+def is_filter_resistor(h: Footprint) -> bool:
+    """F56: a resistor that may filter a supply: above 0 Ω (a jumper filters nothing) and up to FILTER_R_MAX."""
+    return (h.ref[:1] == "R" and h.ref[1:2].isdigit() and len(h.pads) == 2
+            and (r := ohms(h.value)) is not None and 0 < r <= FILTER_R_MAX)
+
+
 def filter_feed(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
     """F51: a ferrite in series with a supply, feeding the power pins of one IC: the net of one of its pads holds only
     `power_in` pins of that IC and capacitors (the filter: the ferrite and the capacitors at the pin). → (the IC, its
     pin, that pad of the ferrite). Its place is at that pin, by the capacitors; the rail side goes wherever: like any
     other part, its pads pulled to their nets equally, and between the capacitors of VBAT and the 3.3 V rail any point
-    of the line cost the same (a private board: the radio's ferrite went 16 mm from its pin)."""
-    if not is_ferrite(h):
+    of the line cost the same (a private board: the radio's ferrite went 16 mm from its pin). F56: so does a resistor
+    of a supply filter (`is_filter_resistor`; on a private board the 2.2 Ω before the VBUS pin of a radio SoC and its
+    4.7 µF stayed 34 mm away, by the PMIC on the other end of the line)."""
+    if not (is_ferrite(h) or is_filter_resistor(h)):
         return None
     for p in h.pads:
         if not p.net or is_ground(p.net) or any(not q.net or is_ground(q.net) for q in h.pads):

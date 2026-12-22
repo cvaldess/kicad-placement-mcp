@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F53 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F56 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -208,7 +208,8 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 
 1. **Order**: the chokes of RF stages first (M5); then the input capacitor of each converter (and, if its inductor
    joins two switch pins, the capacitors of the outputs next to them: F52), then the inductors of their switch nodes
-   (F47), then their output capacitors (F49); then parts tied to an anchor by a rule, strictest tolerance first (each
+   (F47), then their output capacitors (F49; against the IC's output pin if the inductor goes back to it: F55); then
+   parts tied to an anchor by a rule, strictest tolerance first (each
    leaving room for the capacitors it would take a site from: F53); then decoupling,
    smallest value first; then the rest, each time the one with most connections to what is already placed. A
    capacitor that a `decoupling` rule ties to a pin of a part placed in the same run (the output of a filter resistor
@@ -275,6 +276,16 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    right to its side (on another board, four pull resistors tied to a microcontroller's pins went off them, with 12
    more crossings, and the capacitors they left room for went farther anyway, taken by the ones placed before them).
    On the private board the 2.2 µF goes to 1.75 mm and the NTC above the crystal, 0.8 mm from it.
+   **A SoC's DC/DC** (F55). The DC/DC of a radio SoC (nRF54L) goes from DCC through its inductor back to DECD, an
+   output pin of its own; the ground pin is VSS, next to DECD, on the far side of DCC. Nordic's reference has the input
+   capacitor against VDD, the inductor 1.29 mm from DCC, and the output capacitor against DECD and VSS with the
+   inductor right behind it. With its ground bound to the converter's ground pad (F49), VSS, the input capacitor lay
+   across the front of DCC and the inductor went 1.75 mm from it; bound to the inductor's pad, the output capacitor
+   went 2.1 mm from DECD. For an inductor that goes from a switch pin back to a `power_out` pin of its IC (not a tap),
+   the input capacitor now keeps F47's reservation but has no ground loop, and the output capacitor is bound to that
+   pin, its ground pad to the converter's. With the outputs first, as F52, the inductor went 1.76 mm away and another
+   capacitor of the SoC lost its site. On a private board the inductor goes 0.68 mm from DCC and the output capacitor
+   0.66 mm from DECD and 0.84 mm from VSS.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -309,7 +320,11 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    their nets equally, and any point between the capacitors and the rail's source cost the same: on a private board a
    radio's ferrite went 16 mm from its pin. With a feedback resistor's weight (3) another one took the front of the
    next pin from its 1 nF: the capacitors keep the front of the pin, and the ferrite goes behind them (0.8–1.35 mm
-   from one).
+   from one). So does a resistor of a supply filter (F56): R…, above 0 Ω (a jumper filters nothing) and up to 100 Ω.
+   On a private board the 2.2 Ω before the VBUS pin of a radio SoC, and its 4.7 µF, stayed 34 mm away, by the PMIC at
+   the other end of the line; now the resistor goes 0.48 mm from that capacitor, at the pin. On PRUEBA_INA the 10 Ω
+   of an op-amp's 10 V filter goes 1.6 mm from its pin (the designer: 3.4; 6 before), and on another private board
+   the one of a TCXO next to its supply pin; no other resistor of the 9 comparison boards counts as one.
    **The choke leaves its line as a T** (M7). Its line runs from the pin it feeds, past the series parts on it, to the
    first part that is not one (`verify.rf_line`). The choke's axis is at 45° or more from that line, with the RF pad
    towards the line and the cold pad, and its ladder, away from it: the cold pad must be farther from the line than
@@ -352,7 +367,13 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 4. **Where each part goes**: a fast numpy filter (fine grid near, coarse far, × the 4 rotations of the part it serves)
    drops what overlaps, leaves the board, steps on foreign copper or a keepout, or breaks a `zone`/`outside`/`barrier`.
    Stepping on another pin's exit (1 mm in front of its tip) and missing a `near` are penalised (100 per mm: rules beat
-   lengths). The best 10 are measured with the local route. The overlap test compares boxes, but the box of a part
+   lengths). The best 10 are measured with the local route. If the one chosen still misses a `near`, the sites round
+   it within 0.25 mm, on a grid of 0.025 mm and with its rotation, where it meets one more are tried, the closest
+   first, and the first valid one is taken if it costs no more (F54): the candidates are on a grid of 0.25 mm and,
+   next to what a `near` names, of 0.1 mm, and on a private board a capacitor was left 2.19 mm from its pin (its
+   rule: 2.1) with a valid site 0.1 mm away that kept it (now 2.098 mm). Only to meet one: shaving hundredths off a
+   `near` it could not meet moved four parts 0.03–0.09 mm on two private boards, and took one into the tolerance of a barrier's
+   strip. The overlap test compares boxes, but the box of a part
    turned 45° is twice its area, and its empty corners are just where the capacitors of its sides go: where either part
    is turned off the 90° steps, the pairs whose boxes touch are measured with the real shapes. The same upright, where
    either body does not fill its box: a round test point, a stepped courtyard (SOT-23, MSOP, QFN, CP_Elec), the pads of
@@ -544,6 +565,10 @@ times including reading the board.)
 - A part tied by a rule leaves room (F53) only for capacitors already bound to a single pin near what the rule
   names, and judges their site with what is placed so far: a capacitor placed before them may still take it. The
   improvement pass may move the part back next to the capacitor, but not onto its site.
+- A `near` missed by the site chosen is looked for again (F54) only within 0.25 mm of it and with the same rotation.
+- A SoC's DC/DC (F55) is known by an inductor back to a `power_out` pin of its IC: a symbol that draws that pin as
+  `power_in` or passive makes it a plain buck. A supply-filter resistor (F56) is known by its value and its nets, not
+  by the schematic's intent: a 47 Ω in series with one IC's analog supply counts, one of 120 Ω does not.
 - RF, after M5–M9: M6 sees a line only when the parts at both ends are placed, and M7 only when both ends of the
   choke's line stay where they are. A matching network (M9) is laid only when its IC and its end are fixed, along
   the IC's axes (no diagonal lines), and turning at most where the end or a blocked way asks for it; the line is
@@ -614,3 +639,6 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F51 | a supply ferrite went 16 mm from the pin it filters: its pads pulled to their nets equally, and any point between the pin's capacitors and the rail's source cost the same | the pad on the filtered side pulls to the pin and its capacitors with a capacitor's weight (they keep the front of the pin), and the rail does not pull |
 | F52 | the inductor of a radio's SIMO converter (from LXA to LXB) went before the capacitors (F47) and took the front of VPAX: its 1 µF 2.9 mm from the pin | an inductor between two switch pins goes outside its converter's capacitors: the input one does not reserve its site, and the outputs within 1.5 mm of a switch pin get their capacitor before it |
 | F53 | an NTC tied by a `near` to the crystal, placed before the decoupling, took the only gap in front of a supply pin: its 2.2 µF 2.7 mm away | a part tied by a rule leaves free the site of each pending capacitor whose pin is near what the rule names (not on an IC the rule names), if it keeps its rule so and its track does not take that site either |
+| F54 | a capacitor with a `near` of 2.1 mm to its pin was left at 2.19 mm: the valid site that kept it was 0.1 mm away, off the placer's grids (0.25 mm, and 0.1 mm next to what the rule names) | if the site chosen misses a `near`, the valid sites round it within 0.25 mm, on a grid of 0.025 mm, where it meets one more are tried, the closest first, and taken if they cost no more |
+| F55 | the DC/DC of a radio SoC (DCC → inductor → DECD, an output pin of its own): the input capacitor, its ground bound to VSS beyond DCC, lay across the front of DCC and the inductor went 1.75 mm from it; the output capacitor, bound to the inductor, 2.1 mm from DECD | for an inductor back to a `power_out` pin of its IC, the input capacitor has no ground loop (it keeps F47's reservation), and the output one is bound to that pin |
+| F56 | a 2.2 Ω before the VBUS pin of a radio SoC, and its 4.7 µF, stayed 34 mm from the pin, by the PMIC at the other end of the line | a resistor above 0 Ω and up to 100 Ω that feeds the power pins of one IC and their capacitors is placed as a supply ferrite (F51) |

@@ -868,8 +868,9 @@ def test_f33_each_regulator_input_gets_its_capacitor():
         "C3": "decoupling of U1:8", "C5": "decoupling of U3:8", "C7": "decoupling of U2:8", "C11": "decoupling of U4:6"}
     assert not no_room and not any(f"{u}:5" in r for r in reason.values() for u in ("U1", "U2", "U3"))
     s = verify(new, {"decoupling": asg}).summary()
-    # F44: 41.3 before, with 4 tracks crossing leaving the regulators and U7; now 1
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.6)
+    # F44: 41.3 before, with 4 tracks crossing leaving the regulators and U7; now 1. F56: 41.6 → 41.7, R5 (10 Ω, the
+    # RC filter of U6:8) at its pin, its filtered pad 1.6 mm from it (the designer: 3.4; 6.0 before)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.7)
 
 
 @missing_by
@@ -942,7 +943,7 @@ def test_f34_a_near_to_something_that_is_not_an_ic_rules():
     assert [c["excess"] for c in rep.constraints] == [0, 0]
     assert not {"C1", "C2"} & (set(asg) | {d["ref"] for d in rep.decoupling})
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.6)  # F44
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.7)  # F44, F56
 
 
 # ------------------------------------------------------------------ F35
@@ -966,7 +967,7 @@ def test_f35_a_decoupling_rule_to_a_passive_waits_for_it():
     reason = {c.ref: c.reason.split(";")[0] for c in placed}
     assert (reason["C1"], reason["C2"]) == ("decoupling of R37:2", "decoupling of R37:2")
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.6)  # F44
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.7)  # F44, F56
 
 
 def test_f35_its_pin_without_a_site():
@@ -1712,3 +1713,79 @@ def test_f53_a_part_tied_by_a_rule_leaves_room_for_a_decoupling_capacitor():
         assert [x["pin_route"] for x in rep.decoupling] == [0.5]                  # 1.65 before
         s = rep.summary()
         assert s["constraints_broken"] == 0 and s["overlaps"] == 0 and s["fanout_crossings"] == 0
+
+
+def _f54_board():
+    """U1 at (8, 10): pin 1 VDD at x = 9.99 on its right side. C1 (100 nF 0402, VDD) in the pile."""
+    u1 = Footprint("U1", "IC", "QFN", 8, 10, 0.0, "F",
+                   [_pin("1", "VDD", 9.99, 10.0, "power_in", 0.25, 0.25), _pin("2", "GND", 6.0, 10.0, "power_in", 0.25, 0.25)],
+                   box(5.8, 8.0, 10.2, 12.0))
+    c1 = _small("C1", "100n", ("VDD", "GND"), 0.48, (0.56, 0.62), (0.91, 0.46), (30, 30, 0))
+    return Board("x", "", [u1, c1], box(0, 0, 40, 40))
+
+
+def test_f54_a_near_met_off_the_grid():
+    """F54 (a private board: a capacitor left 2.19 mm from its pin, the rule 2.1, when a valid site 0.1 mm away was
+    2.01). The candidates go on a grid of 0.25 mm and, next to what a "near" names, of 0.1: a pocket off both was
+    missed. With a "near" broken at the site chosen, the placer looks round it on a grid of 0.025 mm. Here only
+    x = 10.675 meets 0.255 mm (0.275 on the grid)."""
+    from kicad_placement.place import place
+    rules = {"constraints": [{"type": "near", "a": "C1:1", "b": "U1:1", "max": 0.255}]}
+    done, placed, no_room = place(_f54_board(), rules)
+    rep = verify(done, rules)
+    assert no_room == [] and rep.constraints[0]["measured"] <= 0.255                      # 0.275 before
+    assert rep.summary()["constraints_broken"] == 0 and rep.summary()["overlaps"] == 0
+
+
+def _f55_board():
+    """U1, a radio SoC at (20, 20) with its DC/DC on the left (pitch 0.4): 1 VDD (power_in), 2 DCC, 3 DECD (power_out),
+    4 VSS; L1 (4.7 µH, 0603) from DCC to DECD, C1 (10 µF, 0402) on VDD, C2 (2.2 µF, 0201) on DECD, in the pile."""
+    left = [("1", "VDD", "power_in"), ("2", "DCC", "power_out"), ("3", "DECD", "power_out"), ("4", "GND", "power_in")]
+    u1 = Footprint("U1", "SOC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(n, net, 17.6, 18.8 + 0.4 * k, kind, 0.8, 0.2) for k, (n, net, kind) in enumerate(left)]
+                   + [_pin("5", "IO", 22.4, 20.0, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    return Board("x", "", [u1, _small("L1", "4u7", ("DCC", "DECD"), 0.787, (0.88, 0.94), (1.48, 0.73), (30, 44, 0)),
+                           _small("C1", "10u", ("VDD", "GND"), 0.48, (0.56, 0.62), (0.91, 0.46), (34, 44, 0)),
+                           _small("C2", "2u2", ("DECD", "GND"), 0.32, (0.46, 0.4), (0.7, 0.35), (38, 44, 0))],
+                 box(0, 0, 50, 50))
+
+
+def test_f55_a_socs_dcdc_output_capacitor_goes_at_its_own_pin():
+    """F55 (a private board: the DC/DC of a radio SoC, from DCC to its own DECD through the inductor; its 2.2 µF went at
+    the inductor (F49), 2.1 mm from DECD, and the input capacitor, bound to VSS (the ground pin next to DECD, beyond
+    DCC), lay across DCC's front: the inductor 1.75 mm from it; Nordic's reference: 1.29, the capacitor 0.73 from DECD
+    and from VSS). For an inductor back to an output pin of its own IC the output capacitor goes after it, as F49, but
+    bound to that pin; the input one is not bound to the converter's ground pad. Before, here C2 at 0.90 / 1.11 mm
+    from DECD / VSS and C1 across DCC."""
+    from kicad_placement.place import place
+    done, placed, no_room = place(_f55_board(), {})
+    why = {c.ref: c.reason for c in placed}
+    assert no_room == [] and [c.ref for c in placed] == ["C1", "L1", "C2"]
+    assert why["L1"] == "next to the switch pin U1:2" and why["C2"] == "decoupling of U1:3"
+    hs = done.by_ref()
+    pin = {q.number: q.polygon() for q in hs["U1"].pads}
+    pad = lambda ref, n: next(p.polygon() for p in hs[ref].pads if p.number == n)
+    assert pad("C2", "1").distance(pin["3"]) <= 0.6 and pad("C2", "2").distance(pin["4"]) <= 0.6     # 0.90, 1.11
+    assert pad("L1", "1").distance(pin["2"]) <= 1.5 and pad("C1", "1").distance(pin["1"]) <= 0.6
+    s = verify(done).summary()
+    assert s["overlaps"] == 0 and s["fanout_crossings"] == 0
+
+
+def test_f56_a_supply_filter_resistor_goes_at_the_pin_it_feeds():
+    """F56 (a private board: the 2.2 Ω in series before the VBUS pin of a radio SoC, with its 4.7 µF at the pin, stayed
+    34 mm away, by the PMIC at the other end of the line). A resistor above 0 Ω and up to FILTER_R_MAX in series with a
+    supply, one side holding only power pins of one IC and their capacitors, filters it: placed as a supply ferrite
+    (F51). Not a 0 Ω jumper or a 10 kΩ. Here (F51's board, FB2 as R2 = 2.2 Ω) it went 5.6 mm from its pin."""
+    import math
+    from dataclasses import replace as rep
+    from kicad_placement.place import place
+    from kicad_placement.verify import filter_feed
+    b = _f50_board()
+    b = rep(b, footprints=[rep(h, ref="R2", value="2R2") if h.ref == "FB2" else h for h in b.footprints])
+    r2 = b.by_ref()["R2"]
+    assert filter_feed(rep(r2, value="0R"), b.nets()) is None and filter_feed(rep(r2, value="10k"), b.nets()) is None
+    done, placed, no_room = place(b, {}, movable={"R2"})
+    assert not no_room and [c.reason for c in placed] == ["next to the power pin U1:5 it filters"]
+    hs = done.by_ref()
+    feed, pin = hs["R2"].pads[1], hs["U1"].pads[4]
+    assert math.dist((feed.x, feed.y), (pin.x, pin.y)) <= 1.5 and verify(done).summary()["overlaps"] == 0

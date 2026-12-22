@@ -106,6 +106,8 @@ FB_STRETCH = 0.05          # `conservative`: what complied does not move if it g
                            # short, F25)
 NUDGE_MAX = 0.5            # `conservative` (F26): a pad on foreign copper first tries to move the minimum, up to this,
 NUDGE_STEP = 0.05          # with this step and the same rotation (C34 of a private board, 0.155 from ETH_TXP: 0.05 was enough)
+NEAR_STEP = 0.025          # mm: F54, the grid a broken "near" is looked for again on, round the site chosen
+NEAR_REACH = 0.25          # mm: how far from it
 
 
 def place(board: Board, rules: dict | None = None, movable: set[str] | None = None, improvements: int = 2,
@@ -152,18 +154,25 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
         return _constraints_of(ref, rules) + _forbidden(bs, h, others) + with_vias + with_keepouts + tees.get(ref, [])
 
     hot = _hot_loops(board, pend, assigned, rules)          # F47, F49
-    # F52: an inductor between two switch pins goes outside its converter's capacitors: its input one does not leave
-    #      it the front of its pins (on a private board, the loop LXA → GND_DCC → VBAT went from 0.5 to 1.7 mm so)
-    hot = {c: (k, None if ind in pend and _two_switch_pins(pend[ind]) else ind, loop) for c, (k, ind, loop) in hot.items()}
-    hot.update(_switched_outputs(board, pend, assigned, hot))   # F52
+    # F52: an inductor between two switch pins goes outside its converter's capacitors: its input one does not leave it
+    #      the front of its pins (on a private board, the loop LXA → GND_DCC → VBAT went from 0.5 to 1.7 mm so).
+    # F55: one that goes back to an output pin of its IC (`_inside_ic`) keeps that reservation, but the input
+    #      capacitor is not bound to the converter's ground pad: that pin (VSS of a radio SoC, next to DECD) is the
+    #      output one's, beyond the switch pin, and with it the input capacitor lay across the switch pin's front and
+    #      its inductor went 1.75 mm from it (Nordic's reference: 1.29, the input capacitor against VDD)
+    hs0 = board.by_ref()
+    kind = {c: _inside_ic(pend[ind], hs0) if ind in pend else None for c, (_, ind, _) in hot.items()}
+    hot = {c: (k, None if kind[c] == "two" else ind, None if kind[c] == "own" else loop)
+           for c, (k, ind, loop) in hot.items()}
+    hot.update(_switched_outputs(board, pend, assigned, hot))   # F52, F55
     for c, (k, _, loop) in hot.items():
         assigned[c] = k
         if loop is not None:                                # F49: its ground pad, to its converter's
             pend[c] = replace(pend[c], loop=loop)
-    outs = _output_loops(board, pend, assigned, hot)        # F49
-    assigned.update(outs)
-    for c, k in outs.items():                               # bound to its converter too (`_steps_on_exits`)
-        pend[c] = replace(pend[c], loop=pend[k.split(":")[0]].loop)
+    outs = _output_loops(board, pend, assigned, hot)        # F49, F55
+    assigned.update({c: k for c, (k, _) in outs.items()})
+    for c, (_, ind) in outs.items():                        # bound to its converter too (`_steps_on_exits`)
+        pend[c] = replace(pend[c], loop=pend[ind].loop)
     pending = _order(board, pend, placed, assigned, rules, first=list(hot), then=list(outs))
     tied = set(assigned)                       # by the rules
     waits = _waits(pend, assigned)             # F35: their "decoupling" pin is on a part placed in this run
@@ -1219,9 +1228,20 @@ LEAVE_TRIES = 4            # sites a part tries so as not to take a decoupling c
 OUTPUT_REACH = 1.5         # mm: from a switch pin, the outputs of a converter whose inductor joins two of them (F52)
 
 
-def _two_switch_pins(h: Footprint) -> bool:
-    """F52: inductor `h` joins two switch pins of its converter (a buck-boost, a SIMO)."""
-    return bool(h.loop and h.switch_pads and len(h.switch_pads) == len(h.pads))
+def _inside_ic(h: Footprint, hs: dict) -> str | None:
+    """Inductor `h` of a converter whose output is a pin of its own IC: "two" if it joins two switch pins (F52: a
+    buck-boost, a SIMO; the capacitors of its outputs go before it, and it outside them: its switch pins leave by a
+    via), "own" if it goes from a switch pin back to an output pin of the IC (F55: `power_out`, not a tap; the DC/DC
+    of a radio SoC into its DECD: it goes at its switch pin, and its output capacitor after it, against that pin,
+    `_output_loops`). None otherwise."""
+    if not (h.loop and h.switch_pads):
+        return None
+    if len(h.switch_pads) == len(h.pads):
+        return "two"
+    ic = hs.get(h.loop[0])
+    rest = {p.net for p in h.pads if p.number not in h.switch_pads and p.net}
+    return "own" if ic is not None and any(q.pin_type == "power_out" and q.net in rest and q.number not in ic.taps
+                                           for q in ic.pads) else None
 
 
 def _switched_outputs(board: Board, pend: dict, assigned: dict, hot: dict) -> dict[str, tuple[str, None, tuple]]:
@@ -1233,17 +1253,17 @@ def _switched_outputs(board: Board, pend: dict, assigned: dict, hot: dict) -> di
     private board, with the inductor first, at both its switch pins, it took the front of VPAX1 and its capacitor went
     2.9 mm away (the designer: 1.95); the radio's notes ask the inductor at least 1.5 mm from the chip, and its
     reference board has the capacitors against the pins and the inductor 4 mm out. One per output pin, as
-    `_output_loops`. Capacitor → (pin,
-    None, (IC, ground pad)): without the reservation of the inductor's site (`place`)"""
+    `_output_loops`. Capacitor → (pin, None, (IC, ground pad)): without the reservation of the inductor's site
+    (`place`)."""
     nets = board.nets()
     hs = board.by_ref()
     out: dict[str, tuple[str, None, tuple]] = {}
     for r in sorted(pend):
         h = pend[r]
-        if not _two_switch_pins(h) or h.loop[0] not in hs:
+        if _inside_ic(h, hs) != "two" or h.loop[0] not in hs:
             continue
         ic = hs[h.loop[0]]
-        sws = [q for q in ic.pads if q.net in {p.net for p in h.pads}]
+        sws = [q for q in ic.pads if q.net in {p.net for p in h.pads if p.number in h.switch_pads}]
         for pin in ic.pads:
             if pin.pin_type != "power_out" or not pin.net or is_ground(pin.net) or pin.number in ic.taps \
                     or pin in sws or min(math.dist((pin.x, pin.y), (q.x, q.y)) for q in sws) > OUTPUT_REACH:
@@ -1272,9 +1292,14 @@ def _output_loops(board: Board, pend: dict, assigned: dict, hot: dict) -> dict[s
     that pad first, then the one the schematic draws at the converter, then from the converter's sheet, the smallest;
     untied, only one the placer would send to that pad anyway (`decoupling_pads`). The smallest bulk on a buck's output
     was a microcontroller's 10 µF, of no clear owner, and bound to the inductor it was left covered at the buck; the
-    schematic draws the 22 µF at the inductor (a private board). Capacitor → "inductor:pad"."""
+    schematic draws the 22 µF at the inductor (a private board).
+    F55: an inductor that goes back to an output pin of its own IC (`_inside_ic`: "own", the DC/DC of a radio SoC
+    into its DECD): bound to that pin, not to the inductor (Nordic's reference: against DECD and the ground pin next to
+    it, the inductor right behind; at the inductor it went 2.1 mm from DECD). Capacitor → ("inductor:pad" or "IC:pin",
+    the inductor)."""
     nets = board.nets()
-    out: dict[str, str] = {}
+    hs = board.by_ref()
+    out: dict[str, tuple[str, str]] = {}
     for r in sorted(pend):
         h = pend[r]
         if not h.loop or not h.switch_pads:
@@ -1282,21 +1307,25 @@ def _output_loops(board: Board, pend: dict, assigned: dict, hot: dict) -> dict[s
         o = next((p for p in h.pads if p.number not in h.switch_pads), None)
         if o is None or not o.net:
             continue
-        key = f"{r}:{o.number}"
+        ic = hs.get(h.loop[0])
+        at, num = r, o.number
+        if _inside_ic(h, hs) == "own":
+            q = next(q for q in ic.pads if q.pin_type == "power_out" and q.net == o.net and q.number not in ic.taps)
+            at, num = ic.ref, q.number
+        key = f"{at}:{num}"
         if any(c not in pend and v == key for c, v in assigned.items()):
             continue
-        ic = board.by_ref().get(h.loop[0])
         caps = [c for c in pend.values() if c.ref not in hot and c.ref not in out and is_bulk(c)
                 and _decoupling_of(c, nets, assigned) == o.net
                 and (assigned.get(c.ref) == key
-                     or (c.ref not in assigned and any(x.ref == r and q.number == o.number
+                     or (c.ref not in assigned and any(x.ref == at and q.number == num
                                                        for x, q in decoupling_pads(board, c, o.net, nets)[0])))]
         if caps:
             best = min(caps, key=lambda c: (c.ref not in assigned,
                                             schematic_owner(board, c, o.net, nets)[0] not in (r, ic.ref if ic else None),
                                             ic is not None and c.sheet_instance != ic.sheet_instance,
                                             _farads(c.value), c.ref))
-            out[best.ref] = key
+            out[best.ref] = (key, r)
     return out
 
 
@@ -1610,6 +1639,14 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
             evaluated.append((cost + cs[i] * 0.05, cost, i, c, reason, detail, pin))   # 0.05·quick = tie-break
         for _, cost, i, c, reason, detail, pin in sorted(evaluated, key=lambda e: round(e[0], 9)):
             if _valid(board, c, obst, interior, restr):
+                if _near_failure(board, c, restr) and (f := _nearer(board, c, obst, interior, restr)) is not None:
+                    asg = f"{pin[0]}:{pin[1]}" if pin else None         # F54
+                    objs, why = _targets(board, f, nets, asg, assigned if unblocked else None)
+                    fc, fd, fm = _evaluate(_window(board, f, objs, raster), f, objs) if objs else (0.0, "", None)
+                    fc += EXIT_PENALTY * _steps_on_exits(f, obst) + _exact_constraint_penalty(board, f, restr) \
+                        + CROSS_PENALTY * _crossings_at(fan, f, pin, keys)
+                    if fc <= cost and not (unblocked and fm and fm["blocked"]):
+                        return f, why, fd, pin, fc
                 return c, reason, detail, pin, cost
     if any(r[0] == "tee" for r in restr):     # M7: no site where the choke leaves its line as a T: like any other part
         return _place_one(board, nets, h, obst, interior, assigned, served, [r for r in restr if r[0] != "tee"],
@@ -2273,6 +2310,39 @@ def _rules_failure(board: Board, c: Footprint, restr) -> str | None:
 def _on_copper(c: Footprint, restr) -> bool:
     """A pad on a via or track of another net, or on a via of its own."""
     return any(r[0] == "via" and r[1].intrusion(c) > AREA_MIN for r in restr)
+
+
+def _near_misses(board: Board, c: Footprint, restr) -> tuple[int, float]:
+    """How many "near" constraints `c` breaks, and their penalty (`_exact_constraint_penalty`, rounded to 1e-3)."""
+    n, pen = 0, 0.0
+    for r in restr:
+        if r[0] == "near" and (other := _other_geom(board, r[2])) is not None:
+            d = _own_geom(c, r[1]).distance(other) - r[3]
+            n += d > 0
+            pen += CONSTRAINT_PENALTY * max(0.0, d)
+    return n, round(pen, 3)
+
+
+def _nearer(board: Board, c: Footprint, obst: _Obstacles, interior, restr) -> Footprint | None:
+    """F54: a valid site round `c` (up to NEAR_REACH, grid of NEAR_STEP, same rotation) where it meets a "near" it
+    breaks there: the one that breaks fewest, then least, then the closest; None if there is none. The candidates go on
+    a grid of STEP and, next to what a "near" names, of FINE_STEP: on a private board a capacitor was left 2.19 mm from
+    its pin (the rule: 2.1) when a valid site 0.1 mm away, off both grids, was 2.01. Only to meet one: shaving a few
+    hundredths off a "near" it cannot meet moved parts 0.03 mm for nothing, and took one into the tolerance of a
+    barrier's strip (3.99 mm with a reserve of 4)."""
+    n = int(round(NEAR_REACH / NEAR_STEP))
+    dx, dy = (v.ravel() * NEAR_STEP for v in np.meshgrid(np.arange(-n, n + 1), np.arange(-n, n + 1)))
+    k = (np.hypot(dx, dy) <= NEAR_REACH + 1e-9) & (np.hypot(dx, dy) > 1e-9)
+    dx, dy = dx[k], dy[k]
+    cs = [c.move_to(c.x + float(x), c.y + float(y), c.angle) for x, y in zip(dx, dy)]
+    nb, pen = (np.array(v) for v in zip(*(_near_misses(board, x, restr) for x in cs)))
+    now = _near_misses(board, c, restr)[0]
+    for i in np.lexsort((dy, dx, np.hypot(dx, dy), pen, nb)):
+        if nb[i] >= now:
+            break
+        if _failure(board, cs[i], obst, interior, restr) is None:
+            return cs[i]
+    return None
 
 
 def _minimal_nudge(board: Board, h: Footprint, obst: _Obstacles, interior, restr, vias) -> Footprint | None:
