@@ -49,5 +49,7 @@ Applies to the README, DESIGN, CONTRIBUTING, `docs/`, issue forms, release notes
 
 - Python ≥ 3.12; `pip install -e ".[test]"`.
 - On Windows, run scripts with `python -I -X utf8` (the console is cp1252).
-- KiCad 11 nightly only in Docker (`docker/kicad-nightly.Dockerfile`, `docker/test.Dockerfile`), used by
-  `tests/test_apply.py`.
+- KiCad 11, two ways. The nightly in Docker (`docker/kicad-nightly.Dockerfile`, `docker/test.Dockerfile`) is the one
+  `tests/test_apply.py` uses. An installed 11 can also try `apply` without a window, but does not replace those tests:
+  `kicad-cli api-server --socket <file> <copy>.kicad_pcb`, then `apply` with `--socket ipc://<file>`.
+- With KiCad 11, open **copies** only: KiCad 10 cannot open a board that 11 has saved.
