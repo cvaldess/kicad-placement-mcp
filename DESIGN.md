@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F58 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F60 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -142,6 +142,14 @@ usually goes wrong: the orientation of the passives and the decoupling.
   the placer moved a decoupling capacitor from 0.95 to 2.2 mm of its pin to dodge it. Now the radio keeps only the 5
   that its reference layout has too. Not from a rail with other ICs on it: from a microcontroller's VDD pins to the
   ferrite of its VDDA, the rail reaches it anywhere. Pull-ups, LEDs and inductors between two pins are not ferrites.
+- Tracks that do not fit in the pass they go through (F59, `passes`; `tight_passes` counts them, not in the score). The
+  local routing measures each track alone, and two that need the same gap both had a route. The way of each track
+  leaving an IC (those of F44) is found on the local routing's grid, with everything in place. Between two pads with
+  several nets going through and nothing else in between, as many tracks fit as 0.15 mm ones with 0.15 mm on each side
+  do; the others have to go another way, and those that lose least are the ones told, each with its detour with that
+  pass closed (none: there is no other way). A detour under 0.5 mm is not told. On the designer's finished boards it
+  finds none on seven, and one on each of the other two; on one of these, the routed board does take one of the two
+  tracks to an inner layer.
 - The switch node of each converter (F47, `switch`; `switch_node_mm` is the largest, not in the score): the gap
   between the copper of the switch pin and the pad of its inductor. A switch node joins an IC pin (not `power_in`, not
   a connector) with a power inductor (0.2 µH or more, or a value that does not parse, and not an RF choke), and has no
@@ -437,6 +445,22 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    pin), then with fewest rules broken, then the cheapest; and only if it costs less than before and is no worse in
    either. On that board, the five parts meet all their rules, all have a route, and the group costs 47 instead of 114.
    The sizes are fixed, not a time limit: the result is the same on every machine.
+   **Tracks that share a pass** (F59, `passes.py`): on the same board, a way that met every rule left 0.65 mm between
+   the ground pad of the DC/DC's output capacitor and the next pin, and the switch node, the output and the supply of
+   three pins had to go through it; one track fits. The placer gave it the same cost as another way with the pass free,
+   and the designer had to see it. Now each way the group search measures costs also the detour of the tracks that do
+   not fit (10 mm if they have no other way), and the one with fewest blocked tracks counts those too. The quick costs
+   of the beam search do not see passes, so measuring was not enough: of the 16 ways it found, 13 had a pass too narrow
+   and the other three blocked a track. So, when the best way found has one, the search is made again (up to 3 times)
+   with a `separate` between the two pads that make it, wide enough for all the tracks, and all the ways found are
+   compared (there, 8 of the 14 new ones had neither); that rule is only for the search. And a pass too narrow is a
+   reason to search on its own, with no rule broken: the group is the parts whose pads make it, those its tracks go to,
+   and those of the pins next to them. A way found so is taken only if the tracks that do not fit and those that cross
+   are together no more than before, since both need another layer: without that, on another private board it had traded
+   a detour of 1.15 mm for 6 crossings. On 825 random boards (an IC with 4 to 6 pins on a side, 1 to 3 capacitors to
+   place and fixed parts around), 38 ended up with such a pass and 24 of them now do not. In 12 of the other 14, fixed
+   pads make it, or opening it would block a capacitor or leave a track without a route; in two, the best way found
+   still has it. None of the 38 has a capacitor blocked or tracks that cross, before or after.
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
    and says so. If that is more than 6 mm from the pin, it no longer decouples it: the capacitor first tries to share a
    pin of its kind that already has one, at a site where it is not blocked (F33). `no_room` always says why.
@@ -591,9 +615,11 @@ times including reading the board.)
 - A SoC's DC/DC (F55) is known by an inductor back to a `power_out` pin of its IC: a symbol that draws that pin as
   `power_in` or passive makes it a plain buck. A supply-filter resistor (F56) is known by its value and its nets, not
   by the schematic's intent: a 47 Ω in series with one IC's analog supply counts, one of 120 Ω does not.
-- The parts searched at once (F58) are up to 5, and only where a rule stays broken; a beam search may miss a way that
-  exists. Each track is measured without the others: two that need the same gap both count as routed. It takes 10 to
-  15 s per group.
+- The parts searched at once (F58, F59) are up to 5, and only where a rule stays broken or a pass is too narrow; a beam
+  search may miss a way that exists. It takes 10 to 35 s per group.
+- A pass (F59) is measured between two pads, for tracks of 0.15 mm with 0.15 mm on each side, whatever the net class: a
+  wide supply needs more. Only the tracks from an IC to a part at most 6 mm away count, each along its shortest way; two
+  that share a pass in different places are not added up, and the ways through a via are not looked for.
 - RF, after M5–M9: M6 sees a line only when the parts at both ends are placed, and M7 only when both ends of the
   choke's line stay where they are. A matching network (M9) is laid only when its IC and its end are fixed, along
   the IC's axes (no diagonal lines), and turning at most where the end or a blocked way asks for it; the line is
@@ -669,3 +695,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F56 | a 2.2 Ω before the VBUS pin of a radio SoC, and its 4.7 µF, stayed 34 mm from the pin, by the PMIC at the other end of the line | a resistor above 0 Ω and up to 100 Ω that feeds the power pins of one IC and their capacitors is placed as a supply ferrite (F51) |
 | F57 | the placer did not read the `separate` rules, only `measure` did: a 10 nF 0.75 mm from a crystal (its rule: at least 0.8), and the inductor of a DC/DC met its 2 mm from it by chance | a `separate` costs 100 per mm it falls short, like a `near`, for the parts on either side of it, and `orient` does not turn a pad towards what it names |
 | F58 | four capacitors and the inductor of a radio SoC, tied by `near` rules to five pins 0.4 mm apart: two rules broken by 0.15 and 0.27 mm, and a capacitor with no route to its pin; no part, moved alone, fixed one without breaking another | the parts whose rules compete are searched at once (`together.py`): up to 5, a beam search over their sites, measured like the rest; a way stays if it blocks and breaks no more than before and costs less |
+| F59 | the output capacitor of a radio SoC's DC/DC, with every rule met, left 0.65 mm for three tracks (switch node, output and supply), where one fits: each had a route measured alone, and the way with the pass free cost the same | `measure` tells the tracks that do not fit in the pass they go through (`passes.py`); the group search of F58 adds their detour, searches again with the pass wide enough, and also starts where a pass is too narrow with no rule broken |
+| F60 | on the placer's grid of copper, lifting a part freed a cell or two (0.05-0.1 mm) beyond its copper, and only what touched the copper itself was painted again: its neighbours lost that edge, more of them the longer the run, and a track could go through where it does not fit | everything that touches the cells freed is painted again; a part lifted and put back leaves the grid as it was |

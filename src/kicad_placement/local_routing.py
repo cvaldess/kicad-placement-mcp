@@ -7,6 +7,7 @@ ground pad has for the fill to reach it (GND vias are placed at the end; see DES
 """
 from __future__ import annotations
 
+import itertools
 import math
 
 import numpy as np
@@ -157,7 +158,9 @@ class Raster:
         b = (min(e[2][0] for e in el), min(e[2][1] for e in el), max(e[2][2] for e in el), max(e[2][3] for e in el))
         j0, j1, i0, i1 = self._range(b)
         self.lab[j0:j1, i0:i1] = FREE
-        for lst in self.elems.values():               # repaint what touches the area (painting is idempotent)
+        b = ((self.kx + i0) * STEP, (self.ky + j0) * STEP, (self.kx + i1) * STEP, (self.ky + j1) * STEP)
+        for lst in self.elems.values():               # repaint what touches the cells freed (painting is idempotent):
+            # F60: they reach a cell or two beyond the part, and its neighbours lost that edge each time it was lifted
             for k, g, gb in lst:
                 if gb[0] <= b[2] and gb[2] >= b[0] and gb[1] <= b[3] and gb[3] >= b[1]:
                     self._paint(k, g, gb)
@@ -243,6 +246,38 @@ def length(v: Window, blocked: np.ndarray, a: BaseGeometry, b: BaseGeometry, lim
     k, _ = _front(ini.copy(), free, lambda m, j0, j1, i0, i1: (m[j0:j1, i0:i1] & end[j0:j1, i0:i1]).any(),
                   int(limit / STEP))
     return None if k is None else k * STEP
+
+
+def path(v: Window, blocked: np.ndarray, a: BaseGeometry, b: BaseGeometry,
+         limit: float = 30.0) -> tuple[float, list[tuple[float, float]]] | None:
+    """Like `length`, with the way it goes: (mm, its points on the board, from `b` to `a`)."""
+    ini, end = v.mask(a), v.mask(b)
+    if not ini.any() or not end.any():
+        return None
+    if (ini & end).any():
+        return 0.0, []
+    free = ~blocked | ini | end
+    at = np.where(ini, 0, -1)                        # the step each cell was reached at
+    step = itertools.count(1)
+
+    def stop(m, j0, j1, i0, i1):
+        new = m[j0:j1, i0:i1] & (at[j0:j1, i0:i1] < 0)
+        at[j0:j1, i0:i1][new] = next(step)
+        return (new & end[j0:j1, i0:i1]).any()
+
+    k, _ = _front(ini.copy(), free, stop, int(limit / STEP))
+    if k is None:
+        return None
+    ny, nx = at.shape
+    j, i = (int(q[0]) for q in np.nonzero(end & (at == k)))
+    out, last, n = [(j, i)], None, k
+    while n > 0:                                     # back, step by step; straight on where it can
+        near = [(0, -1), (0, 1), (-1, 0), (1, 0)] + ([(-1, -1), (-1, 1), (1, -1), (1, 1)] if n % 2 else [])
+        n, _, _, dj, di = min((int(at[j + dj, i + di]), (dj, di) != last, abs(dj) + abs(di), dj, di) for dj, di in near
+                              if 0 <= j + dj < ny and 0 <= i + di < nx and 0 <= at[j + dj, i + di] < n)
+        last, j, i = (dj, di), j + dj, i + di
+        out.append((j, i))
+    return k * STEP, [((v.kx + i + 0.5) * STEP, (v.ky + j + 0.5) * STEP) for j, i in out]
 
 
 def blocks(own: BaseGeometry, a: BaseGeometry, b: BaseGeometry) -> bool:

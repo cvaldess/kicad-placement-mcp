@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from shapely.geometry import box
+from shapely.geometry import Point, box
 
 from kicad_placement import actions
 from kicad_placement.apply import Move, apply, read_moves
@@ -1881,3 +1881,75 @@ def test_f58_what_no_way_improves_stays():
     rep = verify(done, rules)
     assert no_room == [] and rep.summary()["overlaps"] == 0 and rep.summary()["decoupling_blocked"] == 0
     assert [c["a"] for c in rep.constraints if c["excess"] > 1e-3] == ["C1:1"]
+
+
+def _f59_board(caps=((30, 30, 0), (30, 32, 0), (30, 34, 0))):
+    """U1 at (20, 20), on its left (pitch 0.4) 1 S1, 2 VB, 3 S2, 4 S3, 5 VA, 6 VC; R1-R3, fixed, take the signals S1-S3 to
+    the left; R10, of other nets, is in the way of the last pins; C1-C3 are the capacitors of VB, VA and VC."""
+    left = [("S1", "bidirectional"), ("VB", "power_in"), ("S2", "bidirectional"), ("S3", "bidirectional"),
+            ("VA", "power_in"), ("VC", "power_in")]
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(str(i + 1), net, 17.6, 19 + 0.4 * i, kind, 0.8, 0.2) for i, (net, kind) in enumerate(left)]
+                   + [_pin("20", "GND", 22.4, 20.0, "power_in", 0.8, 0.2),
+                      _pin("21", "IO", 22.4, 20.4, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    parts = [("R1", "10k", ("S1", "X0"), (14.5, 18.4, 180.0)), ("R2", "10k", ("S2", "X1"), (13.1, 20.1, 180.0)),
+             ("R3", "10k", ("S3", "X2"), (13.2, 21.5, 180.0)), ("R10", "10k", ("Y0", "Z0"), (16.0, 22.5, 90.0)),
+             *((f"C{i + 1}", "100n", (net, "GND"), at) for i, (net, at) in enumerate(zip(("VB", "VA", "VC"), caps)))]
+    return Board("x", "", [u1, *(_small(ref, value, nets, 0.48, (0.56, 0.62), (0.91, 0.46), at)
+                                 for ref, value, nets, at in parts)], box(0, 0, 40, 40))
+
+
+def test_f59_tracks_that_do_not_fit_side_by_side():
+    """F59 (a private board: the switch node, the output and the supply of a radio SoC's DC/DC, through 0.65 mm between
+    the ground pad of a capacitor and a pin; each had a route of its own, and nothing said that they did not fit)."""
+    from kicad_placement.local_routing import Raster, length, path
+    from kicad_placement.passes import fits, room
+    assert [fits(mm) for mm in (0.1, 0.44, 0.45, 0.65, 0.75, 1.03, 1.05)] == [0, 0, 1, 1, 2, 2, 3]
+    assert all(fits(room(n)) == n for n in range(1, 6))
+    # S2 and S3 both go between C1 and C2, 0.61 mm apart: one of them has to go round
+    rep = verify(_f59_board(((16.5, 18.5, 90.0), (15.5, 20.5, 90.0), (17.75, 23.5, 0.0))))
+    assert rep.summary()["tight_passes"] == 1 and rep.summary()["decoupling_blocked"] == 0
+    tight = rep.passes[0]
+    assert (tight["ic"], tight["track"], tight["mm"], tight["fits"]) == ("U1", "U1:4 → R3:1", 0.61, 1)
+    assert set(tight["between"]) == {"C1:1", "C2:2"} and tight["with"] == ["U1:3 → R2:1"] and tight["detour"] > 1.5
+    # with C2 0.3 mm farther, both fit
+    assert verify(_f59_board(((16.5, 18.5, 90.0), (15.5, 20.8, 90.0), (17.75, 23.5, 0.0)))).passes == []
+    # the way `path` returns is as long as `length` says, and goes from one pad to the other
+    board = _f59_board()
+    hs, v = board.by_ref(), Raster(board).window(10, 15, 20, 25)
+    a, b = hs["U1"].pads[3].polygon(), hs["R3"].pads[0].polygon()
+    mm, way = path(v, v.blocked("S3"), a, b)
+    assert mm == length(v, v.blocked("S3"), a, b)
+    assert all(math.dist(p, q) < 0.08 for p, q in zip(way, way[1:]))
+    assert b.distance(Point(way[0])) < 0.05 and a.distance(Point(way[-1])) < 0.05
+
+
+def test_f60_a_part_lifted_and_put_back_leaves_the_raster_as_it_was():
+    """F60: lifting a part freed a cell or two beyond its copper, and only what touched its copper was painted again: the
+    edge of a neighbour was lost each time (a private board: 71 cells after measuring its capacitors once, and a track
+    went through where it does not fit)."""
+    from kicad_placement.local_routing import Raster
+    board = read_board(BY)
+    raster = Raster(board)
+    fresh = raster.lab.copy()
+    for h in board.footprints:
+        raster.lift(h)
+        raster.put(h)
+        assert (raster.lab == fresh).all(), h.ref
+
+
+def test_f59_the_placer_leaves_the_pass_wide_enough(monkeypatch):
+    """F59: placed one at a time, C1 and C2 leave 0.61 mm for the tracks of the two pins between theirs; no rule is broken
+    and nothing is blocked, so nothing looked at it again."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    caps = ["C1", "C2", "C3"]
+    with monkeypatch.context() as m:
+        m.setattr(together, "tight_passes", lambda *a, **k: [])
+        before, _, _ = place(_f59_board(), {}, movable=caps)
+    assert verify(before).summary()["tight_passes"] == 1                                    # as it was
+    done, placed, no_room = place(_f59_board(), {}, movable=caps)
+    s = verify(done).summary()
+    assert no_room == [] and s["tight_passes"] == 0
+    assert (s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"]) == (0, 0, 0)
+    assert any("U1:4–R3:1 did not fit between" in c.reason for c in placed)
