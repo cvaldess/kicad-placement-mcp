@@ -62,6 +62,7 @@ class Barrier:
         b = board.outline.bounds if board.outline is not None else unary_union(
             [h.body(0) for h in board.footprints]).bounds
         self.frame = box(*b).buffer(self.min + 1.0, join_style="mitre")
+        self._inside: dict[str, bool] = {}
         self._region: dict[str, BaseGeometry | None] = {}
         self._foreign: dict[str, BaseGeometry | None] = {}
         self._centers: dict[tuple[bool, str], BaseGeometry | None] = {}
@@ -69,8 +70,10 @@ class Barrier:
 
     # -- which side each thing is on
     def net_inside(self, net: str) -> bool:
-        return bool(net) and (any(fnmatch.fnmatchcase(net, p) for p in self.nets)
-                              or self.net_class.get(net) in self.classes)
+        if net not in self._inside:                    # (asked for every pad of the board at every site)
+            self._inside[net] = bool(net) and (any(fnmatch.fnmatchcase(net, p) for p in self.nets)
+                                               or self.net_class.get(net) in self.classes)
+        return self._inside[net]
 
     def pad_inside(self, h: Footprint, p: Pad) -> bool:
         return h.ref in self.footprints or self.net_inside(p.net)

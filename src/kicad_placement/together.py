@@ -49,6 +49,10 @@ shortest shifts first (`_Group.nudges`); if that is not enough, its group is pla
 nothing does, the same with the parts of a converter among them, whose switch node and loops may not grow by more than GIVE.
 In these searches the vias are looked for at every step, and also at the pins whose part is still to be placed
 (`_Group.waiting`): the last part to come found its pin already shut in by the others.
+
+F66: the search for a track left out looks at the sites of a grid, and keeps one combination of those that are nearly the
+same; what it takes may be one part 0.05 mm aside. So when it frees nothing, the same small shifts are tried for the
+tracks that can take a via too (without the parts of a converter, that do not move for those).
 """
 from __future__ import annotations
 
@@ -89,8 +93,8 @@ BLOCKED = 20.0         # ...and of a decoupling capacitor's own pad in the way: 
 TRACKS_AROUND = 2.0    # mm round the parts of a group: the short tracks measured with theirs (F62)
 LEFT_OUT = 10.0        # quick cost of a track without a way beside the others, in the search made for it
 GIVE = 0.25            # mm that a converter's switch node and loops may grow to free one of those ends, if nothing else does
-NUDGE = (0.05, 0.1, 0.2, 0.3)      # mm that one or two of the NUDGED parts next to it are moved aside, before anything else
-NUDGED, NUDGES = 3, 400            # ...and how many ways of doing it are looked at
+NUDGE = (0.05, 0.1, 0.2, 0.3)      # mm that one or two of the NUDGED parts next to a track left out are moved aside
+NUDGED, NUDGES = 3, (400, 200)     # ...and how many ways are looked at: for an end shut in (F65), and for the other tracks (F66)
 SHUT_IN = 5            # tracks left out that an end without room for its via counts as: there is no way to route it (F65)
 LAID_MAX = 6           # parts of its group
 LAID_GROUPS = 12       # groups tried at most
@@ -576,10 +580,15 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
             left -= 1
             why = f"{q.name.replace(' → ', '–')} did not fit with the tracks beside it" \
                 + (f", nor a via at {' and '.join(q.shut)}" if q.shut else "")
-            # F65: a little aside; if not, all of them anew; and if not, one of them, that is searched thoroughly
-            if moved := q.shut and search(*g, why, True, laid=True, shut=True, nudge=True) or \
-                    search(*g, why, True, laid=True, shut=bool(q.shut)) or q.shut and len(g[0]) > 1 and any(
-                    search([r], *g[1:], why, True, laid=True, shut=True, alone=True) for r in g[0]):
+
+            def again(nudge: bool = False) -> bool:
+                return search(*g, why, True, laid=True, shut=bool(q.shut), nudge=nudge)
+            if q.shut:                                         # F65: a little aside; if not, all of them anew; and if
+                moved = again(nudge=True) or again() or len(g[0]) > 1 and any(        # not, one of them, thoroughly
+                    search([r], *g[1:], why, True, laid=True, shut=True, alone=True) for r in g[0])
+            else:                                              # F66: a little aside only if that frees nothing
+                moved = again() or again(nudge=True)
+            if moved:
                 break
     return replace(result, footprints=footprints)
 
@@ -719,8 +728,8 @@ class _Group:
         return all(k in now and now[k] <= mm + GIVE + more for k, mm in self.hot.items())
 
     def nudges(self, out0: int):
-        """F65: the group as it was but for one or two of its first parts, a little aside: the ways that leave fewer tracks
-        out than `out0`, the shortest first."""
+        """F65, F66: the group as it was but for one or two of its first parts, a little aside: the ways that leave fewer
+        tracks out than `out0`, the shortest first."""
         steps = [(d * x, d * y) for d in NUDGE for x, y in ((1, 0), (0, 1), (-1, 0), (0, -1))]
         at = {}
         for v in self.group[:NUDGED]:
@@ -731,7 +740,7 @@ class _Group:
         ways = [(m,) for v in at for m in at[v]] + [w for u, v in itertools.combinations(at, 2)
                                                     for w in itertools.product(at[u], at[v])]
         ways = [(round(sum(math.dist((m.x, m.y), (self.was[m.ref].x, self.was[m.ref].y)) for m in w), 6), w) for w in ways]
-        found = looked = 0
+        found, looked, most = 0, 0, NUDGES[self.hot is None]
         for _, w in sorted(ways, key=lambda t: t[0]):
             by = {m.ref: m for m in w}
             fps = [by.get(h.ref, h) for h in self.footprints]
@@ -745,12 +754,13 @@ class _Group:
                 if self.broken(fps) > self.start or not self.gives(fps):
                     continue
                 looked += 1
-                if self.left_out(fps) < out0:
+                # (first without looking for the vias, that take longer: they only add to it)
+                if self.left_out(fps, vias=False) < out0 and self.left_out(fps) < out0:
                     self.on_raster(fps, True)
                     yield fps
                     self.on_raster(fps, False)
                     found += 1
-                if looked == NUDGES or found == SETTLED:
+                if looked == most or found == SETTLED:
                     return
 
     def ways(self, around: bool = False, laid: bool = False, shut: bool = False):

@@ -2578,3 +2578,40 @@ def test_f65_no_pin_is_shut_in_on_the_public_boards():
     """F65: both are routed, so every pad has a way out (41 boards were measured, 28 of them routed: none on those)."""
     for path in (BY, INA):
         assert verify(read_board(path)).summary()["pads_shut_in"] == 0
+
+
+# ------------------------------------------------------------------ F66
+
+def test_f66_a_part_a_little_aside_lets_a_track_through(monkeypatch):
+    """F66 (one of 160 random boards): R5 went where it costs least, and its track did not fit beside that of R4. The
+    search of F62 looks at the sites of a grid and placed nothing better; R5 0.05 mm aside is enough."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    left = [("V1", "power_in"), ("V2", "power_in"), ("V3", "power_in"), ("S4", "bidirectional"), ("S5", "bidirectional"),
+            ("S6", "bidirectional")]
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(str(i + 1), net, 17.6, 19 + 0.4 * i, kind, 0.8, 0.2) for i, (net, kind) in enumerate(left)]
+                   + [_pin("20", "GND", 22.4, 20.0, "power_in", 0.8, 0.2),
+                      _pin("21", "IO", 22.4, 20.4, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    j1 = Footprint("J1", "CONN", "", 11.5, 20, 0.0, "F",
+                   [_pin(str(i + 1), net, 11.5, 19.0 + i, "passive", 0.8, 0.3) for i, net in enumerate(("X4", "X5", "X6"))]
+                   + [_pin("9", "GND", 11.5, 24.0, "passive", 0.8, 0.3)], box(10.9, 17.0, 12.1, 24.5))
+    parts = [("C2", "100n", ("V2", "GND"), (15.5, 18.9, 90)), ("C3", "100n", ("V3", "GND"), (16.5, 22.1, 270)),
+             ("R4", "33", ("S4", "X4"), (14.1, 19.6, 180)), ("R5", "33", ("S5", "X5"), (30, 30, 0)),
+             ("R6", "33", ("S6", "X6"), (14.75, 22.5, 180))]
+    board = Board("x", "", [u1, j1, *(_small(ref, value, nets, 0.48, (0.56, 0.62), (0.91, 0.46), at)
+                                      for ref, value, nets, at in parts)], box(0, 0, 40, 40))
+    rules = {"anchors": ["J1"], "constraints": [{"type": "near", "a": "C2:1", "b": "U1:2", "max": 1.5},
+                                                {"type": "near", "a": "C3:1", "b": "U1:3", "max": 2.0},
+                                                {"type": "near", "a": "R4:1", "b": "U1:4", "max": 3.0},
+                                                {"type": "near", "a": "R5:1", "b": "U1:5", "max": 1.5}]}
+    with monkeypatch.context() as m:
+        m.setattr(together._Group, "nudges", lambda *a: ())
+        before, _, _ = place(board, rules, {"R5"})
+    done, _, no_room = place(board, rules, {"R5"})
+    was, s = verify(before, rules).summary(), verify(done, rules).summary()
+    assert no_room == [] and (was["tracks_left_out"], s["tracks_left_out"]) == (1, 0)
+    assert all(s[k] == was[k] for k in ("constraints_broken", "overlaps", "decoupling_blocked", "fanout_crossings",
+                                        "tight_passes", "pads_shut_in"))
+    a, b = before.by_ref()["R5"], done.by_ref()["R5"]
+    assert a.angle == b.angle and 0 < abs(a.x - b.x) + abs(a.y - b.y) <= max(together.NUDGE) + 1e-6
