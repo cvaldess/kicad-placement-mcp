@@ -4,6 +4,7 @@ This file holds the synthetic cases and those on the public boards (BY1515, PRUE
 private boards are kept outside the repository.
 """
 import math
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1953,3 +1954,87 @@ def test_f59_the_placer_leaves_the_pass_wide_enough(monkeypatch):
     assert no_room == [] and s["tight_passes"] == 0
     assert (s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"]) == (0, 0, 0)
     assert any("U1:4–R3:1 did not fit between" in c.reason for c in placed)
+
+
+def _f61_board(at=((30, 28, 0), (30, 30, 0), (30, 32, 0))):
+    """U1 at (20, 20), on its left (pitch 0.4) 1 S1, 2 S2, 3 V1; R1 and R2, in series with the signals, and C1, the
+    capacitor of V1; W1, fixed and of other nets, below the pins, where C1 would have gone round."""
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin("1", "S1", 17.6, 19.6, "bidirectional", 0.8, 0.2),
+                    _pin("2", "S2", 17.6, 20.0, "bidirectional", 0.8, 0.2),
+                    _pin("3", "V1", 17.6, 20.4, "power_in", 0.8, 0.2),
+                    _pin("20", "GND", 22.4, 20.0, "power_in", 0.8, 0.2),
+                    _pin("21", "IO", 22.4, 20.4, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    parts = [_small(ref, value, nets, 0.48, (0.56, 0.62), (0.91, 0.46), xy) for ref, value, nets, xy in zip(
+        ("C1", "R1", "R2"), ("100n", "33", "33"), (("V1", "GND"), ("S1", "X1"), ("S2", "X2")), at)]
+    wall = _small("W1", "0", ("Y0", "Z0"), 0.48, (0.56, 1.2), (0.86, 0.7), (15.5, 22.3, 0.0))
+    return Board("x", "", [u1, *parts, wall], box(0, 0, 40, 40))
+
+
+F61_RULES = {"anchors": ["W1"], "constraints": [{"type": "near", "a": "R1:1", "b": "U1:1", "max": 1.2},
+                                                {"type": "near", "a": "R2:1", "b": "U1:2", "max": 1.2},
+                                                {"type": "near", "a": "C1:1", "b": "U1:3", "max": 2.0}]}
+
+
+def test_f61_a_near_met_with_its_track_going_round(monkeypatch):
+    """F61 (a private board: a decoupling capacitor and the series resistors of a radio's SPI, tied to pins next to each
+    other; the capacitor ended up 2 mm from its pin, as its rule asked, behind another part: 6 mm of track, or none).
+    No rule was broken, so nothing looked at it again."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+
+    def c1(done):
+        rep = verify(done, F61_RULES)
+        s = rep.summary()
+        assert (s["constraints_broken"], s["overlaps"], s["decoupling_blocked"]) == (0, 0, 0)
+        hs = done.by_ref()
+        return (next(d["pin_route"] for d in rep.decoupling if d["ref"] == "C1"),
+                hs["C1"].pads[0].polygon().distance(hs["U1"].pads[2].polygon()))
+    with monkeypatch.context() as m:
+        m.setattr(together, "_round_about", lambda *a: [])
+        before, _, _ = place(_f61_board(), F61_RULES)
+    mm, straight = c1(before)
+    assert straight <= 2.0 and mm > straight + together.DETOUR                               # as it was
+    done, placed, no_room = place(_f61_board(), F61_RULES)
+    mm, straight = c1(done)
+    assert no_room == [] and mm <= 1.0
+    assert any("C1 was near U1:3 but its track had to go round" in c.reason for c in placed)
+
+
+def test_f61_the_wide_group_reaches_those_that_compete_with_its_parts():
+    """F61: five parts were not enough on that board, where six resistors and a capacitor share a row of pins; the wide
+    group follows the pins of the row, up to GROUP_WIDE. With no rule broken, only a track that goes round forms one."""
+    from kicad_placement.local_routing import Raster
+    from kicad_placement.place import _constraints_of
+    from kicad_placement.together import GROUP_MAX, GROUP_WIDE, _group
+    n = 10
+    rules = {"constraints": [{"type": "near", "a": f"C{i + 1}:1", "b": f"U1:{i + 1}", "max": 60} for i in range(n)]}
+    movable = {f"C{i + 1}" for i in range(n)}
+    nears = {ref: [r for r in _constraints_of(ref, rules) if r[0] == "near"] for ref in movable}
+    pin = (16.0, 18.2, 180.0)                                  # in front of U1:1, and farther, behind C2-C5
+    behind = {"C1": (12.5, 18.2, 180.0), **{f"C{i + 2}": (16.0, 15.4 + 1.9 * i, 90.0) for i in range(4)}}
+    pile = _f58_board(n)
+    board = replace(pile, footprints=[h.move_to(*behind.get(h.ref, (h.x, h.y, h.angle))) for h in pile.footprints])
+    raster = Raster(board)
+    small, _, why = _group(board, "C1", movable, nears, nears["C1"], raster)
+    assert small == [f"C{i + 1}" for i in range(GROUP_MAX)] and "C1 was near U1:1 but its track had to go round" in why
+    assert _group(board, "C1", movable, nears, nears["C1"], raster, GROUP_WIDE)[0] == [f"C{i + 1}" for i in range(GROUP_WIDE)]
+    assert _group(board, "C1", movable, nears, nears["C1"]) is None                          # it breaks no rule
+    back = replace(board, footprints=[replace(h, pads=[replace(p, layers=("B.Cu",)) for p in h.pads])
+                                      if h.ref in ("C1", "U1") else h for h in board.footprints])
+    assert _group(back, "C1", movable, nears, nears["C1"], Raster(back)) is None             # the raster is of the front
+    done = replace(pile, footprints=[h.move_to(*pin) if h.ref == "C1" else h for h in pile.footprints])
+    assert _group(done, "C1", movable, nears, nears["C1"], Raster(done)) is None             # nor goes round anything
+
+
+def test_f61_distances_to_everywhere_are_those_of_one_track():
+    """F61: the map of distances from a pin says the same as the route measured to each pad."""
+    from kicad_placement.local_routing import Raster, distances, length
+    board = _f61_board(((15.2, 18.9, 90.0), (16.5, 18.7, 90.0), (16.0, 20.3, 180.0)))
+    hs, v = board.by_ref(), Raster(board).window(10, 13, 25, 26)
+    for pin, ref in ((0, "R1"), (1, "R2"), (2, "C1")):
+        a, b = hs["U1"].pads[pin], hs[ref].pads[0]
+        blocked = v.blocked(a.net)
+        mm = distances(v, blocked, a.polygon())[v.mask(b.polygon())].min()
+        assert mm == pytest.approx(length(v, blocked, a.polygon(), b.polygon()))
+    assert mm > 3.0                                                                          # C1's goes round R2

@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F60 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F61 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -461,6 +461,22 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    place and fixed parts around), 38 ended up with such a pass and 24 of them now do not. In 12 of the other 14, fixed
    pads make it, or opening it would block a capacitor or leave a track without a route; in two, the best way found
    still has it. None of the 38 has a capacitor blocked or tracks that cross, before or after.
+   **A `near` met from behind another part** (F61): a `near` is measured straight, so on another sheet of that board a
+   decoupling capacitor met its rule 2 mm from the pin with an inductor and a capacitor in between: 6 mm of track, or
+   none on F.Cu. Six series resistors took the front of the pins, no rule was broken, and nothing looked at it again.
+   Now a part whose `near` joins two pads of one net (not ground) and whose track has no route, or one 1.5 mm longer than
+   straight, forms a group as well, after the broken rules have been seen to, so no track is made shorter at the expense
+   of a rule. The quick cost of a site counts that detour (a map of the distances from the pin, past what stays). Three
+   things kept the search from the right way there. Seven parts competed, not five: if the first group does not mend it,
+   another of up to 8 follows, with those that compete with any of its parts, twice the beam and twice the finalists. The
+   capacitor behind the others was cheap for its neighbours, so all the finalists had it there: when the best way found
+   still leaves a part of the group going round, the search is made again without the sites it does so from. And the way
+   that freed it cost a little more than before: for these groups, freeing a track is reason enough. The capacitor went
+   from no route to 1.65 mm, with every rule met and no more crossings. On 168 random boards (an IC with 3 to 7 pins on a
+   side, a series resistor on each but the last, a capacitor on that one, and one or two fixed parts), the tracks that go
+   round went from 96 to 29 and those that cross from 19 to 6; none ended up with more tracks going round, nor more
+   rules broken. The nine boards used to check each change came out identical, part by part, but none of them has a
+   `near` between two pads of one net: what checks this one is the private board and the random ones.
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
    and says so. If that is more than 6 mm from the pin, it no longer decouples it: the capacitor first tries to share a
    pin of its kind that already has one, at a site where it is not blocked (F33). `no_room` always says why.
@@ -615,8 +631,11 @@ times including reading the board.)
 - A SoC's DC/DC (F55) is known by an inductor back to a `power_out` pin of its IC: a symbol that draws that pin as
   `power_in` or passive makes it a plain buck. A supply-filter resistor (F56) is known by its value and its nets, not
   by the schematic's intent: a 47 Ω in series with one IC's analog supply counts, one of 120 Ω does not.
-- The parts searched at once (F58, F59) are up to 5, and only where a rule stays broken or a pass is too narrow; a beam
-  search may miss a way that exists. It takes 10 to 35 s per group.
+- The parts searched at once (F58, F59) are up to 5, or 8 if that is not enough (F61), and only where a rule stays
+  broken, a pass is too narrow or a track goes round; a beam search may miss a way that exists. It takes 10 to 35 s per
+  group, and up to 80 s for a wide one.
+- The track of a `near` (F61) is looked for only on F.Cu, between pads that are on it, 0.2 mm wide with 0.2 mm of clearance, whatever the
+  net class: where the board allows 0.15 mm, one that fits may be told as having no route.
 - A pass (F59) is measured between two pads, for tracks of 0.15 mm with 0.15 mm on each side, whatever the net class: a
   wide supply needs more. Only the tracks from an IC to a part at most 6 mm away count, each along its shortest way; two
   that share a pass in different places are not added up, and the ways through a via are not looked for.
@@ -697,3 +716,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F58 | four capacitors and the inductor of a radio SoC, tied by `near` rules to five pins 0.4 mm apart: two rules broken by 0.15 and 0.27 mm, and a capacitor with no route to its pin; no part, moved alone, fixed one without breaking another | the parts whose rules compete are searched at once (`together.py`): up to 5, a beam search over their sites, measured like the rest; a way stays if it blocks and breaks no more than before and costs less |
 | F59 | the output capacitor of a radio SoC's DC/DC, with every rule met, left 0.65 mm for three tracks (switch node, output and supply), where one fits: each had a route measured alone, and the way with the pass free cost the same | `measure` tells the tracks that do not fit in the pass they go through (`passes.py`); the group search of F58 adds their detour, searches again with the pass wide enough, and also starts where a pass is too narrow with no rule broken |
 | F60 | on the placer's grid of copper, lifting a part freed a cell or two (0.05-0.1 mm) beyond its copper, and only what touched the copper itself was painted again: its neighbours lost that edge, more of them the longer the run, and a track could go through where it does not fit | everything that touches the cells freed is painted again; a part lifted and put back leaves the grid as it was |
+| F61 | a decoupling capacitor met its `near` (2 mm, straight) from behind an inductor, with 6 mm of track to its pin or none, since six series resistors held the front of the row; no rule was broken, so the group search did not start | a `near` met with a track that has no route or goes round by more than 1.5 mm starts the group search too, with up to 8 parts if 5 are not enough; the detour counts in the quick cost, and a way that frees a track may cost a little more |

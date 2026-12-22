@@ -280,6 +280,22 @@ def path(v: Window, blocked: np.ndarray, a: BaseGeometry, b: BaseGeometry,
     return k * STEP, [((v.kx + i + 0.5) * STEP, (v.ky + j + 0.5) * STEP) for j, i in out]
 
 
+def distances(v: Window, blocked: np.ndarray, a: BaseGeometry, limit: float = 30.0) -> np.ndarray:
+    """`length` from the border of `a` to every cell of the window at once (F61): mm, inf where no track gets to."""
+    ini = v.mask(a)
+    out = np.where(ini, 0.0, np.inf)
+    step = itertools.count(1)
+
+    def note(m, j0, j1, i0, i1):
+        z = out[j0:j1, i0:i1]
+        z[m[j0:j1, i0:i1] & np.isinf(z)] = next(step) * STEP
+        return False
+
+    if ini.any():
+        _front(ini.copy(), ~blocked | ini, note, int(limit / STEP))
+    return out
+
+
 def blocks(own: BaseGeometry, a: BaseGeometry, b: BaseGeometry) -> bool:
     """Does pad `own` (of another net, in the same part) stand in the straight line between `a` and `b`?"""
     line = shapely.shortest_line(a, b)
