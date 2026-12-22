@@ -174,7 +174,7 @@ def _pads(h: Footprint) -> list[tuple]:
     pitch than the board's rules allow for."""
     if "joint" not in h._boxes:                      # (kept in the part, like its shapes)
         room = [math.inf] * len(h.pads)
-        if len(h.pads) >= 3:
+        if h.size >= 3:
             d = shapely.distance(np.array([p.polygon() for p in h.pads])[:, None],
                                  np.array([shapely.Point(p.x, p.y) for p in h.pads])[None])
             np.fill_diagonal(d, np.inf)

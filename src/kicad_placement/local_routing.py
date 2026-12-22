@@ -30,7 +30,7 @@ def inflations(h) -> list[float]:
     track cannot get out (LQFP-128 at 0.4 mm pitch: 16 decoupling capacitors "without a route" that are routed on the
     board)."""
     pads = [p.polygon() for p in h.pads]
-    if len(pads) < 3:
+    if h.size < 3:
         return [INFLATE] * len(pads)
     tree = shapely.STRtree(pads)
     out = []

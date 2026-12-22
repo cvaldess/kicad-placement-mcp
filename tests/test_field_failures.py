@@ -932,8 +932,9 @@ def test_f33_two_capacitors_of_one_pin():
     assert (c["C5"]["x"], c["C5"]["y"], c["C5"]["angle"]) == (71.0, 74.0, 90.0)
     assert c["C4"]["reason"] == "decoupling of U2:8: no room next to U1:4, so it shares the pin"
     assert c["C5"]["reason"] == "decoupling of U2:8"
-    # F44: 59.0 before, with 3 tracks crossing leaving U2 and U5; now none
-    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.9
+    # F44: 59.0 before, with 3 tracks crossing leaving U2 and U5; now none. F64: 59.9 before, with the filter resistors
+    #      of each thermocouple 2.4 and 2.5 mm apart; now they are side by side
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.8
 
 @missing_by
 def test_f33_two_capacitors_of_one_pin_the_other_way_round(monkeypatch):
@@ -957,7 +958,7 @@ def test_f33_two_capacitors_of_one_pin_the_other_way_round(monkeypatch):
     assert (c["C5"]["x"], c["C5"]["y"], c["C5"]["angle"]) == (71.5, 71.0, 180.0)
     assert c["C4"]["reason"] == ("decoupling of U2:8 (placed again before C5, of the same pin, so that neither "
                                  "blocks the other)")
-    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.9   # F44
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.8   # F44, F64
 
 
 # ------------------------------------------------------------------ F34
@@ -2240,3 +2241,187 @@ def test_f63_the_command_line_names_the_option_that_is_missing(tmp_path, capsys)
         cli.main(["apply", "b.kicad_pcb", str(proposal), "--force"])
     err = capsys.readouterr().err
     assert e.value.code == 2 and "--force-routed" in err and "--force-mismatched" in err
+
+
+# ------------------------------------------------------------------ F64
+
+def _f64_part(ref, x, y, pads, cy, value=""):            # pads: (number, dx, dy, net, width, height)
+    return Footprint(ref, value, "", x, y, 0.0, "F", [_pad(n, x + dx, y + dy, net, w=w, h=h) for n, dx, dy, net, w, h in pads],
+                     box(x - cy[0], y - cy[1], x + cy[0], y + cy[1]))
+
+
+def _f64_r(ref, x, y, a, b, value=""):
+    return _f64_part(ref, x, y, [("1", -.48, 0, a, .56, .62), ("2", .48, 0, b, .56, .62)], (.93, .47), value)
+
+
+def _f64_board(extra=(), **at):
+    """The board of issue #2: two pairs on neighbouring pins of an IC, each line with its resistor to a connector."""
+    def connector(ref, x, p, n):
+        return _f64_part(ref, x, -14, [("1", -.5, 0, p, .6, 1), ("2", .5, 0, n, .6, 1), ("3", 2.5, 0, "GND", 1, 1)], (3.2, 1))
+    u1 = _f64_part("U1", 0, 0, [(str(i + 1), -.75 + .5 * i, -3, n, .28, .8) for i, n in enumerate(("A_P", "A_N", "B_P", "B_N"))]
+                   + [("9", 0, 1, "GND", 3, 3)], (3.5, 3.6))
+    rs = {"R1": (-4, 8, "A_P", "JA_P"), "R2": (-7, 8, "A_N", "JA_N"), "R3": (4, 8, "B_P", "JB_P"), "R4": (7, 8, "B_N", "JB_N")}
+    return Board("x", "", [u1, connector("J1", -5, "JA_P", "JA_N"), connector("J2", 5, "JB_P", "JB_N"),
+                           *(_f64_r(r, *at.get(r, v[:2]), *v[2:]) for r, v in rs.items()), *extra], box(-12, -16, 12, 12))
+
+
+def _f64_apart(board, a, b):
+    """(how much further along one is than the other, how far apart their centres are across) or None: another turn."""
+    h, m = (board.by_ref()[r] for r in (a, b))
+    if (h.angle - m.angle) % 360:
+        return None
+    dx, dy = m.x - h.x, m.y - h.y
+    along, across = (dx, dy) if h.angle % 180 == 0 else (dy, dx)
+    return round(abs(along), 3), round(abs(across), 3)
+
+
+def test_f64_the_series_parts_of_a_pair_go_side_by_side(monkeypatch):
+    """F64 (issue #2): the two resistors of a pair, placed one at a time, ended up 3.3 mm apart and one behind the other."""
+    from kicad_placement import place as P
+    with monkeypatch.context() as m:
+        m.setattr(P, "find_pairs", lambda board: [])
+        before, _, _ = P.place(_f64_board())
+    assert verify(before).summary()["pairs_apart"] == 2                       # as it was: R1 and R2, 0.25 mm off level
+    assert _f64_apart(before, "R3", "R4")[0] > 3.0
+    assert any("R3 and R4" in x and "not side by side" in x for x in actions.problems(verify(before)))
+    done, placed, no_room = P.place(_f64_board())
+    assert no_room == [] and sorted(c.ref for c in placed) == ["R1", "R2", "R3", "R4"]
+    assert _f64_apart(done, "R1", "R2") == _f64_apart(done, "R3", "R4") == (0.0, 1.0)         # their courtyards: 0.94
+    s = verify(done).summary()
+    assert (s["pairs_apart"], s["overlaps"], s["fanout_crossings"], s["tracks_left_out"]) == (0,) * 4
+    hs = done.by_ref()
+    assert hs["R1"].x < hs["R2"].x < hs["R3"].x < hs["R4"].x                                   # in the order of the pins
+    assert all(len(h.pads) == (5 if r == "U1" else 3 if r[0] == "J" else 2) and not h.twins for r, h in hs.items())
+    row = next(c for c in placed if c.ref == "R4")
+    assert row.reason.startswith("side by side with R3") and (row.x, row.y, row.angle) == (hs["R4"].x, hs["R4"].y, hs["R4"].angle)
+    assert row.cost["after"] < row.cost["before"]
+
+
+def test_f64_the_names_of_the_two_lines():
+    from kicad_placement.pairs import complements
+    for a, b in (("/USB_P", "/USB_N"), ("/D+", "/D-"), ("TX0_P_1", "TX0_N_1"), ("/USB_DP", "/USB_DM"), ("CLKP", "CLKN"),
+                 ("Net-(U1-USB_DP)", "Net-(U1-USB_DN)"), ("Net-(J1-D+)", "Net-(J1-D-)"), ("sense_p", "sense_n")):
+        assert b in complements(a) and a in complements(b), (a, b)
+    # the inputs of an op amp, a ball and a port of an IC, and nothing that ends like a pair
+    for a in ("Net-(U2A-+)", "Net-(U2A--)", "Net-(U1-PadP1)", "/PP12", "/SDA", "/P", "/LED_R"):
+        assert complements(a) == [], a
+
+
+def test_f64_what_is_not_a_pair():
+    from kicad_placement.pairs import find
+
+    def pairs(*parts):
+        ends = [_f64_part("U1", 0, 0, [(str(i), i, 0, n, .5, .5) for i, n in enumerate(("D_P", "D_N", "VCM", "A", "B"))], (6, 1)),
+                _f64_part("J1", 0, 9, [("1", 0, 9, "X", 1, 1), ("2", 2, 9, "Y", 1, 1), ("3", 4, 9, "D_P", 1, 1)], (6, 1))]
+        return [(x.a, x.b) for x in find(Board("x", "", ends + list(parts), None))]
+    r1, r2 = _f64_r("R1", 0, 4, "D_P", "X", "22"), _f64_r("R2", 0, 6, "Y", "D_N", "22")
+    assert pairs(r1, r2) == [("R1", "R2")]                                    # whatever its pads, and nets with no name
+    assert pairs(r1, replace(r2, value="33")) == pairs(r1, replace(r2, side="B")) == []
+    assert pairs(r1, r2, _f64_r("R3", 3, 4, "D_N", "Y", "22")) == []          # which of the two?
+    assert pairs(_f64_r("R1", 0, 4, "D_P", "D_N"), _f64_r("R2", 0, 6, "D_N", "D_P")) == []              # across the pair
+    assert pairs(_f64_r("R1", 0, 4, "D_P", "VCM"), _f64_r("R2", 0, 6, "D_N", "VCM")) == []              # its termination
+    assert pairs(_f64_r("R1", 0, 4, "D_P", "GND"), _f64_r("R2", 0, 6, "D_N", "GND")) == []
+    # a resistor and a capacitor on each line, with nets nobody named between them
+    assert pairs(_f64_r("R1", 0, 4, "D_P", "N1"), _f64_r("R2", 0, 6, "D_N", "N2"), _f64_r("C1", 3, 4, "N1", "X"),
+                 _f64_r("C2", 3, 6, "N2", "Y")) == [("R1", "R2")]
+
+
+def test_f64_beside_the_one_that_does_not_move():
+    from kicad_placement.place import place
+    at = {"R3": (3, -9), "R4": (7, 8)}
+    done, placed, _ = place(_f64_board(**at), {"anchors": ["R3"]})
+    hs = done.by_ref()
+    assert (hs["R3"].x, hs["R3"].y) == (3, -9) and _f64_apart(done, "R3", "R4") == (0.0, 1.0)
+    assert "does not move" in next(c for c in placed if c.ref == "R4").reason
+    walls = [_f64_part(f"U{i}", 3, y, [("1", 0, 0, "GND", .5, .5)] * 3, (2, .9)) for i, y in ((8, -10.4), (9, -7.6))]
+    done, _, no_room = place(_f64_board(walls, **at), {"anchors": ["R3"]})        # no room there: like any other part
+    assert no_room == [] and verify(done).summary()["overlaps"] == 0 and verify(done).summary()["pairs_apart"] == 1
+
+
+def test_f64_conservative_keeps_a_pair_together_and_leaves_one_that_is_apart():
+    """F64: two filter resistors 1 mm off level on a finished board are not a reason to move anything there."""
+    from kicad_placement.place import place
+
+    def board(**at):
+        b = _f64_board(R3=(3, -10), R4=(5, -7.5), **at)
+        return replace(b, footprints=[h.move_to(h.x, h.y, 90.0) if h.ref[0] == "R" else h for h in b.footprints])
+    b = board(R1=(-4.2, -10.3), R2=(-2.87, -10.3))
+    assert [(x["a"], x["b"], x["along"]) for x in verify(b).pairs] == [("R3", "R4", 2.5)]
+    done, placed, _ = place(b, conservative=True)
+    was, hs = b.by_ref(), done.by_ref()
+    assert all((hs[r].x, hs[r].y, hs[r].angle) == (was[r].x, was[r].y, was[r].angle) for r in ("R1", "R2", "R3", "R4"))
+    b = board(R1=(-4.2, -12.6), R2=(-2.87, -12.6))                          # on the connector: they leave it together
+    assert {x["a"] for x in verify(b).overlaps} | {x["b"] for x in verify(b).overlaps} == {"R1", "R2", "J1"}
+    done, placed, _ = place(b, conservative=True)
+    assert verify(done).overlaps == [] and _f64_apart(done, "R1", "R2") == (0.0, 1.33)
+    assert "side by side with R2" in next(c.reason for c in placed if c.ref == "R1")
+
+
+def test_f64_the_rules_of_each_part_of_a_pair():
+    from kicad_placement.place import place
+
+    def measured(done, rules):
+        return [c["excess"] for c in verify(done, rules).constraints]
+    near = {"constraints": [{"type": "near", "a": "R4:1", "b": "U1:4", "max": 2.0}, {"type": "near", "a": "J2", "b": "R3", "max": 9.0},
+                            {"type": "near", "a": "R3", "b": "R4", "max": 0.5},
+                            {"type": "separate", "a": ["R4:2"], "b": ["U1"], "min": 2.0},
+                            {"type": "zone", "refs": ["R2"], "rect": [-9, -12, -2, -5]}]}
+    done, placed, _ = place(_f64_board(), near)
+    assert measured(done, near) == [0.0] * 5 and verify(done).summary()["pairs_apart"] == 0
+    assert any("mm from U1:4 (max 2)" in c.reason for c in placed) and not any("/" in c.reason for c in placed)
+    # rules that ask for each one in its place: they rule
+    away = {"constraints": [{"type": "near", "a": "R3", "b": "J1", "max": 0.3}, {"type": "near", "a": "R4", "b": "J2", "max": 0.3}]}
+    done, _, no_room = place(_f64_board(), away)
+    assert no_room == [] and measured(done, away) == [0.0, 0.0]
+    assert verify(done, away).summary()["pairs_apart"] == 1
+
+
+def test_f64_the_two_as_one_part():
+    from kicad_placement.pairs import find, flipped, join, like, split
+    board = _f64_board(R3=(4, 8), R4=(4.013, 9.4))
+    hs, pair = board.by_ref(), find(board)[1]
+    assert (pair.a, pair.b) == ("R3", "R4")
+    kept = join(board, hs["R3"], hs["R4"], pair, keep=True)
+    assert split(kept)[0] is hs["R3"] and split(kept)[1] is hs["R4"]                              # as they are, exactly
+    one = join(board, hs["R3"], hs["R4"], pair)
+    assert [p.number for p in one.pads] == ["R3/1", "R3/2", "R4/1", "R4/2"] and one.size == 2
+    for angle in (0, 45, 90, 180, 270):
+        c = one.move_to(1.25, -3.5, angle)
+        for f in (c, flipped(c)):
+            a, b = split(f)
+            assert math.dist((a.x, a.y), (b.x, b.y)) == pytest.approx(1.0, abs=3e-6) and a.angle == b.angle == angle
+            assert ((a.x + b.x) / 2, (a.y + b.y) / 2) == (pytest.approx(1.25), pytest.approx(-3.5))
+            for p, q in zip(a.pads + b.pads, f.pads):
+                assert math.dist((p.x, p.y), (q.x, q.y)) < 2e-6 and p.net == q.net
+            assert f.courtyard.buffer(1e-3).contains(a.courtyard.union(b.courtyard))
+        (a, b), (d, e) = split(c), split(flipped(c))
+        assert math.dist((a.x, a.y), (e.x, e.y)) < 2e-6 and math.dist((b.x, b.y), (d.x, d.y)) < 2e-6
+        assert like(c, flipped(one)).twins[0][1:] == flipped(c).twins[0][1:] and like(c, one) is c
+
+
+def test_f64_the_routing_of_either_part_is_that_of_the_pair():
+    """F64: with the tracks of its pair as an obstacle, a routed one was sent away from where the designer had it (the
+    USB resistors of OpenAir Max)."""
+    from kicad_placement.model import Track
+    from kicad_placement.pairs import find, join, joined, separated
+    board = _f64_board(R3=(4, 8), R4=(4, 9.4))
+    board = replace(board, tracks=[Track(3.52, 8, 3.52, 5, .2, "F.Cu", "B_P"), Track(3.52, 9.4, 2, 9.4, .2, "F.Cu", "B_N"),
+                                   Track(-9, -9, -8, -9, .2, "F.Cu", "JA_P")])
+    hs, pair = board.by_ref(), find(board)[1]
+    one = joined(board, {"R3": join(board, hs["R3"], hs["R4"], pair)})
+    assert [set(t.owners) for t in one.tracks] == [{"R3"}, {"R3"}, set()]
+    back = separated(one, board, [pair], board.footprints)
+    assert [set(t.owners) for t in back.tracks] == [{"R3", "R4"}, {"R3", "R4"}, set()]
+    assert [set(t.owners) for t in board.tracks] == [{"R3"}, {"R4"}, set()]
+
+
+@missing_by
+def test_f64_the_filters_of_the_thermocouples_of_by1515():
+    """F64: 120 Ω on each line of the two thermocouples. The designer has them side by side; the placer left them 2.4 and
+    2.5 mm apart, not level."""
+    from kicad_placement.pairs import find
+    from kicad_placement.place import place
+    board = read_board(BY)
+    assert [(x.a, x.b) for x in find(board)] == [("R17", "R18"), ("R19", "R20")] and verify(board).pairs == []
+    done, _, _ = place(board, actions.read_rules(RULES_BY), {"R17", "R18", "R19", "R20"})
+    assert verify(done).pairs == [] and _f64_apart(done, "R17", "R18")[0] == _f64_apart(done, "R19", "R20")[0] == 0.0

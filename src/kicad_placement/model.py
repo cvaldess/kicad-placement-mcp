@@ -102,7 +102,14 @@ class Footprint:
                                  # pad, switch pin) of each of its converters (PVDD, PVSS1, SW1; PVDD, PVSS2, SW2)
     loop: tuple[str, str] | None = field(default=None, compare=False)   # an inductor: (IC, ground pad) of its
                                  # converter; a capacitor: the converter it is bound to as its input or output one (place._hot_loops, place._output_loops)
+    twins: tuple = field(default=(), compare=False)   # F64: the two series parts of a differential pair, placed as this
+                                 # one: (the part as it was, its site from here with this at 0°, its turn); see pairs.py
     _boxes: dict = field(default_factory=dict, init=False, repr=False, compare=False)   # cache per margin
+
+    @property
+    def size(self) -> int:
+        """How many pads it has; two for a pair of two-pad parts placed as one (F64), that is no IC."""
+        return 2 if self.twins else len(self.pads)
 
     @property
     def nets(self) -> set[str]:

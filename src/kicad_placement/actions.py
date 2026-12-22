@@ -159,6 +159,8 @@ def problems(rep: Report, maximum: int = 40) -> list[str]:
     out += [f"{a['ref']} in the keepout area {a['keepout']} ({a['by']}, {a['mm2']} mm²)" for a in rep.keepouts]
     out += [f"decoupling {d['ref']} ({d['ic']}:{d['pin']}) blocked" for d in rep.decoupling if d["blocked"]]
     out += [f"IC without decoupling: {d['ic']}:{d['pin']} ({d['net']})" for d in rep.no_decoupling]
+    out += [f"{x['a']} and {x['b']}, on the two lines of a differential pair, not side by side: {x['mm']} mm apart"
+            + (f", {x['along']} further along" if x["along"] else "") for x in rep.pairs]
     for r in rep.constraints:
         if r["excess"] > 0:
             line = f"{r['type']} {who(r)}: measured {r['measured']}, excess {r['excess']}"

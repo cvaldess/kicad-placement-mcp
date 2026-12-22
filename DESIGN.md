@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F63 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F64 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -159,6 +159,13 @@ usually goes wrong: the orientation of the passives and the decoupling.
   of them, up to twice. Each is told with the way it would have alone (none, if not even so) and the tracks laid there.
   It is not a router for the board, but what it lays keeps the rules: the 1139 short tracks that run whole on F.Cu in
   eight boards already routed are all laid, but for two that go round by 8 and 9 mm on the board too.
+- The series parts of a differential pair that are not side by side (F64, `pairs`; `pairs_apart` counts them, not in
+  the score): a resistor, a capacitor or a ferrite on each line, of the same value, footprint and side. The pairs are
+  known by the names of their nets, as in KiCad (`_P` and `_N`, `+` and `-`), and by DP with DM. The nets on the other
+  side of the two parts have to be a pair too, or go on to the same part. Side by side is parallel, the same way round,
+  level to 0.1 mm and with at most 1.5 mm between courtyards. In KiCad's demo boards there are 71 such pairs, and all of
+  them are side by side. So are the 11 that their designers placed on BY1515, on 4ch-RF-FE and on four private boards.
+  They are all level to 0.02 mm, with up to 1.1 mm between courtyards.
 - The switch node of each converter (F47, `switch`; `switch_node_mm` is the largest, not in the score): the gap
   between the copper of the switch pin and the pad of its inductor. A switch node joins an IC pin (not `power_in`, not
   a connector) with a power inductor (0.2 µH or more, or a value that does not parse, and not an RF choke), and has no
@@ -505,6 +512,24 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    fewer now (7 to 4 on one, where the overlaps went from 5 to 3 too). The board it was found on gets no better: of
    474 ways of placing those parts tried apart, all the tracks fit in 31, and the search does not come upon them; one
    that does was chosen by hand.
+   **Differential pairs** (F64, `pairs.py`): the two series parts of a pair (see Metrics) are placed as one rigid part of
+   four pads, and taken apart at the end. They go in parallel, the same way round, courtyard against courtyard (rounded
+   up to 0.1 mm), and each site is tried with the P line on one side and on the other: the crossings leaving the IC (F44)
+   choose. Every step moves the two at once without knowing it, so no later one takes them apart. A rule on one of the
+   two still holds for that one: a `near` keeps its own pad, and the zone of one is the zone of both. If one of them is
+   an anchor, the other goes beside it. If the pair finds no site, or breaks a rule that its parts meet one at a time,
+   the run is made again with those parts apart. Not a pair: a part from one line to the other, a termination, one that
+   could go with two, and what another criterion places (a feedback or gate resistor, an RF line). Placed one at a time,
+   the two resistors of a USB pair ended up 51 mm apart on a private board, one near the chip and the other at the
+   connector: for track length, any point of the line is the same. Another two were 5.9 mm apart, with another pair
+   between them. On OpenAir Max, a KiCad demo, the 22 Ω resistors of the USB went 2.3 mm apart and not level (3.3
+   without the tracks); now they are under 0.6 mm from where the designer has them. On 99 random boards (an IC, one to
+   three pairs from it to connectors, and other parts), 49 of the 175 pairs were more than 2.2 mm apart, up to 5.9; now
+   none is over 1.6 mm. The short tracks left out (F62) went from 79 to 72, though eight boards have more of them, and
+   one has a pass too narrow (F59). Of the nine boards used to check each change, the four without pairs came out
+   identical, part by part. On the most crowded of the others, the pair took the room of its neighbours: one more `near`
+   met and three crossings fewer, but three more tracks left out and one capacitor blocked by its own pad, whose track
+   did not fit before either.
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
    and says so. If that is more than 6 mm from the pin, it no longer decouples it: the capacitor first tries to share a
    pin of its kind that already has one, at a site where it is not blocked (F33). `no_room` always says why.
@@ -549,6 +574,9 @@ For placements done by hand: it starts from the current one.
 - A pad on foreign copper first tries the smallest nudge (0.05 mm grid up to 0.5 mm, same rotation); a short circuit
   never stays (F26).
 - A feedback-pin resistor that complied does not move away from its pin (F8).
+- The two series parts of a differential pair that are side by side (F64) stay so: they move together or not at all.
+  Those that are not are told by `measure`, and are no reason to move them: on a routed board, two filter resistors
+  1 mm off level were not worth it.
 
 On BY1515, conservative mode changes 3 parts out of 47 (constraints missed 2 → 0, blocked decoupling 1 → 0).
 
@@ -675,6 +703,9 @@ times including reading the board.)
   crowded group that a slower router laid whole, it left one out. The parts at the ends of such a track may be all fixed,
   or their rules may leave them no other place: then the track stays told, and it is for the designer to choose which one
   takes the via.
+- Differential pairs (F64) are known by the names of their nets only: two lines called A and B are not seen. It places
+  their series parts, two by two. It does not match lengths, nor keep the pair's gap or impedance, and other parts on
+  the lines (ESD diodes, terminations) are placed as before.
 - A pass (F59) is measured between two pads, for tracks of 0.15 mm with 0.15 mm on each side, whatever the net class: a
   wide supply needs more. Only the tracks from an IC to a part at most 6 mm away count, each along its shortest way; two
   that share a pass in different places are not added up, and the ways through a via are not looked for.
@@ -758,3 +789,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F61 | a decoupling capacitor met its `near` (2 mm, straight) from behind an inductor, with 6 mm of track to its pin or none, since six series resistors held the front of the row; no rule was broken, so the group search did not start | a `near` met with a track that has no route or goes round by more than 1.5 mm starts the group search too, with up to 8 parts if 5 are not enough; the detour counts in the quick cost, and a way that frees a track may cost a little more |
 | F62 | seven parts in front of a radio, every rule met and every track but one with a route of its own: laid together, three of them did not fit. And the wavefront of the local routing gave up after one step that reached nothing new, as every other one is along a pass one cell wide at 45°: "no route" where there was one | `measure` tells the short tracks that do not fit on F.Cu with the others (`joint.py`, `tracks_left_out`); the group search counts them, and also starts from each; the wavefront gives up after two such steps |
 | F63 | one `--force` for two refusals: on a routed board it is always needed because of the tracks, and it also accepted a part moved by hand, which went back to where the file has it; the report did not tell it from the parts the proposal moves (issue #1) | `force_routed` and `force_mismatched`, each refusal names its own; `moved_back` lists the parts that went back |
+| F64 | the series resistors of a differential pair, placed one at a time, ended up apart and not level: 3.3 mm on the board of the report, 5.9 mm with another pair between them and 51 mm on private boards (issue #2) | the two are placed as one part, side by side, in the order of the IC's pins (`pairs.py`); `measure` tells the pairs that are not (`pairs_apart`) |

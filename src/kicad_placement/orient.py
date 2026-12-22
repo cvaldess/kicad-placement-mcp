@@ -339,7 +339,8 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
             continue
         hh, q = min(others, key=lambda t: math.dist((t[1].x, t[1].y), (h.x, h.y)))
         weight = WEIGHT["power"] if _is_power_net(p.net, nets) else WEIGHT["signal"]
-        objs.append(Target(p.number, q, weight, f"{p.net.rsplit('/', 1)[-1]} → {hh.ref}"))
+        who = q.number.split("/")[0] if hh.twins else hh.ref
+        objs.append(Target(p.number, q, weight, f"{p.net.rsplit('/', 1)[-1]} → {who}"))
     if sws:
         return objs, f"next to the switch pin {', '.join(sws)}"
     if fbs:

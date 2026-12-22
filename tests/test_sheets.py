@@ -93,3 +93,33 @@ def test_m8_copies_whose_fixed_parts_did_not_move_alike_are_left_alone():
     assert sheet_copies(b, {"C1", "C2", "C3", "C4"}) == []
     _, placed, _ = place(b, improvements=1)
     assert not any(c.reason.startswith("as ") for c in placed)
+
+
+@pytest.mark.parametrize("dx, dy, turn", [(40, 0, 0.0), (40, 40, 90.0), (0, 40, 0.0)])
+def test_f64_the_pairs_of_each_copy_of_a_sheet(dx, dy, turn):
+    """F64 with M8: the two series resistors of a differential pair, placed as one part, on two copies of a sheet; on the
+    second one, numbered the other way round."""
+    def channel(sheet, n, refs, dx=0.0, dy=0.0, turn=0.0):
+        def net(s):
+            return f"/ch{n}/{s}"
+        u = Footprint(f"U{n}", "", "", 10, 10, 0.0, "F", [_pad(str(i + 1), net(s), 7.6, 9 + i * .5, 0.8, 0.28)
+                      for i, s in enumerate(("A", "D_P", "D_N", "B", "C"))], box(7, 7.8, 13, 12.2))
+        j = Footprint(f"J{n}", "", "", 1.5, 10, 0.0, "F", [_pad("1", net("X_N"), 1.5, 9.5), _pad("2", net("X_P"), 1.5, 10.5)],
+                      box(0.6, 8.8, 2.4, 11.2))
+        out = []
+        for h, sym in ((j, "1002"), (u, "1001")):
+            c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+            out.append(replace(h.move_to(h.x * c + h.y * s + dx, -h.x * s + h.y * c + dy, turn), path=f"/{sheet}/{sym}"))
+        for ref, s, sym in ((refs[0], "P", "1003"), (refs[1], "N", "1004")):
+            out.append(Footprint(ref, "22", "", 70, 70, 0.0, "F", [_pad("1", net(f"D_{s}"), 69.5, 70, .56, .62),
+                                 _pad("2", net(f"X_{s}"), 70.5, 70, .56, .62)], box(69, 69.5, 71, 70.5), path=f"/{sheet}/{sym}"))
+        return out
+    b = Board("x", "", channel("5E5AB76A", 1, ("R1", "R2")) + channel("5F1B5C00", 2, ("R4", "R3"), dx, dy, turn), box(0, 0, 80, 80))
+    (_, (f, _)), = sheet_copies(b, {"R1", "R2", "R3", "R4"})
+    done, placed, no_room = place(b, improvements=1)
+    hs, why = done.by_ref(), {c.ref: c.reason for c in placed}
+    assert no_room == [] and why["R4"].endswith("as R1 and R2, its twin in the first copy of the sheet")
+    assert math.dist((hs["R1"].x, hs["R1"].y), (hs["R2"].x, hs["R2"].y)) == pytest.approx(1.0)
+    for one, two in (("R1", "R4"), ("R2", "R3")):
+        assert math.dist(f(hs[one].x, hs[one].y), (hs[two].x, hs[two].y)) < 2e-6
+        assert abs(((hs[two].angle - hs[one].angle - turn) + 180) % 360 - 180) < 1e-6

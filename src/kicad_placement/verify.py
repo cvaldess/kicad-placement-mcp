@@ -35,6 +35,7 @@ class Report:
     fanout: list[dict] = field(default_factory=list)        # tracks that cross leaving a side of an IC (F44)
     passes: list[dict] = field(default_factory=list)        # tracks that do not fit in the pass they go through (F59)
     left_out: list[dict] = field(default_factory=list)      # short tracks that do not fit on F.Cu with the others (F62)
+    pairs: list[dict] = field(default_factory=list)         # series parts of differential pairs not side by side (F64)
     switch: list[dict] = field(default_factory=list)        # converters' switch nodes, pin → inductor (F47)
     loops: list[dict] = field(default_factory=list)         # converters' input and output loops, to their ground (F49)
     warnings: list[str] = field(default_factory=list)
@@ -61,6 +62,7 @@ class Report:
             "fanout_crossings": len(self.fanout),
             "tight_passes": len(self.passes),
             "tracks_left_out": len(self.left_out),
+            "pairs_apart": len(self.pairs),
             "switch_node_mm": max((d["mm"] for d in self.switch), default=0.0),
             "loop_mm": max((d["input_mm"] for d in self.loops if d["input_mm"] is not None), default=0.0),
         }
@@ -98,6 +100,8 @@ def verify(board: Board, rules: dict | None = None) -> Report:
     rep.passes = tight_passes(board, fixed, raster)
     from .joint import left_out
     rep.left_out = left_out(board, assign_decoupling(board, fixed), rules)
+    from .pairs import apart
+    rep.pairs = apart(board)
     rep.switch = switch_nodes(board)
     rep.loops = converter_loops(board)
     from .kicad_pcb import OUTLINE_WARNINGS, outline_warning    # the reader's speak of the board as read: measure the current one
@@ -201,7 +205,7 @@ def overlaps(board: Board, min_mm2: float = 0.001, exempt: set[str] = frozenset(
 def is_passive(h: Footprint) -> bool:
     import re
     pre = re.match(r"[A-Za-z]+", h.ref)
-    return len(h.pads) == 2 and pre is not None and pre.group(0) in PASSIVE_PREFIXES
+    return h.size == 2 and pre is not None and pre.group(0) in PASSIVE_PREFIXES
 
 
 def by_ref(refs) -> list[str]:
@@ -280,7 +284,7 @@ def mark_not_decoupling(board: Board, rules: dict | None) -> Board:
         for c, o in ((a, b), (b, a)):
             h, other = hs.get(c), hs.get(o)
             if h is not None and other is not None and c not in fixed and _is_capacitor(h) \
-                    and (len(other.pads) <= 2 or is_connector(other)):
+                    and (other.size <= 2 or is_connector(other)):
                 refs.add(c)
     if not refs or all(hs[r].not_decoupling for r in refs):
         return board
@@ -307,7 +311,7 @@ def near_decoupling(board: Board, rules: dict | None) -> dict[str, str]:
             o, _, n = str(other or "").partition(":")
             h, ic = hs.get(c), hs.get(o)
             if h is None or ic is None or c in fixed or not _is_capacitor(h) or h.not_decoupling \
-                    or len(ic.pads) < 3 or is_connector(ic) or is_ground(h.pads[0].net) == is_ground(h.pads[1].net):
+                    or ic.size < 3 or is_connector(ic) or is_ground(h.pads[0].net) == is_ground(h.pads[1].net):
                 continue
             pv = next(p for p in h.pads if not is_ground(p.net))
             nets = nets if nets is not None else board.nets()
@@ -684,7 +688,7 @@ def _is_inductor(h: Footprint) -> bool:
 def _switch_node(net: str, nets) -> bool:
     """A net that is neither power nor ground and joins an inductor with an IC pin: a converter's SW."""
     return bool(net) and not is_ground(net) and not _is_power_net(net, nets) and \
-        any(len(hh.pads) >= 3 and not is_connector(hh) for hh, _ in nets.get(net, []))
+        any(hh.size >= 3 and not is_connector(hh) for hh, _ in nets.get(net, []))
 
 
 def switched_outputs(net: str, nets) -> list[tuple[Footprint, Pad]]:
@@ -702,7 +706,7 @@ def switched_outputs(net: str, nets) -> list[tuple[Footprint, Pad]]:
 def is_switcher(h: Footprint, nets) -> bool:
     """Switching converter: one of its pins goes to an inductor whose other pad is a power net (a TPS563201: VIN is
     power_in and SW output, so `is_source` does not see it)."""
-    if len(h.pads) < 3 or is_connector(h):
+    if h.size < 3 or is_connector(h):
         return False
     for p in h.pads:
         if _switch_node(p.net, nets):
@@ -739,7 +743,7 @@ def switch_pin(h: Footprint, p: Pad, nets) -> tuple[Footprint, Pad] | None:
             return None
         if any(_is_capacitor(hh) and any(is_ground(q.net) for q in hh.pads) for hh, _ in members):
             return None
-    pins = [(hh, q) for hh, q in members if hh.ref != h.ref and len(hh.pads) >= 3 and not is_connector(hh)
+    pins = [(hh, q) for hh, q in members if hh.ref != h.ref and hh.size >= 3 and not is_connector(hh)
             and q.pin_type != "power_in"]
     if not pins or (h.switch_pads is None and rf_choke(h, nets) is not None):
         return None
@@ -776,7 +780,7 @@ def mark_switch(board: Board) -> Board:
         # a tap only if the output goes on to other ICs: the DC/DC of a radio SoC feeds its own DECD, the load is
         # inside and its capacitor goes at that pin (Nordic)
         outs = {p.net for p in h.pads if p.number not in out[h.ref].switch_pads
-                and any(hh.ref != ic.ref and len(hh.pads) >= 3 and not is_connector(hh) for hh, _ in nets.get(p.net, []))}
+                and any(hh.ref != ic.ref and hh.size >= 3 and not is_connector(hh) for hh, _ in nets.get(p.net, []))}
         taps = tuple(x.number for x in ic.pads if x.pin_type == "power_out" and x.net in outs)
         out[h.ref] = replace(out[h.ref], loop=(ic.ref, gnd.number))
         ret = ((ins.number, gnd.number, q.number),) if ins is not None else ()
@@ -921,7 +925,7 @@ def rf_choke(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
                 or _is_power_net(line.net, nets):
             continue
         members = nets.get(line.net, [])
-        ics = [(hh, q) for hh, q in members if len(hh.pads) >= 3 and not is_connector(hh) and not is_resistor_array(hh)]
+        ics = [(hh, q) for hh, q in members if hh.size >= 3 and not is_connector(hh) and not is_resistor_array(hh)]
         if len({hh.ref for hh, _ in ics}) != 1:          # one IC, even with two pins on the line (RFO_LF1/2 of the LR2012)
             continue
         ic = ics[0][0]
@@ -974,7 +978,7 @@ def filter_feed(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
         if not p.net or is_ground(p.net) or any(not q.net or is_ground(q.net) for q in h.pads):
             return None
         members = [(hh, q) for hh, q in nets.get(p.net, []) if hh.ref != h.ref]
-        ics = [(hh, q) for hh, q in members if q.pin_type == "power_in" and len(hh.pads) >= 3 and not is_connector(hh)]
+        ics = [(hh, q) for hh, q in members if q.pin_type == "power_in" and hh.size >= 3 and not is_connector(hh)]
         if ics and len({hh.ref for hh, _ in ics}) == 1 and all(_is_capacitor(hh) for hh, q in members if (hh, q) not in ics):
             hh, q = min(ics, key=lambda t: (len(t[1].number), t[1].number))     # pin 2 before pin 10
             return hh, q, p
@@ -1094,7 +1098,7 @@ def rf_chains(board: Board, nets=None) -> list[RFChain]:
     nets = nets if nets is not None else board.nets()
     out: list[RFChain] = []
     seen: set[tuple[str, ...]] = set()
-    ics = sorted((h for h in board.footprints if len(h.pads) >= 3 and not is_passive(h) and not is_connector(h)),
+    ics = sorted((h for h in board.footprints if h.size >= 3 and not is_passive(h) and not is_connector(h)),
                  key=lambda h: (-len(h.pads), h.ref))
     for ic in ics:
         starts: dict[str, list[Pad]] = {}
@@ -1287,7 +1291,7 @@ def reset_pins(net: str, nets) -> list[tuple[Footprint, Pad]]:
     If several pins have a reset name, only those."""
     if not net or is_ground(net) or _is_power_net(net, nets):
         return []
-    ics = [(hh, q) for hh, q in nets.get(net, []) if len(hh.pads) >= 3 and not is_connector(hh)
+    ics = [(hh, q) for hh, q in nets.get(net, []) if hh.size >= 3 and not is_connector(hh)
            and not is_resistor_array(hh)]
     if not (_reset_name(net) or any(_reset_name(q.function) for _, q in ics)):
         return []
@@ -1360,7 +1364,7 @@ _FB = re.compile(r"^(V?FB|ADJ|V?SENSE|FBK)\d*(_\d+)?$", re.I)
 def fb_pin(net: str, nets) -> tuple[Footprint, Pad] | None:
     """The feedback pin of an IC on `net` (FB, VFB, ADJ, SENSE by name, or the net is called *FB*): a high-impedance
     node that has to be short (F8: the placer moved the feedback resistors of two regulators away from their FB)."""
-    pins = [(hh, q) for hh, q in nets.get(net, []) if len(hh.pads) >= 3]
+    pins = [(hh, q) for hh, q in nets.get(net, []) if hh.size >= 3]
     for hh, q in pins:
         if q.function and _FB.match(q.function):
             return hh, q
@@ -1445,7 +1449,7 @@ def is_enable(p: Pad) -> bool:
 def _power_pins(net: str, nets, own: Footprint) -> list[tuple[Footprint, Pad]]:
     """IC pins (not connectors) of a power net: power_in/power_out, or all those of a source but its enable (F33)."""
     cand = [(h, p) for h, p in nets.get(net, [])
-            if h is not own and len(h.pads) >= 3 and not is_connector(h) and not is_resistor_array(h)
+            if h is not own and h.size >= 3 and not is_connector(h) and not is_resistor_array(h)
             and not is_enable(p) and p.number not in h.taps]                  # F49
     pw = [(h, p) for h, p in cand if p.pin_type in ("power_in", "power_out") or is_source(h)]
     return pw or cand
@@ -1497,8 +1501,16 @@ def _geom(board: Board, ref: str):
     hs = board.by_ref()
     if ":" in ref:
         r, n = ref.split(":", 1)
-        return next(p.polygon() for p in hs[r].pads if p.number == n)
+        return part_geom(hs[r], n)
     return hs[ref].body(0)
+
+
+def part_geom(h: Footprint, n: str):
+    """Pad `n` of `h`; "R4/" is the whole of R4, one of the two parts of a pair placed as one (F64)."""
+    if h.twins and n.endswith("/"):
+        from .pairs import split
+        return next(f.body(0) for f in split(h) if f.ref == n[:-1])
+    return next(p.polygon() for p in h.pads if p.number == n)
 
 
 def _copper(board: Board, specs, exclude: set[str] = frozenset()):
@@ -1518,6 +1530,9 @@ def _copper(board: Board, specs, exclude: set[str] = frozenset()):
 
 def _named_pads(h: Footprint, specs, exclude: set[str] = frozenset()) -> list[Pad]:
     """Copper pads of `h` that a list of "REF", "REF:PAD" or patterns names (as `_copper`)."""
+    if h.twins:                     # F64: "R4/1" is pad 1 of R4, one of its two parts
+        return [p for f, *_ in h.twins for q in _named_pads(f, specs, exclude)
+                for p in h.pads if p.number == f"{f.ref}/{q.number}"]
     out = []
     for sp in [specs] if isinstance(specs, str) else specs:
         r, _, n = sp.partition(":")

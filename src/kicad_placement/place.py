@@ -22,6 +22,7 @@ mm of cost and, if it complied, without moving away from its FB pin (F8). For us
 """
 from __future__ import annotations
 
+import fnmatch
 import math
 import re
 from collections import defaultdict
@@ -38,6 +39,8 @@ from .model import AREA_MIN_MM2, Footprint, Pad, Board, frame, is_ground
 from .copper import AREA_MIN, BoardCopper
 from .orient import WEIGHT, _evaluate, _targets, _tip, _window, orient, rotations
 from .local_routing import Raster
+from .pairs import (beside as beside_each_other, find as find_pairs, flipped, join, joined, joined_rules, like,
+                    separated, sites as pair_sites, split, tied_by_rules, unjoined)
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
                      gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
                      fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone,
@@ -45,7 +48,7 @@ from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _coun
                      rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
                      Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing, switch_pin, mark_switch,
                      decoupling_rules, loop_return, filter_feed, is_bridge, own_nets, separations,
-                     separation)
+                     separation, part_geom, _constraint)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -118,12 +121,105 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
     """`assignment`: if a dict is given, it is filled with the pin each capacitor was worked with, to measure the result
     with the same one (F16: otherwise, the measurement afterwards recomputes it and may share them out differently).
     `report`: if a dict is given, it is filled with `no_room` (ref → why) and `warnings` (doubtful owners in the
-    schematic)."""
+    schematic).
+
+    F64: the two series parts of a differential pair (`pairs.find`) are placed as one, side by side; if one of them does
+    not move, the other goes beside it. A pair that so has no room, or breaks a rule it meets one at a time, is placed
+    as before."""
     rules = rules or {}
-    board = mark_switch(mark_not_decoupling(board, rules))   # F34, F47
-    threshold = (CONSERVATIVE_THRESHOLD if conservative else MIN_GAIN) if threshold is None else threshold
     if movable is None:                    # by default the 2-pad passives, plus those the rules ask for
         movable = {h.ref for h in board.footprints if is_movable(h, rules)} | set(rules.get("movable", []))
+    options = dict(improvements=improvements, orient_at_end=orient_at_end, conservative=conservative, threshold=threshold)
+    pairs = tied_by_rules(rules, [x for x in find_pairs(board) if x.a in movable or x.b in movable])
+    if conservative:                       # only those side by side, to keep them so: `measure` tells the others
+        hs = board.by_ref()
+        pairs = [x for x in pairs if beside_each_other(hs[x.a], hs[x.b], x)]
+    if not pairs:
+        return _place(board, rules, movable, assignment=assignment, report=report, **options)
+    best = _place_paired(board, rules, movable, pairs, options)
+    if best[-1]:                           # some left without a site, or breaking a rule: those, one at a time
+        less = _place_paired(board, rules, movable, [x for x in pairs if x not in best[-1]], options)
+        if "no site" in best[-1].values() or _broken(less[0], rules) < _broken(best[0], rules):
+            best = less
+    result, listing, no_room, asg, rep, _ = best
+    if assignment is not None:
+        assignment.update(asg)
+    if report is not None:
+        report.update(rep)
+    return result, listing, no_room
+
+
+def _broken(board: Board, rules: dict) -> tuple[int, float]:
+    """How many constraints the board breaks, and by how much."""
+    ex = [_constraint(board, r)["excess"] for r in rules.get("constraints", [])]
+    return sum(x > 1e-3 for x in ex), round(sum(ex), 3)
+
+
+def _place_paired(board: Board, rules: dict, movable: set[str], pairs: list, options: dict) -> tuple:
+    """F64: `_place` with each of `pairs` as one part → (board, listing, no room, assignment, report, {the pairs it did
+    not go well with: why})."""
+    hs = board.by_ref()
+    parts, beside = {}, {}
+    for x in pairs:
+        h, m = hs[x.a], hs[x.b]
+        if x.a in movable and x.b in movable:
+            parts[x.a] = join(board, h, m, x, keep=options["conservative"])
+        else:
+            still, moves, y = (h, m, x) if x.b in movable else (m, h, x.turned())
+            beside[moves.ref] = pair_sites(board, still, moves, y)
+    both = [x for x in pairs if x.a in parts]
+    asg, rep = {}, {}
+    result, listing, no_room = _place(joined(board, parts), joined_rules(rules, both),
+                                      movable - {x.b for x in both}, assignment=asg, report=rep, beside=beside,
+                                      **options)
+    out = {h.ref: h for c in result.footprints for h in (split(c) if c.twins else [c])}
+    result = separated(result, board, [x for x in both if out[x.a] is not hs[x.a] or out[x.b] is not hs[x.b]],
+                       list(out.values()))
+    rows, stuck = [], {c.ref for c in listing if c.reason.startswith("stays") and "but there is no" in c.reason}
+    for c in listing:
+        c.reason, c.detail = unjoined(c.reason, both), unjoined(c.detail, both)
+        pair = next((x for x in both if x.a == c.ref), None)
+        for ref in (pair.a, pair.b) if pair else ():
+            h, other = out[ref], pair.b if ref == pair.a else pair.a
+            stays = h is hs[ref]
+            rows.append(Placed(ref, h.x if stays else round(h.x, 3), h.y if stays else round(h.y, 3), h.angle,
+                               f"side by side with {other}, on the other line of its pair: {c.reason}", c.detail))
+        if pair is None:
+            rows.append(c)
+    exempt = set(overlap_exempt(rules)[0])
+    again = [c for c in rows if c.cost is None]                       # with the two apart, each one its own
+    before, after = (_costs(b, [c.ref for c in again], asg, rules, exempt) for b in (board, result))
+    for c in again:
+        c.cost = {"before": before[c.ref], "after": after[c.ref]}
+    twin = {x.a: (x.a, x.b) for x in both}
+    rep["no_room"] = {r: unjoined(rep["no_room"][a], both) for a in no_room for r in twin.get(a, (a,))}
+    no_room = list(rep["no_room"])
+    rep["warnings"] = [unjoined(w, both) for w in rep["warnings"]]
+    ill = {}
+    for x in both:
+        moved = any(out[r] is not hs[r] for r in (x.a, x.b))
+        if x.a in no_room or x.a in stuck:
+            ill[x] = "no site"
+        elif moved and any(_constraint(result, r)["excess"] > 1e-3 for r in rules.get("constraints", [])
+                           if r["type"] in ("near", "separate") and _names(r, x)):
+            ill[x] = "breaks a rule"
+    return result, rows, no_room, asg, rep, ill
+
+
+def _names(r: dict, pair) -> bool:
+    """Whether a "near" or a "separate" names one of the two parts of `pair`."""
+    return any(fnmatch.fnmatchcase(ref, sp.split(":")[0]) for k in "ab" for ref in (pair.a, pair.b)
+               for sp in ([r[k]] if isinstance(r[k], str) else r[k]))
+
+
+def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, orient_at_end: bool = True,
+           conservative: bool = False, threshold: float | None = None, assignment: dict | None = None,
+           report: dict | None = None, beside: dict | None = None) -> tuple[Board, list[Placed], list[str]]:
+    """`place`, with the pairs already as one part. `beside` (F64): for each part whose pair does not move, the sites
+    next to it."""
+    beside = beside or {}
+    board = mark_switch(mark_not_decoupling(board, rules))   # F34, F47
+    threshold = (CONSERVATIVE_THRESHOLD if conservative else MIN_GAIN) if threshold is None else threshold
     pend = {h.ref: h for h in board.footprints if h.ref in movable}
     placed = [h for h in board.footprints if h.ref not in movable]
     exempt = set(overlap_exempt(rules)[0])
@@ -362,6 +458,26 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             laid.add(ref)
         pending = [r for r in pending if r not in laid]
 
+    # F64: a part whose pair does not move goes beside it before anything else takes the site, and stays there
+    laid |= staying & set(beside)
+    for ref in [r for r in pending if r in beside]:
+        current = replace(board, footprints=placed)
+        nets, restr = current.nets(), constraints(ref, pend[ref], placed) + surroundings(ref)
+        fits = [(round(_score(current, nets, c, obst, None, restr, raster, assigned) + more, 6), i, c)
+                for i, (more, c) in enumerate(beside[ref])
+                if _valid(current, c, obst, interior, restr) and _near_failure(current, c, restr) is None]
+        if not fits:
+            continue
+        c = min(fits, key=lambda t: t[:2])[2]
+        placed.append(c)
+        obst.include(c)
+        raster.put(c)
+        laid.add(ref)
+        pending.remove(ref)
+        reason = "beside the part on the other line of its pair, that does not move"
+        done[ref] = Placed(ref, round(c.x, 3), round(c.y, 3), c.angle,
+                           f"where it was: {why[ref]} → {reason}" if ref in why else reason, "")
+
     # 1) greedy; what finds no room is retried at the end, with everything else already placed
     for _ in range(2):
         rest = []
@@ -507,10 +623,10 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
             raster.lift(h)
             now = _score(current, nets, h, ob, pin, restr, raster, assigned)
             r = _place_one(current, nets, h, ob, interior, assigned, served, restr, raster)
-            required = threshold
+            required = threshold * max(1, len(h.twins))              # F64: a pair costs what its two parts do
             gain = now - r[4] if r else 0.0
             if ref in complied and r:                                # it complied where it was: moving it has a price
-                required += MOVE_PENALTY * math.dist((r[0].x, r[0].y), (pend[ref].x, pend[ref].y))
+                required += MOVE_PENALTY * max(1, len(h.twins)) * math.dist((r[0].x, r[0].y), (pend[ref].x, pend[ref].y))
                 # F44: and the crossings leaving an IC do not move it (the designer's finished boards keep 0 to 22)
                 gain -= CROSS_PENALTY * (_crossings_of(current, nets, h, pin, assigned)
                                          - _crossings_of(current, nets, r[0], pin, assigned))
@@ -965,9 +1081,10 @@ def sheet_copies(board: Board, pend) -> list[tuple[dict[str, str], tuple]]:
     `f` mapping a point of the first copy to this one and `turn` the degrees to add to a rotation."""
     by: dict[str, dict[str, Footprint]] = defaultdict(dict)
     for h in board.footprints:
-        if h.path.count("/") >= 2:
-            pre, sym = h.path.rsplit("/", 1)
-            by[pre][sym] = h
+        for f in [t[0] for t in h.twins] or [h]:                # F64: a pair as one part, by the symbols of both
+            if f.path.count("/") >= 2:
+                pre, sym = f.path.rsplit("/", 1)
+                by[pre][sym] = h
     groups: dict[frozenset, list[str]] = defaultdict(list)
     for pre, syms in by.items():
         groups[frozenset(syms)].append(pre)
@@ -1030,6 +1147,7 @@ def _replicate(board: Board, result: Board, done: dict, pend: dict, rotate: set,
             part, num = assigned[t].split(":", 1)
             return f"{refs[part]}:{num}" if part in refs else ""
         mine = sorted(((t, k) for t, k in refs.items() if t in rotate and k in rotate and t in hs and k in hs
+                       and len(hs[t].twins) == len(hs[k].twins)
                        and not _constraints_of(t, rules) and not _constraints_of(k, rules)
                        and pin_of(t) != "" and (pin_of(t) is None) == (k not in assigned)),
                       key=lambda tk: order[tk[0]])
@@ -1039,7 +1157,7 @@ def _replicate(board: Board, result: Board, done: dict, pend: dict, rotate: set,
         rest = [h for r, h in hs.items() if r not in lifted]
         taken: dict[str, Footprint] = {}
         for t, k in mine:
-            c = hs[k].move_to(*f(hs[t].x, hs[t].y), (hs[t].angle + turn) % 360)
+            c = like(hs[k], hs[t]).move_to(*f(hs[t].x, hs[t].y), (hs[t].angle + turn) % 360)
             others = rest + list(taken.values())
             if _valid(replace(board, footprints=others), c, _Obstacles(others, exempt), interior,
                       restr_of(k, c, others)):
@@ -1059,7 +1177,8 @@ def _replicate(board: Board, result: Board, done: dict, pend: dict, rotate: set,
                 hs[k] = c
                 d = done[k]
                 d.x, d.y, d.angle, d.detail = round(c.x, 3), round(c.y, 3), c.angle, ""
-                d.reason = f"as {twin[k]}, its twin in the first copy of the sheet"
+                names = " and ".join(t[0].ref for t in hs[twin[k]].twins) or twin[k]         # F64
+                d.reason = f"as {names}, its twin in the first copy of the sheet"
                 if (p := pin_of(twin[k])) is not None:
                     assigned[k] = p
     return replace(result, footprints=[hs[h.ref] for h in result.footprints])
@@ -1572,7 +1691,13 @@ def _crossings_at(fan: list[tuple], c: Footprint, pin: tuple | None, keys=()) ->
     return float(_crossings(fan, pos, ip, keys)[0])
 
 
-def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interior, assigned: dict,
+def _place_one(board: Board, nets: dict, h: Footprint, *args, **kw) -> tuple[Footprint, str, str, tuple | None, float] | None:
+    """The best site for `h` (`_best_site`); for a pair as one part (F64), in the better of its two orders."""
+    found = [r for f in ((h, flipped(h)) if h.twins else (h,)) if (r := _best_site(board, nets, f, *args, **kw)) is not None]
+    return min(found, key=lambda r: round(r[4], 6), default=None)
+
+
+def _best_site(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interior, assigned: dict,
                served: set, restr=(), raster=None, reserve: bool = False, unblocked: bool = False,
                claimed: dict | None = None) -> tuple[Footprint, str, str, tuple | None, float] | None:
     """`reserve` (F20): a decoupling capacitor may end up farther from its pin than DECOUPLING_RADIUS - 1. `unblocked`
@@ -1658,7 +1783,7 @@ def _place_one(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
                         return f, why, fd, pin, fc
                 return c, reason, detail, pin, cost
     if any(r[0] == "tee" for r in restr):     # M7: no site where the choke leaves its line as a T: like any other part
-        return _place_one(board, nets, h, obst, interior, assigned, served, [r for r in restr if r[0] != "tee"],
+        return _best_site(board, nets, h, obst, interior, assigned, served, [r for r in restr if r[0] != "tee"],
                           raster, reserve, unblocked, claimed)
     return None
 
@@ -2254,7 +2379,6 @@ def _forbidden(barriers: list[Barrier], h: Footprint, placed: list[Footprint]) -
 
 def _constraints_of(ref: str, rules: dict) -> list[tuple]:
     """('near', me, other, max_mm) or ('zone', (x0, y0, x1, y1)) that affect `ref`."""
-    import fnmatch
     out = []
     for r in rules.get("constraints", []):
         if r["type"] == "near":
@@ -2277,8 +2401,7 @@ def _constraints_of(ref: str, rules: dict) -> list[tuple]:
 
 def _own_geom(h: Footprint, spec: str):
     if ":" in spec:
-        n = spec.split(":", 1)[1]
-        return next(p.polygon() for p in h.pads if p.number == n)
+        return part_geom(h, spec.split(":", 1)[1])
     return h.body(0)
 
 
