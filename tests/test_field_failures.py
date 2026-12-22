@@ -1789,3 +1789,50 @@ def test_f56_a_supply_filter_resistor_goes_at_the_pin_it_feeds():
     hs = done.by_ref()
     feed, pin = hs["R2"].pads[1], hs["U1"].pads[4]
     assert math.dist((feed.x, feed.y), (pin.x, pin.y)) <= 1.5 and verify(done).summary()["overlaps"] == 0
+
+
+def _f57_board():
+    """U1 at (20, 20) with VDD on its left, at x = 17.6; Y1, a crystal that does not move, 1.6 mm in front of that pin,
+    a little below; C1 (100 nF 0402, VDD) in the pile."""
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin("1", "VDD", 17.6, 20.0, "power_in", 0.8, 0.2), _pin("2", "GND", 22.4, 20.0, "power_in", 0.8, 0.2),
+                    _pin("3", "IO", 22.4, 20.4, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    y1 = Footprint("Y1", "32 MHz", "", 15.0, 21.6, 0.0, "F",
+                   [_pin("1", "XA", 14.4, 21.6, "passive", 0.6, 0.6), _pin("2", "XB", 15.6, 21.6, "passive", 0.6, 0.6)],
+                   box(13.8, 21.0, 16.2, 22.2))
+    c1 = _small("C1", "100n", ("VDD", "GND"), 0.48, (0.56, 0.62), (0.91, 0.46), (30, 30, 0))
+    return Board("x", "", [u1, y1, c1], box(0, 0, 40, 40))
+
+
+@pytest.mark.parametrize("a, b", [("C1", "Y1"), ("Y1", "C?"), (["Y1:2"], ["*"])])
+def test_f57_a_separate_counts_while_placing(a, b):
+    """F57 (a private board: a 10 nF 0.75 mm from the 32 MHz crystal of a radio SoC, the rule at least 0.8, and the
+    inductor of its DC/DC at 1.4 with a minimum of 2). `measure` reported a broken "separate", but the placer did not
+    look at it: it met one by chance. Now it weighs like a "near" (100 per mm), for the parts on either side of it."""
+    from kicad_placement.place import place
+    rules = {"movable": ["C1"], "anchors": ["Y1"], "constraints": [{"type": "separate", "a": a, "b": b, "min": 1.5}]}
+    free, _, _ = place(_f57_board(), {"movable": ["C1"], "anchors": ["Y1"]})
+    assert verify(free, rules).constraints[0]["measured"] < 1.3                            # as it was
+    done, placed, no_room = place(_f57_board(), rules)
+    rep = verify(done, rules)
+    assert no_room == [] and rep.constraints[0]["measured"] >= 1.5 - 1e-3
+    assert rep.summary()["constraints_broken"] == 0 and rep.summary()["overlaps"] == 0
+    assert rep.decoupling[0]["pin_route"] < 2.0                                              # still at its pin
+    impossible = {**rules, "constraints": [{"type": "separate", "a": "C1", "b": "U1", "min": 9.0}]}
+    _, placed, _ = place(_f57_board(), impossible)
+    assert "mm from U1 (min 9, not met)" in placed[0].reason                               # what it breaks, it says
+
+
+def test_f57_orient_does_not_turn_a_pad_towards_what_a_separate_names():
+    """F57, like F45 for a "near": the orientation pass does not bring a pad closer than a "separate" allows. C1 has its
+    GND pad towards the pin; turned, VDD goes to the pin and GND from 2.8 to 1.84 mm of the crystal."""
+    from kicad_placement.orient import orient
+    b = _f57_board()
+    b.footprints[:] = [h.move_to(16.0, 20.0, 0.0) if h.ref == "C1" else h.move_to(12.5, 20.0, 0.0) if h.ref == "Y1" else h
+                       for h in b.footprints]
+    rules = {"constraints": [{"type": "separate", "a": "C1:2", "b": "Y1", "min": 2.5}]}
+    turned, changes = orient(b, {}, only={"C1"})
+    assert [(c.ref, c.angle_after) for c in changes] == [("C1", 180)]
+    assert verify(turned, rules).constraints[0]["measured"] < 2.0
+    kept, _ = orient(b, rules, only={"C1"})
+    assert verify(kept, rules).constraints[0]["measured"] >= 2.5

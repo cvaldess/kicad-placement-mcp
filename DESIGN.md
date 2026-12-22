@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F56 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F57 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -373,29 +373,32 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    next to what a `near` names, of 0.1 mm, and on a private board a capacitor was left 2.19 mm from its pin (its
    rule: 2.1) with a valid site 0.1 mm away that kept it (now 2.098 mm). Only to meet one: shaving hundredths off a
    `near` it could not meet moved four parts 0.03–0.09 mm on two private boards, and took one into the tolerance of a barrier's
-   strip. The overlap test compares boxes, but the box of a part
-   turned 45° is twice its area, and its empty corners are just where the capacitors of its sides go: where either part
-   is turned off the 90° steps, the pairs whose boxes touch are measured with the real shapes. The same upright, where
-   either body does not fill its box: a round test point, a stepped courtyard (SOT-23, MSOP, QFN, CP_Elec), the pads of
-   a header on the other side. About a third of the bodies on the boards it is tested with are like that. A concave body
-   is cut in convex pieces (its constrained Delaunay triangles, merged while they stay convex: 4 or 5 for a SOT-23): its
-   convex hull covers its notches, and designers put parts there (a capacitor in the step of an MSOP-8, 0.34 mm deep;
-   resistors in that of an RJ45). Of the parts that fit in 48 boards of the author, the boxes threw 107 out of where
-   they had been put; the hulls, 47; the pieces, 25; and 18 with a margin on the boxes: overlapping by less than 1e-4 mm
-   is touching, as with the separating axes (courtyards that just touch, side by side, overlapped by 1e-14 mm in
-   floating point at some coordinates); and 6 when a through-hole part is measured, as in the exact check, by its body
-   on its own side and only by its pads on the other (it was measured by its whole body on both: connectors and
-   displays over parts on the back). The 6 left are contacts that only the exact check forgives (pads of the same net,
-   0.0009 mm²).
-   Against the edge, a barrier or a keepout area, a part turned off the 90° steps is measured with its box along its own
-   axes, and against an `outside` zone with its convex hull: with its box, it lost the site between an IC turned 45° and
-   a diagonal just beyond it (an antenna keepout, a chamfer). A `zone` is a rectangle, where the box is exact at any
-   angle. A tie in cost goes to the candidate generated first (a stable sort, on the cost rounded to 1e-9), so the
-   result is the same on every machine: before 0.1.0a7, ties fell in an order that depended on the CPU, as numpy sorts
-   with AVX-512 where there is one, and the same run scored 41.0, 41.5 or 41.8. Nor does the result depend on where, or
-   with what rotation, the parts lay before placing (F36). A part's pose is computed from its local coordinates rounded
-   to 1 nm, KiCad's unit, so it depends only on where it goes. The local routes use a global grid, whose cells do not
-   move with the extent of the board.
+   strip.
+   A `separate` counts the same (F57), for the parts on either side of it: 100 per mm it falls short, against what is
+   already placed, and it is looked for off the grid too. Before, only `measure` read it, and the placer met one by
+   chance: on a private board a 10 nF went 0.75 mm from a radio SoC's crystal (its rule: at least 0.8; now 0.87).
+   The overlap test compares boxes, but the box of a part turned 45° is twice its area, and its empty corners are just
+   where the capacitors of its sides go: where either part is turned off the 90° steps, the pairs whose boxes touch are
+   measured with the real shapes. The same upright, where either body does not fill its box: a round test point, a
+   stepped courtyard (SOT-23, MSOP, QFN, CP_Elec), the pads of a header on the other side. About a third of the bodies
+   on the boards it is tested with are like that. A concave body is cut in convex pieces (its constrained Delaunay
+   triangles, merged while they stay convex: 4 or 5 for a SOT-23): its convex hull covers its notches, and designers put
+   parts there (a capacitor in the step of an MSOP-8, 0.34 mm deep; resistors in that of an RJ45). Of the parts that fit
+   in 48 boards of the author, the boxes threw 107 out of where they had been put; the hulls, 47; the pieces, 25; and 18
+   with a margin on the boxes: overlapping by less than 1e-4 mm is touching, as with the separating axes (courtyards
+   that just touch, side by side, overlapped by 1e-14 mm in floating point at some coordinates); and 6 when a
+   through-hole part is measured, as in the exact check, by its body on its own side and only by its pads on the other
+   (it was measured by its whole body on both: connectors and displays over parts on the back). The 6 left are contacts
+   that only the exact check forgives (pads of the same net, 0.0009 mm²). Against the edge, a barrier or a keepout area,
+   a part turned off the 90° steps is measured with its box along its own axes, and against an `outside` zone with its
+   convex hull: with its box, it lost the site between an IC turned 45° and a diagonal just beyond it (an antenna
+   keepout, a chamfer). A `zone` is a rectangle, where the box is exact at any angle. A tie in cost goes to the
+   candidate generated first (a stable sort, on the cost rounded to 1e-9), so the result is the same on every machine:
+   before 0.1.0a7, ties fell in an order that depended on the CPU, as numpy sorts with AVX-512 where there is one, and
+   the same run scored 41.0, 41.5 or 41.8. Nor does the result depend on where, or with what rotation, the parts lay
+   before placing (F36). A part's pose is computed from its local coordinates rounded to 1 nm, KiCad's unit, so it
+   depends only on where it goes. The local routes use a global grid, whose cells do not move with the extent of the
+   board.
 5. **Improvement**: each part is lifted and placed again with all the others in place (fixes chains the greedy pass
    leaves wrong). Then an orientation pass, and blocked decoupling is measured again and re-placed (F21). Two
    capacitors of the same pin, one blocking the other with no other site, are placed again the other way round (F33).
@@ -414,7 +417,8 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    the sites below crossed the tracks of pins 6 and 7. In `conservative`, a part that complies where it is does not
    move for crossings alone (the designer's finished boards keep 0 to 22): its gain is counted without them.
    The orientation pass does not take a rotation that makes a `near` of the part worse (F45): with a pad in the rule,
-   it turned the capacitor's pad away from the inductor pad it had been placed at.
+   it turned the capacitor's pad away from the inductor pad it had been placed at. Nor one that brings a pad closer to
+   what a `separate` keeps it from, when it falls short of its minimum (F57).
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
    and says so. If that is more than 6 mm from the pin, it no longer decouples it: the capacitor first tries to share a
    pin of its kind that already has one, at a site where it is not blocked (F33). `no_room` always says why.
@@ -642,3 +646,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F54 | a capacitor with a `near` of 2.1 mm to its pin was left at 2.19 mm: the valid site that kept it was 0.1 mm away, off the placer's grids (0.25 mm, and 0.1 mm next to what the rule names) | if the site chosen misses a `near`, the valid sites round it within 0.25 mm, on a grid of 0.025 mm, where it meets one more are tried, the closest first, and taken if they cost no more |
 | F55 | the DC/DC of a radio SoC (DCC → inductor → DECD, an output pin of its own): the input capacitor, its ground bound to VSS beyond DCC, lay across the front of DCC and the inductor went 1.75 mm from it; the output capacitor, bound to the inductor, 2.1 mm from DECD | for an inductor back to a `power_out` pin of its IC, the input capacitor has no ground loop (it keeps F47's reservation), and the output one is bound to that pin |
 | F56 | a 2.2 Ω before the VBUS pin of a radio SoC, and its 4.7 µF, stayed 34 mm from the pin, by the PMIC at the other end of the line | a resistor above 0 Ω and up to 100 Ω that feeds the power pins of one IC and their capacitors is placed as a supply ferrite (F51) |
+| F57 | the placer did not read the `separate` rules, only `measure` did: a 10 nF 0.75 mm from a crystal (its rule: at least 0.8), and the inductor of a DC/DC met its 2 mm from it by chance | a `separate` costs 100 per mm it falls short, like a `near`, for the parts on either side of it, and `orient` does not turn a pad towards what it names |

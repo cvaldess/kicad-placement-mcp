@@ -10,7 +10,7 @@ For each part:
      shape too: `_filter`) and what steps on the exit of a pin of another net ("pin access"); cost = weighted distances;
   2) the best candidates are measured with local routing (the same "eyes" as the orientation) and the lowest cost wins;
   3) exact overlap check with polygons before taking it as placed.
-The rules rule: "zone" and "outside" (rectangles or courtyards), "near" (penalises) and "barrier" (isolated domains: see
+The rules rule: "zone" and "outside" (rectangles or courtyards), "near" and "separate" (they penalise) and "barrier" (isolated domains: see
 barriers.py; its pads cannot fall in the forbidden area). The vias and tracks already there are obstacles for the pads
 (copper.py). A THT part on the other side only gets in the way with its pads (`Footprint.occupancy`, like KiCad's DRC).
 At the end, an orientation pass over what was placed.
@@ -44,7 +44,8 @@ from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _coun
                      mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin,
                      rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
                      Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing, switch_pin, mark_switch,
-                     decoupling_rules, loop_return, filter_feed, is_bridge, own_nets)
+                     decoupling_rules, loop_return, filter_feed, is_bridge, own_nets, separations,
+                     separation)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -82,7 +83,8 @@ def _costs(board: Board, refs, assigned: dict, rules: dict, exempt: set) -> dict
         h = hs[ref]
         pin = tuple(assigned[ref].split(":", 1)) if ref in assigned else None
         raster.lift(h)
-        out[ref] = round(_score(board, nets, h, ob, pin, _constraints_of(ref, rules), raster, assigned), 2)
+        restr = _constraints_of(ref, rules) + separations(h, rules, board.footprints)
+        out[ref] = round(_score(board, nets, h, ob, pin, restr, raster, assigned), 2)
         raster.put(h)
     return out
 
@@ -151,7 +153,8 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
 
     def constraints(ref: str, h: Footprint, others: list[Footprint], still: bool = False) -> list[tuple]:
         bs = still_barriers if still else barriers
-        return _constraints_of(ref, rules) + _forbidden(bs, h, others) + with_vias + with_keepouts + tees.get(ref, [])
+        return (_constraints_of(ref, rules) + separations(h, rules, others) + _forbidden(bs, h, others) + with_vias
+                + with_keepouts + tees.get(ref, []))
 
     hot = _hot_loops(board, pend, assigned, rules)          # F47, F49
     # F52: an inductor between two switch pins goes outside its converter's capacitors: its input one does not leave it
@@ -1929,6 +1932,16 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
         dx = np.maximum.reduce([ox0 - (X + mx1), (X + mx0) - ox1, np.zeros(len(X))])
         dy = np.maximum.reduce([oy0 - (Y + my1), (Y + my0) - oy1, np.zeros(len(X))])
         cost += CONSTRAINT_PENALTY * np.maximum(0.0, np.hypot(dx, dy) - r[3])
+    for r in restr:                                          # separate = cost (F57; the boxes of its pads: approximate)
+        if r[0] != "separate":
+            continue
+        short = np.zeros(len(X))
+        shapely.prepare(r[2])
+        for x0, y0, x1, y1 in (p.polygon().bounds for p in hr.pads if p.copper and p.number in r[1]):
+            shapes = shapely.box(X + x0, Y + y0, X + x1, Y + y1)
+            i = np.flatnonzero(shapely.dwithin(r[2], shapes, r[3]))
+            short[i] = np.maximum(short[i], r[3] - shapely.distance(shapes[i], r[2]))
+        cost += CONSTRAINT_PENALTY * short
     ip = np.zeros(len(X), dtype=int)
     for p in hr.pads:
         px, py = X + p.x, Y + p.y
@@ -2254,6 +2267,8 @@ def _exact_constraint_penalty(board: Board, c: Footprint, restr) -> float:
             other = _other_geom(board, r[2])
             if other is not None:
                 pen += CONSTRAINT_PENALTY * max(0.0, _own_geom(c, r[1]).distance(other) - r[3])
+        elif r[0] == "separate":                             # F57
+            pen += CONSTRAINT_PENALTY * max(0.0, r[3] - separation(c, r))
     return pen
 
 
@@ -2313,13 +2328,18 @@ def _on_copper(c: Footprint, restr) -> bool:
 
 
 def _near_misses(board: Board, c: Footprint, restr) -> tuple[int, float]:
-    """How many "near" constraints `c` breaks, and their penalty (`_exact_constraint_penalty`, rounded to 1e-3)."""
+    """How many "near" and "separate" constraints `c` breaks, and their penalty (`_exact_constraint_penalty`, rounded
+    to 1e-3)."""
     n, pen = 0, 0.0
     for r in restr:
         if r[0] == "near" and (other := _other_geom(board, r[2])) is not None:
             d = _own_geom(c, r[1]).distance(other) - r[3]
-            n += d > 0
-            pen += CONSTRAINT_PENALTY * max(0.0, d)
+        elif r[0] == "separate":
+            d = r[3] - separation(c, r)
+        else:
+            continue
+        n += d > 0
+        pen += CONSTRAINT_PENALTY * max(0.0, d)
     return n, round(pen, 3)
 
 
@@ -2400,13 +2420,19 @@ def _near_note(board: Board, c: Footprint, rules: dict) -> str:
         if r[0] == "near" and (other := _other_geom(board, r[2])) is not None:
             d = _own_geom(c, r[1]).distance(other)
             out.append(f"near: {d:.2f} mm from {r[2]} (max {r[3]:g}{', not met' if d > r[3] + 1e-3 else ''})")
+    for r in separations(c, rules, board.footprints):        # F57: only what it breaks ("*" would name everything)
+        if (d := separation(c, r)) < r[3] - 1e-3:
+            out.append(f"separate: {d:.2f} mm from {r[4]} (min {r[3]:g}, not met)")
     return "; ".join(out)
 
 
 def _near_failure(board: Board, c: Footprint, restr) -> str | None:
+    """The first "near" (or "separate", F57) that `c` breaks, measured; None if it meets them all."""
     for r in restr:
         if r[0] == "near" and (other := _other_geom(board, r[2])) is not None:
             d = _own_geom(c, r[1]).distance(other)
             if d > r[3]:
                 return f"{d:.2f} mm from {r[2]} (max {r[3]:g})"
+        elif r[0] == "separate" and (d := separation(c, r)) < r[3]:
+            return f"{d:.2f} mm from {r[4]} (min {r[3]:g})"
     return None

@@ -1506,6 +1506,42 @@ def _copper(board: Board, specs, exclude: set[str] = frozenset()):
     return unary_union(g)
 
 
+def _named_pads(h: Footprint, specs, exclude: set[str] = frozenset()) -> list[Pad]:
+    """Copper pads of `h` that a list of "REF", "REF:PAD" or patterns names (as `_copper`)."""
+    out = []
+    for sp in [specs] if isinstance(specs, str) else specs:
+        r, _, n = sp.partition(":")
+        if n and r == h.ref:
+            out += [p for p in h.pads if p.copper and p.number == n and p not in out]
+        elif not n and h.ref not in exclude and fnmatch.fnmatchcase(h.ref, sp):
+            out += [p for p in h.pads if p.copper and p not in out]
+    return out
+
+
+def separations(h: Footprint, rules: dict | None, others: list[Footprint]) -> list[tuple]:
+    """F57: the "separate" constraints that affect `h`, on either side of them, against the parts of `others` (the ones
+    placed so far): ("separate", numbers of its pads, copper to keep away from, min, whom). Same reading as `_constraint`."""
+    out = []
+    for r in (rules or {}).get("constraints", []):
+        if r["type"] != "separate":
+            continue
+        own = {sp.split(":")[0] for sp in ([r["a"]] if isinstance(r["a"], str) else r["a"])}
+        for mine, my_ex, theirs, their_ex in ((r["a"], frozenset(), r["b"], own), (r["b"], own, r["a"], frozenset())):
+            pads = _named_pads(h, mine, my_ex)
+            if not pads:
+                continue
+            g = [p.polygon() for o in others if o.ref != h.ref for p in _named_pads(o, theirs, their_ex)]
+            if g:
+                whom = theirs if isinstance(theirs, str) else ", ".join(theirs)
+                out.append(("separate", frozenset(p.number for p in pads), unary_union(g), r["min"], whom))
+    return out
+
+
+def separation(h: Footprint, r: tuple) -> float:
+    """mm from the copper of `h` that the constraint `r` of `separations` names to what it must keep away from."""
+    return min(p.polygon().distance(r[2]) for p in h.pads if p.copper and p.number in r[1])
+
+
 def outside_zone(board: Board, r: dict):
     """Geometry of an "outside" constraint: `rect` or the courtyard of `footprint`, grown by `margin` mm."""
     if "footprint" in r:

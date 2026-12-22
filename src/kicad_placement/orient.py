@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 
 from .model import Footprint, Pad, Board, frame, is_ground
 from .local_routing import MARGIN, Raster, Window, gap, length, blocks
-from .verify import (_constraint, EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
+from .verify import (_constraint, separations, separation, EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
                      mark_not_decoupling, mark_switch, decoupling_rules, loop_return,
                      is_connector, is_source, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
                      decoupling_net, rf_choke, rf_series_ends, tee_line, tee_margin, switch_pin, filter_feed)
@@ -177,6 +177,8 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
             off = off or (tee is not None and tee_margin(h, tee[1], tee[0]) < 0.0)
             best, cm, dm = h, (math.inf if off else c0), d0
             excess = sum(_constraint(current, r)["excess"] for r in nears.get(ref, ()))
+            seps = separations(h, rules, current.footprints)          # F57: nor closer to what a "separate" names
+            short = sum(max(0.0, r[3] - separation(h, r)) for r in seps)
             for g in rotations(current, h, nets, [o.ic for o in objs if o.ic is not None], own=h.angle):
                 if abs(((g - h.angle) + 180) % 360 - 180) < 0.1:
                     continue
@@ -186,6 +188,8 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
                 if not _fits(cand, h, neighbours, current) or (vias and vias.intrusion(cand) > vias.intrusion(h) + AREA_MIN):
                     continue
                 if any(a.inside(cand) is not None and a.inside(h) is None for a in keepouts):
+                    continue
+                if seps and sum(max(0.0, r[3] - separation(cand, r)) for r in seps) > short + 1e-9:
                     continue
                 if ref in nears:   # F45: nor take a pad of a "near" away (C405:1 of a private board, from L401:2)
                     trial = replace(current, footprints=[cand if f.ref == ref else f for f in current.footprints])
