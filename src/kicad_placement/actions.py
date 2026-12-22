@@ -107,14 +107,14 @@ def orient(board_path, rules: dict | None = None, only: set[str] | None = None,
     return res, after
 
 
-def apply(board_path, proposal_path, socket: str | None = None, force: bool = False,
-          save_as: str | None = None, json_path=None):
+def apply(board_path, proposal_path, socket: str | None = None, force_routed: bool = False,
+          force_mismatched: bool = False, save_as: str | None = None, json_path=None):
     """Takes the proposal (JSON from `place` or `orient`) to the board open in KiCad, in one commit."""
     from .apply import apply as _apply, connect, read_moves
     moves = read_moves(json.loads(Path(proposal_path).read_text(encoding="utf-8")))
     board = read_board(board_path)
     kboard = connect(socket).get_board()
-    rep = _apply(board, moves, kboard, force=force)
+    rep = _apply(board, moves, kboard, force_routed=force_routed, force_mismatched=force_mismatched)
     if save_as and rep.commit:
         kboard.save_as(save_as, overwrite=True, include_project=False)
     _write(rep.to_dict(), json_path)

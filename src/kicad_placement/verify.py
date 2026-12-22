@@ -117,7 +117,7 @@ def routed_warning(board: Board) -> list[str]:
         return []
     loose = sum(v.loose for v in board.vias)
     return [f"routed board: {len(board.tracks)} track pieces and {len(board.vias)} vias ({loose} loose): moving a part "
-            "leaves its tracks unconnected (apply refuses unless forced); the placer puts no pads on vias or on "
+            "leaves its tracks unconnected (apply refuses unless told to); the placer puts no pads on vias or on "
             "tracks of other nets"]
 
 

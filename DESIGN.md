@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F61 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F63 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -549,10 +549,12 @@ did not know.
 1. **Before**: the open board must match the measured file footprint by footprint (1 µm, 0.01°); otherwise nothing is
    applied. Parts that get a new position do not count (a proposal can be applied on top of another); parts only
    rotated do, and so do parts the proposal leaves where they are (F31: conservative mode lists them too, and a part
-   moved by hand in KiCad went back to its place in the file without a word).
+   moved by hand in KiCad went back to its place in the file without a word). `force_mismatched` applies anyway; the
+   parts moved by hand that go back are then listed (`moved_back`).
 2. Locked parts, repeated or missing references: not touched, reported (`locked_refs`, `not_found`, `duplicated`);
    locking a part is the user's decision, so it does not make `ok` false.
-3. Parts with connected tracks: refused unless forced (`routed`).
+3. Parts with connected tracks: refused (`routed`), unless `force_routed`. The two are accepted separately (F63): on a
+   routed board this one is always needed, and it must not hide that the board has changed.
 4. **After**: the pads of the moved parts are read back and compared with the model (1 µm); each footprint keeps its
    graphics, pads and 3D models (F17, F27).
 
@@ -717,3 +719,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F59 | the output capacitor of a radio SoC's DC/DC, with every rule met, left 0.65 mm for three tracks (switch node, output and supply), where one fits: each had a route measured alone, and the way with the pass free cost the same | `measure` tells the tracks that do not fit in the pass they go through (`passes.py`); the group search of F58 adds their detour, searches again with the pass wide enough, and also starts where a pass is too narrow with no rule broken |
 | F60 | on the placer's grid of copper, lifting a part freed a cell or two (0.05-0.1 mm) beyond its copper, and only what touched the copper itself was painted again: its neighbours lost that edge, more of them the longer the run, and a track could go through where it does not fit | everything that touches the cells freed is painted again; a part lifted and put back leaves the grid as it was |
 | F61 | a decoupling capacitor met its `near` (2 mm, straight) from behind an inductor, with 6 mm of track to its pin or none, since six series resistors held the front of the row; no rule was broken, so the group search did not start | a `near` met with a track that has no route or goes round by more than 1.5 mm starts the group search too, with up to 8 parts if 5 are not enough; the detour counts in the quick cost, and a way that frees a track may cost a little more |
+| F63 | one `--force` for two refusals: on a routed board it is always needed because of the tracks, and it also accepted a part moved by hand, which went back to where the file has it; the report did not tell it from the parts the proposal moves (issue #1) | `force_routed` and `force_mismatched`, each refusal names its own; `moved_back` lists the parts that went back |

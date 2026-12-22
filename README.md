@@ -190,11 +190,16 @@ If the board uses a sheet more than once (a channel drawn once and repeated), `p
 of the first one, moved like its connectors and ICs, wherever it fits (*"as C40, its twin in the first copy of the
 sheet"*).
 
-Before applying, `apply` checks that the board open in KiCad matches the file that was measured, part by part.
-Afterwards it reads the pads back and checks that every footprint is unchanged except for its position. If anything
-differs, it says so and reports `ok: false`. It refuses to move parts with tracks connected, unless you force it,
-because the routing would be left behind. Parts locked in KiCad are not touched: `apply` lists them and still
-reports `ok`, because locking them was your decision.
+Before applying, `apply` checks two things, and applies nothing if one of them fails:
+
+- The board open in KiCad matches the file that was measured, part by part. `--force-mismatched` applies anyway. Then a
+  part you moved by hand, and that the proposal leaves or only rotates, goes back to where the file has it; `apply`
+  lists those parts.
+- No part to be moved has tracks connected, because the routing would be left behind. `--force-routed` applies anyway.
+
+Accepting one does not accept the other. Afterwards `apply` reads the pads back and checks that every footprint is
+unchanged except for its position. If anything differs, it says so and reports `ok: false`. Parts locked in KiCad are
+not touched: `apply` lists them and still reports `ok`, because locking them was your decision.
 
 ### Command line
 
@@ -299,10 +304,10 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F61 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F63 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 177 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 181 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
 - 33 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
