@@ -251,10 +251,11 @@ def length(v: Window, blocked: np.ndarray, a: BaseGeometry, b: BaseGeometry, lim
     return None
 
 
-def path(v: Window, blocked: np.ndarray, a: BaseGeometry, b: BaseGeometry,
+def path(v: Window, blocked: np.ndarray, a: BaseGeometry, b: BaseGeometry | np.ndarray,
          limit: float = 30.0) -> tuple[float, list[tuple[float, float]]] | None:
-    """Like `length`, with the way it goes: (mm, its points on the board, from `b` to `a`)."""
-    ini, end = _bits(v.mask(a)), _bits(v.mask(b))
+    """Like `length`, with the way it goes: (mm, its points on the board, from `b` to `a`). `b` may be the cells to get
+    to, any of them."""
+    ini, end = _bits(v.mask(a)), _bits(b if isinstance(b, np.ndarray) else v.mask(b))
     if not ini or not end:
         return None
     if ini & end:

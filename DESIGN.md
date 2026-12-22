@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F64 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F65 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -159,6 +159,14 @@ usually goes wrong: the orientation of the passives and the decoupling.
   of them, up to twice. Each is told with the way it would have alone (none, if not even so) and the tracks laid there.
   It is not a router for the board, but what it lays keeps the rules: the 1139 short tracks that run whole on F.Cu in
   eight boards already routed are all laid, but for two that go round by 8 and 9 mm on the board too.
+- The pads that are shut in (F65, in `left_out`; `pads_shut_in` counts them, not in the score). A short track that does
+  not fit on F.Cu needs a via at each end, and a via needs room too. A pad with room for neither cannot be routed with
+  the parts where they are. For each track left out, `joint.py` looks for a place for the via of each end: up to 3 mm
+  of track from the pad, clear of the pads on both sides of the board, of the keepouts for vias and of the tracks laid.
+  Those may go another way to make room, but none is left out for it. The via is one of 0.45 mm, the smallest that any
+  fab makes at no extra cost, or the size in the board's setup if that is smaller. Through-hole pads need none. On 28
+  boards already routed it finds no pad shut in. On copies of a private board with parts moved at random it found 79,
+  and trying every place for the via, one by one, found room for only two of them.
 - The series parts of a differential pair that are not side by side (F64, `pairs`; `pairs_apart` counts them, not in
   the score): a resistor, a capacitor or a ferrite on each line, of the same value, footprint and side. The pairs are
   known by the names of their nets, as in KiCad (`_P` and `_N`, `+` and `-`), and by DP with DM. The nets on the other
@@ -512,6 +520,24 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    fewer now (7 to 4 on one, where the overlaps went from 5 to 3 too). The board it was found on gets no better: of
    474 ways of placing those parts tried apart, all the tracks fit in 31, and the search does not come upon them; one
    that does was chosen by hand.
+   **Pins with no way out** (F65): a track left out can take a via, but only if the via fits. On a private board, with
+   its placement already finished, the supply pin of a radio had its inductor's track on one side and a capacitor on the
+   other. Its own track did not fit, and there was no room for a via: that pin could not be routed. Moving the capacitor
+   0.05 mm was enough. Now the last search, the one for the tracks left out, starts with the pads shut in, and counts
+   each as five tracks more. The rules still come first: a way that meets one may shut a pin in, and this search, that
+   breaks none, frees it afterwards. It starts with the least change: one or two of the parts next to the pin, moved
+   aside by 0.05 to 0.3 mm. If that is not enough, the whole group is placed again, and then each of its parts alone.
+   While the parts go in one by one, the pins of those still to come must also keep a way out. Without that, the last
+   part found its pin shut in by the others.
+   The parts of a converter stay for a track that can take a via. This one cannot, so as a last resort they move too,
+   but neither the switch node nor a loop may grow by more than 0.25 mm. Without that limit it freed more pins, and it
+   took an input capacitor from 0.55 to 1.96 mm of the converter's ground: two tests of earlier failures caught it.
+   On 60 random boards (a chip with a converter, its inductor and three capacitors on neighbouring pins 0.4 or 0.5 mm
+   apart), the pads shut in went from 58, on 41 boards, to 17, on 16. The tracks left out went from 61 to 35. No board
+   has more of either, nor more rules broken, but five have one or two crossings more, and two have a pass too narrow
+   (F59). It takes 19 s per board instead of 6. Of the nine boards used to check each change, eight came out identical,
+   part by part. On the other one, the most crowded, the three pads that were shut in now have a way out. Only two parts
+   moved for it, no rule was broken and one capacitor is no longer blocked, but one more pass is too narrow.
    **Differential pairs** (F64, `pairs.py`): the two series parts of a pair (see Metrics) are placed as one rigid part of
    four pads, and taken apart at the end. They go in parallel, the same way round, courtyard against courtyard (rounded
    up to 0.1 mm), and each site is tried with the P line on one side and on the other: the crossings leaving the IC (F44)
@@ -703,6 +729,9 @@ times including reading the board.)
   crowded group that a slower router laid whole, it left one out. The parts at the ends of such a track may be all fixed,
   or their rules may leave them no other place: then the track stays told, and it is for the designer to choose which one
   takes the via.
+- The room for a via (F65) is looked for only at the ends of the short tracks that do not fit, not at every pad of the
+  board: a pin whose net goes far away may be shut in without a word. The placer does not free them all, even where
+  there is a way.
 - Differential pairs (F64) are known by the names of their nets only: two lines called A and B are not seen. It places
   their series parts, two by two. It does not match lengths, nor keep the pair's gap or impedance, and other parts on
   the lines (ESD diodes, terminations) are placed as before.
@@ -790,3 +819,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F62 | seven parts in front of a radio, every rule met and every track but one with a route of its own: laid together, three of them did not fit. And the wavefront of the local routing gave up after one step that reached nothing new, as every other one is along a pass one cell wide at 45°: "no route" where there was one | `measure` tells the short tracks that do not fit on F.Cu with the others (`joint.py`, `tracks_left_out`); the group search counts them, and also starts from each; the wavefront gives up after two such steps |
 | F63 | one `--force` for two refusals: on a routed board it is always needed because of the tracks, and it also accepted a part moved by hand, which went back to where the file has it; the report did not tell it from the parts the proposal moves (issue #1) | `force_routed` and `force_mismatched`, each refusal names its own; `moved_back` lists the parts that went back |
 | F64 | the series resistors of a differential pair, placed one at a time, ended up apart and not level: 3.3 mm on the board of the report, 5.9 mm with another pair between them and 51 mm on private boards (issue #2) | the two are placed as one part, side by side, in the order of the IC's pins (`pairs.py`); `measure` tells the pairs that are not (`pairs_apart`) |
+| F65 | the supply pin of a radio, between its inductor's track and a capacitor: its own track did not fit on the front, and there was no room for a via either, so with the placement finished it could not be routed; the tool said only that the track needed a via | `measure` looks for a place for the via of each track left out, and tells the pads that have none (`pads_shut_in`); the placer frees them, first by moving a part or two next to the pin aside by up to 0.3 mm, then by placing the group again |

@@ -2425,3 +2425,156 @@ def test_f64_the_filters_of_the_thermocouples_of_by1515():
     assert [(x.a, x.b) for x in find(board)] == [("R17", "R18"), ("R19", "R20")] and verify(board).pairs == []
     done, _, _ = place(board, actions.read_rules(RULES_BY), {"R17", "R18", "R19", "R20"})
     assert verify(done).pairs == [] and _f64_apart(done, "R17", "R18")[0] == _f64_apart(done, "R19", "R20")[0] == 0.0
+
+
+# ------------------------------------------------------------------ F65
+
+def _f65_board(c8=(24.1, 20.2, 0), l1=(24.6, 21.4, 0), **others):
+    """U1 at (20, 20), a chip with a converter; on its right, pitch 0.4, 21 VG, 22 SW, 23 VC and 24 VB between pins with
+    nothing on them; L1 from SW to VC, and the capacitors C4 (VG), C5 (VC, at L1) and C8 (VB) in front of them."""
+    right = [("N19", "no_connect"), ("N20", "no_connect"), ("VG", "power_in"), ("SW", "power_out"), ("VC", "power_in"),
+             ("VB", "power_out"), ("N25", "no_connect"), ("N26", "no_connect")]
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(str(19 + i), net, 22.44, 22.6 - 0.4 * i, kind, 0.82, 0.2) for i, (net, kind) in enumerate(right)]
+                   + [_pin("1", "GND", 17.56, 20.0, "power_in", 0.82, 0.2),
+                      _pin("2", "IO", 17.56, 20.4, "bidirectional", 0.82, 0.2),
+                      _pin("41", "GND", 20, 20, "power_in", 3.5, 3.5)], box(17.05, 17.05, 22.95, 22.95))
+
+    def cap(ref, net, at):
+        return _small(ref, "1uF", (net, "GND"), 0.48, (0.56, 0.62), (0.91, 0.46), at)
+    return Board("x", "", [u1, _small("L1", "2.2uH", ("SW", "VC"), 0.785, (0.87, 0.95), (1.42, 0.73), l1),
+                           cap("C8", "VB", c8), cap("C5", "VC", (25.5, 19.7, 90)), cap("C4", "VG", (23.45, 23.1, 270))],
+                 box(0, 0, 40, 40), **{"clearances": {"Default": 0.15}, "via": 0.6, "min_via": 0.45} | others)
+
+
+F65_RULES = {"constraints": [{"type": "near", "a": "C8:1", "b": "U1:24", "max": 1.0},
+                             {"type": "near", "a": "C5:1", "b": "L1:2", "max": 0.5},
+                             {"type": "near", "a": "C4:1", "b": "U1:21", "max": 1.0},
+                             {"type": "near", "a": "L1:1", "b": "U1:22", "max": 1.0}]}
+
+
+def test_f65_a_pin_with_no_room_for_its_track_nor_for_a_via():
+    """F65 (a private board: the supply pin of a radio, between those of its inductor and of another capacitor; its track
+    did not fit on the front, and by hand it was seen that a via did not either: the board had no solution)."""
+    rep = verify(_f65_board())
+    s = rep.summary()
+    assert (s["tracks_left_out"], s["pads_shut_in"]) == (1, 1)
+    assert (s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"], s["tight_passes"]) == (0,) * 4     # nothing else saw it
+    out, = rep.left_out
+    assert out["track"] == "U1:23 → L1:2" and out["vias"]["U1:23"] is None and out["vias"]["L1:2"] is not None
+    assert out["shut"] == {"U1:23": ["U1:24 → C8:1"]}
+    assert [x for x in actions.problems(rep) if "shut in" in x] == [
+        "U1:23 shut in: no room for a via, and its track to L1:2 does not fit on the front with U1:22 → L1:1 and "
+        "U1:21 → C4:1 there"]
+    assert verify(_f65_board(c8=(24.1, 20.15, 0))).left_out == []                  # 0.05 mm are enough
+
+
+def test_f65_the_vias_keep_every_clearance():
+    """F65: where it says that a via fits, it does: as far as it must be from the pads, on either side, and from the
+    tracks laid, and out of the pads of its own net."""
+    from kicad_placement.joint import CUT, NECK, REACH, VIA, lay, links
+    tied = [(("C1", "1"), ("U1", "1")), (("C4", "1"), ("U1", "4"))]
+    behind = Footprint("C9", "1u", "", 18.2, 19.9, 0.0, "B",
+                       [Pad("1", "Z", 18.2, 19.9, 0.5, 0.5, 0.0, "rect", "smd", ("B.Cu",))], box(17.9, 19.6, 18.5, 20.2))
+    free, taken = _f62_board(F62_BEFORE), _f62_board(F62_BEFORE)
+    taken.footprints.append(behind)                            # on the back, where the first via would go
+    places = []
+    for board in (free, taken):
+        todo = lay(board, links(board, {}, tied), vias=True)
+        out, = [q for q in todo if q.mm is None]
+        assert set(out.vias) == {"U1:3", "R3:1"} and out.shut == {}
+        lines = [(q.net, LineString(q.line)) for q in todo if q.mm is not None]
+        assert len(lines) == 7
+        for (h, p), at in zip((out.a, out.b), out.vias.values()):
+            at = Point(at)
+            assert p.polygon().distance(at) <= REACH
+            assert all(at.distance(x.polygon()) >= VIA / 2 + (0.2 if x.net != out.net else 0.0) - CUT
+                       for f in board.footprints for x in f.pads)
+            assert all(at.distance(g) >= VIA / 2 + 0.2 + NECK / 2 - 2 * CUT for net, g in lines if net != out.net)
+        places.append(out.vias["U1:3"])
+    assert Point(places[0]).distance(behind.pads[0].polygon()) < VIA / 2 + 0.2 <= \
+        Point(places[1]).distance(behind.pads[0].polygon()) + CUT
+
+
+def test_f65_what_forbids_a_via_and_what_needs_none():
+    """F65: a keepout for vias shuts the pin in, one for parts does not; a through-hole pad needs no via, and a part still
+    off the board is not shut in by anything."""
+    def out(board):
+        x, = [x for x in verify(board, F62_RULES).left_out if x["track"] == "U1:3 → R3:1"]
+        return x
+    for forbids, shut in (("vias",), {"U1:3": [], "R3:1": []}), (("footprints",), {}):
+        board = _f62_board(F62_BEFORE)
+        board.keepouts = [_keepout((0, 0, 40, 40), forbids=forbids)]
+        assert out(board)["shut"] == shut
+    board = _f62_board(F62_BEFORE)
+    board.keepouts = [_keepout((0, 0, 40, 40), forbids=("vias",))]
+    r3 = board.by_ref()["R3"]
+    r3.pads[0] = replace(r3.pads[0], kind="thru_hole", layers=("*.Cu",))
+    assert out(board)["vias"] == {"U1:3": None}
+    board = _f62_board(F62_BEFORE)
+    board.outline = box(14, 0, 40, 40)                         # R3 is at x = 12.25
+    assert "R3:1" not in out(board)["vias"]
+
+
+def test_f65_the_via_is_that_of_the_project(tmp_path):
+    """F65: the diameter in the .kicad_pro, that of the Default class and the least allowed; the smaller of that and
+    0.45 mm, that any fab makes, is what has to fit."""
+    import json
+    from kicad_placement.joint import CUT
+    from kicad_placement.kicad_pcb import _sizes
+    pro = tmp_path / "x.kicad_pro"
+    assert _sizes(pro) == ((0.2, 0.0), (0.6, 0.0))                          # without it, KiCad's
+    pro.write_text(json.dumps({"net_settings": {"classes": [{"name": "Fat", "via_diameter": 1.0},
+                                                            {"name": "Default", "track_width": 0.15, "via_diameter": 0.5}]},
+                               "board": {"design_settings": {"rules": {"min_via_diameter": 0.4}}}}), encoding="utf-8")
+    assert _sizes(pro) == ((0.15, 0.0), (0.5, 0.4))
+    gaps = []
+    for least, mm in (0.0, 0.45), (0.45, 0.45), (1.2, 1.2):
+        board = replace(_f62_board(F62_BEFORE), min_via=least)
+        out, = verify(board, F62_RULES).left_out
+        gaps.append(min(Point(out["vias"]["U1:3"]).distance(p.polygon()) for h in board.footprints for p in h.pads
+                        if p.net != "S3"))
+        assert gaps[-1] >= mm / 2 + 0.2 - CUT
+    assert gaps[0] == gaps[1] < 1.2 / 2 + 0.2 - CUT
+
+
+def test_f65_the_placer_leaves_a_way_out_of_each_pin(monkeypatch):
+    """F65: C8 and L1, each as near its pin as it could, shut in the one between them. L1 alone was too near, and it did
+    not move: a track that can take a via is no reason to move a converter's inductor (F62), but this one cannot. It
+    gives way as little as it can: free to move, on a private board it went from 0.67 to 2.26 mm of its pin."""
+    from kicad_placement import joint, together
+    from kicad_placement.place import place
+    movable = {"C8", "L1"}
+    with monkeypatch.context() as m:                           # as it was: a track left out, and nothing about its via
+        m.setattr(together, "lay", lambda *a, vias=False, **k: joint.lay(*a, **k))
+        before, _, _ = place(_f65_board(), F65_RULES, movable)
+    was = verify(before, F65_RULES).summary()
+    assert was["pads_shut_in"] == 1
+    done, placed, no_room = place(_f65_board(), F65_RULES, movable)
+    s = verify(done, F65_RULES).summary()
+    assert no_room == [] and (s["tracks_left_out"], s["pads_shut_in"]) == (0, 0)
+    assert (s["constraints_broken"], s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"], s["tight_passes"]) == (0,) * 5
+    assert was["switch_node_mm"] < s["switch_node_mm"] <= was["switch_node_mm"] + together.GIVE
+    assert all("U1:23–L1:2 did not fit with the tracks beside it, nor a via at U1:23" in c.reason for c in placed)
+
+
+def test_f65_a_pad_whose_part_is_still_to_come():
+    """F65: while the parts are placed one by one, the pins of those to come need a way out too; without looking at them,
+    every combination kept had one shut in before its part came."""
+    from kicad_placement.joint import Link, lay, links
+    def shut(board):
+        less = replace(board, footprints=[h for h in board.footprints if h.ref != "C5"])
+        u1 = less.by_ref()["U1"]
+        pin = Link("VC", (u1, next(p for p in u1.pads if p.number == "23")), None)
+        todo = lay(less, [q for q in links(less, {"C8": "U1:24", "C4": "U1:21"}) if q.net != "VC"] + [pin], vias=True)
+        assert pin.name == "U1:23" and pin.mm is None and all(q.mm is not None for q in todo if q is not pin)
+        return set(pin.shut)
+    assert shut(_f65_board()) == {"U1:23"} and shut(_f65_board(c8=(24.1, 19.8, 0))) == set()
+
+
+@missing_by
+@missing_ina
+def test_f65_no_pin_is_shut_in_on_the_public_boards():
+    """F65: both are routed, so every pad has a way out (41 boards were measured, 28 of them routed: none on those)."""
+    for path in (BY, INA):
+        assert verify(read_board(path)).summary()["pads_shut_in"] == 0

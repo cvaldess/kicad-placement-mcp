@@ -10,6 +10,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely import affinity
 
 TRACK = 0.2                # mm: width of KiCad's Default net class (when there is no .kicad_pro)
+VIA = 0.6                  # mm: diameter of its vias
 DEFAULT_CLEARANCE = 0.2    # mm: clearance of KiCad's Default net class (when there is no .kicad_pro)
 POWER_PATTERNS = ("+", "-", "VCC", "VDD", "VBUS", "VIN", "VOUT", "V3V3", "3V3", "5V", "12V", "VBAT", "VREF")
 
@@ -288,6 +289,8 @@ class Board:
     clearances: dict[str, float] = field(default_factory=dict)     # net class → clearance (mm), from the .kicad_pro
     track: float = TRACK                                            # width of the Default net class (mm), from the .kicad_pro
     min_track: float = 0.0                                          # the board's narrowest track (mm), from the .kicad_pro
+    via: float = VIA                                                # via diameter of the Default net class (mm), from the .kicad_pro
+    min_via: float = 0.0                                            # the board's smallest via (mm), from the .kicad_pro
     routing_marked: bool = False                                    # Track.owners and Via.owners already computed
 
     def clearance(self, net: str) -> float:

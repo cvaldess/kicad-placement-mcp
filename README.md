@@ -14,7 +14,8 @@ decouples which pin, or which parts must stay together or apart. These are the *
 the tedious, error-prone part, and gives the same result every time for the same board. It has four actions:
 
 - `measure` checks a placement. For example: overlapping parts, copper too close to the board edge, a decoupling
-  capacitor whose own pad blocks the route to its pin, an IC power pin with no capacitor next to it, and your rules.
+  capacitor whose own pad blocks the route to its pin, an IC power pin with no capacitor next to it, a pin left
+  with no room for its track nor for a via, and your rules.
 - `place` places the two-pad parts (resistors, capacitors, inductors, diodes, LEDs, ferrite beads, fuses) around the
   anchors. In *conservative* mode it keeps a placement done by hand and fixes only what is wrong.
 - `orient` only rotates them, in 90° steps, so that their pads face the nets they connect to and do not block routes.
@@ -306,12 +307,12 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F64 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F65 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 196 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 203 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
-- 36 more on private boards, which I run on my machine and cannot publish.
+- 37 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
   nightly) without a window, inside Docker. It moves and rotates parts through KiCad's API, saves the board and reads
   it back pad by pad. GitHub runs them apart, every Monday and on demand, with that week's nightly (the image takes

@@ -161,6 +161,11 @@ def problems(rep: Report, maximum: int = 40) -> list[str]:
     out += [f"IC without decoupling: {d['ic']}:{d['pin']} ({d['net']})" for d in rep.no_decoupling]
     out += [f"{x['a']} and {x['b']}, on the two lines of a differential pair, not side by side: {x['mm']} mm apart"
             + (f", {x['along']} further along" if x["along"] else "") for x in rep.pairs]
+    for x in rep.left_out:                                      # F65
+        for k in x["shut"]:
+            other = next(e for e in x["track"].split(" → ") if e != k)
+            out.append(f"{k} shut in: no room for a via, and its track to {other} does not fit on the front"
+                       + (f" with {' and '.join(x['with'])} there" if x["with"] else ""))
     for r in rep.constraints:
         if r["excess"] > 0:
             line = f"{r['type']} {who(r)}: measured {r['measured']}, excess {r['excess']}"
