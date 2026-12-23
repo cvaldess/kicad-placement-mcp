@@ -292,6 +292,7 @@ class Board:
     via: float = VIA                                                # via diameter of the Default net class (mm), from the .kicad_pro
     min_via: float = 0.0                                            # the board's smallest via (mm), from the .kicad_pro
     routing_marked: bool = False                                    # Track.owners and Via.owners already computed
+    routed_pads: frozenset = frozenset()                            # (net, x, y) of the pads then: what the tracks were laid for
 
     def clearance(self, net: str) -> float:
         """Copper clearance of `net`'s class (Default if it has none; KiCad's default if there is no .kicad_pro)."""

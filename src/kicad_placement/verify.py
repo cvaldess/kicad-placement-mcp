@@ -336,9 +336,9 @@ def decoupling_rules(board: Board, rules: dict | None) -> dict[str, str]:
 
 def decoupling(board: Board, assigned: dict | None = None, raster=None, only=None) -> list[dict]:
     """Each decoupling capacitor (≤ DECOUPLING_RADIUS from its pin): route pin → capacitor → rail and whether the part
-    itself blocks that path. Same criterion as the orientation step (orient.py). `raster`: one already painted with
-    `board` as it is (the placer's: painting another costs ~1 s). `only`: the references to measure (all of them if
-    None)."""
+    itself blocks that path; if its track is already laid and goes straight, it does not (F70). Same criterion as the
+    orientation step (orient.py). `raster`: one already painted with `board` as it is (the placer's: painting another
+    costs ~1 s). `only`: the references to measure (all of them if None)."""
     from .orient import _evaluate, _targets, _window
     from .local_routing import Raster
     assigned = assign_decoupling(board, assigned)
@@ -354,7 +354,7 @@ def decoupling(board: Board, assigned: dict | None = None, raster=None, only=Non
         if raster is None:
             raster = Raster(board)
         raster.lift(h)
-        _, text, meas = _evaluate(_window(board, h, objs, raster), h, objs)
+        _, text, meas = _evaluate(_window(board, h, objs, raster), h, objs, board)
         raster.put(h)
         ic, n = pin.name.split(" ", 1)[1].split(":")
         out.append({"ref": h.ref, "ic": ic, "pin": n, "pin_route": meas["routes"].get(pin.name),
@@ -1437,6 +1437,12 @@ def is_source(h: Footprint) -> bool:
     kinds = {p.pin_type for p in h.pads if p.net}
     power = {p.net for p in h.pads if p.net and is_power(p.net)}
     return kinds <= {"unspecified", ""} and len(power) >= 2
+
+
+def feeds(h: Footprint, p: Pad) -> bool:
+    """Does `h` supply the net of its pin `p`? A source does on its output, not on the net it takes its power from
+    (F70: a module with a power output of its own counted as the source of a net it only consumes)."""
+    return p.pin_type == "power_out" or (is_source(h) and p.pin_type != "power_in")
 
 
 _ENABLE = re.compile(r"^(~\{)?N?(EN|ENABLE|ON|ON/OFF|SHDN|SHUTDOWN|CE|INH|RUN|EN/UVLO)\}?(_?N|#)?(_\d+)?$", re.I)

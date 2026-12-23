@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F69 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F70 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -204,6 +204,11 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
 - **What counts is the local route, not the straight-line distance**: a short wavefront route (numpy, 0.05 mm grid,
   ~25 ms per rotation) from the pin to the capacitor's power pad and from there to the next pad of the rail, and
   whether the part itself blocks the way.
+- **On a routed board, the tracks have the last word** (F70): if the pads are already joined by a track no more than
+  0.2 mm longer than the straight line, the part does not block that way. Where the track goes round the part's other
+  pad, it does: that is what the warning is for (C8 of BY1515: 3.3 mm of track for 2.5). On the author's routed boards
+  the tracks that go round are at least 0.35 mm longer; the one that goes straight, 0.02. A track counts only while
+  both pads are where they were when the board was read: the tracks of a part that moves are laid again.
 - **The capacitor goes on the path of the supply** (rail → capacitor pad → pin tip): the deviation from that line is
   measured too.
 - **The ground pad does not look for a via or a ground pin**: the ground pour collects it and stitching vias are added
@@ -213,7 +218,10 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
   nPM1300's ended 3.4 mm from PVSS1), and its own pad in the way costs, without counting as blocked.
 - **Rail** (F12): with a zone of its net, none (it comes through the plane). Otherwise the source (power output,
   regulator, a connector that is not a test point, a capacitor of a regulator pin) or the chain with another capacitor
-  of the same pin. Never pull-ups, dividers, series resistors, diodes, test points or another IC's pins (F7).
+  of the same pin. A module or a microcontroller with a regulator inside does not feed the net it takes its own power
+  from (F70). The capacitors of its other pins still pull, since without a plane the track goes from one to the next, but
+  a capacitor is not blocked on its way to them. Never pull-ups, dividers, series resistors, diodes, test points or another
+  IC's pins (F7).
 - Fine pitch (F7): the local route inflates each pad at most half the gap to its neighbour on the same footprint (at
   least 0.15 mm).
 - Feedback pins (F8: FB/VFB/ADJ/SENSE, or a net named *FB*), reset pins (F22: NRST, RESET, RST, MCLR, CHIP_PU, on the
@@ -879,3 +887,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F67 | two capacitors tied to neighbouring pins, with no room for both to meet their rules: the group search looked for each part only where it meets its own, found nothing and left them further from their pins than needed. The same when one part of the group had no site at all | when nothing is found, a second search lets each part go up to 1 mm further than its rule allows, or stay where it is; a part with no site stays, and the others go on without it |
 | F68 | a pin next to a crystal's, with the crystal's track going past it 0.7 mm away: no way out on the front and no room for a via. Its net went across the board, so no check looked at it, and it was found with the routing already begun | `measure` looks at every pad that has to go farther than the short tracks, and tells the ones with no way out (`shut_in`, counted in `pads_shut_in`) |
 | F69 | a pin with no way out (F68) was only told: with the placement finished, `place` left the crystal that shut it in where it was, and it had to be moved by hand | the placer frees these pins too, moving one or two parts next to them a little; in `conservative` also those that comply, up to 0.3 mm and only for this |
+| F70 | on a routed board, `measure` said that two decoupling capacitors were blocked by their own ground pad, and there was nothing wrong with them. The track of one was already laid, straight; the other was measured towards the capacitor of another pin, because the module they decouple has a power output and counted as the source of the net it only consumes | a way whose track is laid straight is not blocked, nor is the way to a capacitor that the power does not come from |

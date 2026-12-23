@@ -21,9 +21,9 @@ from .model import Footprint, Pad, Board, frame, is_ground
 from .local_routing import MARGIN, Raster, Window, gap, length, blocks
 from .verify import (_constraint, separations, separation, EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
                      mark_not_decoupling, mark_switch, decoupling_rules, loop_return,
-                     is_connector, is_source, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
+                     is_connector, is_source, feeds, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
                      decoupling_net, rf_choke, rf_series_ends, tee_line, tee_margin, switch_pin, filter_feed)
-from .copper import AREA_MIN, BoardCopper
+from .copper import AREA_MIN, BoardCopper, laid
 
 ANGLES = (0, 90, 180, 270)      # in the board's frame; see `rotations`
 MIN_GAIN = 0.2             # mm of cost; below it the current rotation is kept…
@@ -34,6 +34,7 @@ WEIGHT = {"pin": 1.5, "rail": 1.0, "signal": 1.0, "power": 0.7, "on_path": 0.5,
           "return_out": 2.0}   # …and of its output one, placed after its inductor (F49: with 1, last of the
                                # three, the nPM1300's ended 3.4 mm from PVSS1; with 2, 2.9, and the input ones stay)
 BLOCKING = 2.0             # mm of cost if the part itself gets in the way of a path
+AS_LAID = 0.2              # mm over the straight line: a track laid this short does not go round the part's other pad (F70)
 NO_ROUTE = 10.0            # mm of cost if there is no route inside the window
 GAP_MIN = 1.0              # free mm² next to the ground pad for the fill to pick it up
 NO_GAP = 2.0
@@ -62,6 +63,8 @@ class Target:
     ic: Footprint | None = None                 # the IC of that pin (only for "pin")
     loop: bool = False                          # the ground pad closing a converter's loop (F49): its own pad in the
                                                 # way costs, but the capacitor is not "blocked" (that is its pin)
+    chain: bool = False                         # a rail that is only the capacitor of another pin (F70): it pulls, but
+                                                # the power does not come from there, so it does not block either
 
 
 def served(nets: dict, h: Footprint, ics=()) -> list[Footprint]:
@@ -165,7 +168,7 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
                 continue
             raster.lift(h)                         # the part does not get in its own way
             v = _window(current, h, objs, raster)
-            c0, d0, _ = _evaluate(v, h, objs)
+            c0, d0, _ = _evaluate(v, h, objs, current)
             sides = _sides(h)                        # what each neighbour takes on my sides (THT: on the other, its pads)
             neighbours = [g for o in current.footprints if o.ref != ref and o.ref in bodies
                           for c, g in o.occupancy() if c in sides]
@@ -218,18 +221,21 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
 # ------------------------------------------------------------------ where each pad has to reach
 
 def _rail(board: Board, h: Footprint, net: str, nets: dict, mine: tuple[str, str],
-          assignment: dict | None = None) -> list[tuple[Footprint, Pad]]:
+          assignment: dict | None = None) -> list[tuple[Footprint, Pad, bool]]:
     """What the "rail" of a decoupling capacitor may go to (F12; before, the nearest pad of the net, whatever it was:
     pull-ups, dividers, diodes, TPs, another IC's pin...).
     - If the net has a zone on any layer, none: power arrives through a via to the plane, from any direction.
     - Otherwise, the source: power_out pin, regulator, connector (not TP) or a capacitor of a regulator's pin; and
       another capacitor of its same pin (the chain: C83 → C85 of U9:5 on a private board).
     - On a signal net (the reset, F22, or one tied by the rules): the rest of the net, minus capacitors and TPs. It is
-      where what it filters comes in: on a private board, from U8:21 (NRST) towards U6:4, the buffer, and J6:4."""
+      where what it filters comes in: on a private board, from U8:21 (NRST) towards U6:4, the buffer, and J6:4.
+    The third value: does the power come from there? A part with a regulator inside does not feed the net it takes its own
+    power from (F70: `feeds`). Its other pins and their capacitors still pull, since without a plane the track goes from
+    one to the next: without that pull, two converters of a private board came out worse."""
     if any(z.net == net for z in board.zones):
         return []
     if not _is_power_net(net, nets):
-        return [(hh, p) for hh, p in nets.get(net, []) if hh.ref not in (h.ref, mine[0]) and not _is_capacitor(hh)
+        return [(hh, p, True) for hh, p in nets.get(net, []) if hh.ref not in (h.ref, mine[0]) and not _is_capacitor(hh)
                 and not hh.ref.startswith("TP")]
     out = []
     for hh, p in nets.get(net, []):
@@ -243,9 +249,9 @@ def _rail(board: Board, h: Footprint, net: str, nets: dict, mine: tuple[str, str
         if pp is not None:
             ic = board.by_ref().get(pp[0])
             if pp == mine or (ic is not None and is_source(ic)):
-                out.append((hh, p))
+                out.append((hh, p, pp == mine or any(q.number == pp[1] and feeds(ic, q) for q in ic.pads)))
         elif p.pin_type == "power_out" or is_source(hh) or (is_connector(hh) and not hh.ref.startswith("TP")):
-            out.append((hh, p))
+            out.append((hh, p, feeds(hh, p) or is_connector(hh)))
     return out
 
 
@@ -293,9 +299,9 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
                                ic=ic)]
                 rail = _rail(board, h, pv.net, nets, (ic.ref, pin.number), assignment)
                 if rail:
-                    hh, p = min(rail, key=lambda q: math.dist((q[1].x, q[1].y), (h.x, h.y)))
+                    hh, p, comes = min(rail, key=lambda q: math.dist((q[1].x, q[1].y), (h.x, h.y)))
                     if math.dist((p.x, p.y), (h.x, h.y)) <= REACH:
-                        objs.append(Target(pv.number, p, WEIGHT["rail"], f"rail {hh.ref}"))
+                        objs.append(Target(pv.number, p, WEIGHT["rail"], f"rail {hh.ref}", chain=not comes))
                 ret = loop_return(board, h, f"{ic.ref}:{pin.number}")       # F49: its ground, to the converter's
                 if ret is not None:
                     gp = next(p for p in h.pads if is_ground(p.net))
@@ -372,8 +378,9 @@ def _window(board: Board, h: Footprint, objs: list[Target], raster: Raster | Non
     return raster.window(min(xs) - MARGIN, min(ys) - MARGIN, max(xs) + MARGIN, max(ys) + MARGIN)
 
 
-def _evaluate(v: Window, h: Footprint, objs: list[Target]) -> tuple[float, str, dict]:
-    """→ (cost, explanation, measurements {'routes': {name: mm | None}, 'blocked': bool})."""
+def _evaluate(v: Window, h: Footprint, objs: list[Target], board: Board | None = None) -> tuple[float, str, dict]:
+    """→ (cost, explanation, measurements {'routes': {name: mm | None}, 'blocked': bool}). With `board`, for the part
+    where it is: a path whose track is already laid, and goes straight, is not blocked (F70)."""
     own = [(p.net, p.polygon()) for p in h.pads]
     pads = {p.number: p for p in h.pads}
     cost, parts = 0.0, []
@@ -386,6 +393,8 @@ def _evaluate(v: Window, h: Footprint, objs: list[Target]) -> tuple[float, str, 
         else:
             L = length(v, v.blocked(p.net, own), pg, dg)
         blocked = any(blocks(g, pg, dg) for r, g in own if r != p.net)
+        if blocked and (o.chain or board is not None and laid(board, p, o.dest, pg.distance(dg) + AS_LAID)):
+            blocked = False
         meas["routes"][o.name] = None if L is None else round(L, 2)
         meas["blocked"] |= blocked and not o.loop
         c = o.weight * (NO_ROUTE if L is None else L) + (BLOCKING if blocked else 0.0)

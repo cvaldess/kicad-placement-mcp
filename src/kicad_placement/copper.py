@@ -19,6 +19,7 @@ and `measure` uses the same, so as not to flag in a proposal what the new routin
 """
 from __future__ import annotations
 
+import heapq
 import math
 from collections import defaultdict
 from dataclasses import replace
@@ -102,6 +103,7 @@ def mark_own_routing(board: Board) -> None:
     if not board.tracks and not board.vias:
         return
     pads = [(h.ref, p, p.polygon()) for h in board.footprints for p in h.pads if p.copper and p.net]
+    board.routed_pads = frozenset((p.net, *_key(p.x, p.y)) for _, p, _ in pads)
     pad_tree = shapely.STRtree([g for _, _, g in pads])
     at_node: dict[tuple, list[int]] = defaultdict(list)       # (net, x, y) → track pieces ending there
     for i, t in enumerate(board.tracks):
@@ -156,6 +158,44 @@ def mark_own_routing(board: Board) -> None:
         board.tracks[i].owners = frozenset(refs)
     for j, refs in owners_v.items():
         board.vias[j].owners = frozenset(refs)
+
+
+def laid(board: Board, a: Pad, b: Pad, limit: float) -> bool:
+    """F70: do tracks of one layer join pads `a` and `b`, of the same net, in at most `limit` mm from edge to edge? Only
+    if both pads are where they were when the board was routed: the routing of a part that moves is redone."""
+    mark_own_routing(board)
+    if any((p.net, *_key(p.x, p.y)) not in board.routed_pads for p in (a, b)):
+        return False
+    ga, gb = a.polygon(), b.polygon()
+    near, ends = ga.buffer(limit), shapely.union(ga, gb)
+    mine = [t for t in board.tracks if t.net == a.net and _on_layer(a, t.layer) and _on_layer(b, t.layer)]
+    for layer in {t.layer for t in mine}:
+        legs = []                                             # (centre line outside both pads, half width)
+        for t in mine:
+            if t.layer == layer and (line := t.line()).intersects(near):
+                legs += [(g, t.width / 2) for g in shapely.get_parts(line.difference(ends)) if g.length > 0]
+
+        def touch(i: int, g) -> float | None:                 # where leg i touches `g`, in mm along it
+            line, half = legs[i]
+            return line.project(nearest_points(line, g)[0]) if line.distance(g) <= half + TOL_MM else None
+
+        queue = [(0.0, i, at) for i in range(len(legs)) if (at := touch(i, ga)) is not None]
+        seen = set()
+        while queue:
+            mm, i, at = heapq.heappop(queue)
+            if mm > limit:
+                break
+            if i in seen:
+                continue
+            seen.add(i)
+            line, half = legs[i]
+            if (end := touch(i, gb)) is not None and mm + abs(end - at) <= limit:
+                return True
+            for j, (other, w) in enumerate(legs):
+                if j not in seen and line.distance(other) <= half + w:
+                    p, q = nearest_points(line, other)
+                    heapq.heappush(queue, (mm + abs(line.project(p) - at), j, other.project(q)))
+    return False
 
 
 class BoardCopper:

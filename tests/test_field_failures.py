@@ -2833,3 +2833,90 @@ def test_f69_a_track_let_through_at_the_cost_of_a_pad_goes_back(monkeypatch):
     h = done.by_ref()["R5"]
     assert (h.x, h.y, h.angle) == (r5.x, r5.y, r5.angle)
     assert [(c.ref, c.x, c.y, c.angle, c.reason) for c in placed] == [(c.ref, c.x, c.y, c.angle, c.reason) for c in told]
+
+
+# ------------------------------------------------------------------ F70
+
+def _f70_cap(ref, v1, gnd):
+    pads = [_pin("1", "V1", *v1, "passive", 0.5, 0.4), _pin("2", "GND", *gnd, "passive", 0.5, 0.4)]
+    x, y = (v1[0] + gnd[0]) / 2, (v1[1] + gnd[1]) / 2
+    return Footprint(ref, "100n", "C_0402", x, y, 0.0, "F", pads, box(x - 0.6, y - 0.6, x + 0.6, y + 0.6))
+
+
+@pytest.mark.parametrize("kind, blocked", [("power_in", []), ("power_out", ["C1"])])
+def test_f70_a_part_does_not_feed_the_net_it_takes_its_power_from(kind, blocked):
+    """F70 (a private board, routed): a module with a power output counted as the source of the net it only consumes, so
+    the capacitor of one of its pins was blocked towards that of another, by its own ground pad. That one still pulls,
+    but no power comes from there. At the module's output, it does."""
+    from kicad_placement.verify import decoupling
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin("1", "V1", 17, 18, kind, 0.8, 0.3), _pin("3", "V1", 17, 22, kind, 0.8, 0.3),
+                    _pin("2", "V2", 23, 20, "power_out", 0.8, 0.3), _pin("4", "GND", 23, 21, "power_in", 0.8, 0.3)],
+                   box(16.4, 16.4, 23.6, 23.6))
+    board = Board("x", "", [u1, _f70_cap("C1", (15.5, 18), (15.5, 18.8)), _f70_cap("C2", (15.5, 22), (15.5, 22.8))],
+                  box(0, 0, 40, 40))
+    out = decoupling(board)
+    assert {d["ref"]: d["pin"] for d in out} == {"C1": "1", "C2": "3"}
+    assert [d["ref"] for d in out if d["blocked"]] == blocked
+    assert all("rail" in d["detail"] and ("BLOCKED" in d["detail"]) == (d["ref"] in blocked) for d in out)
+
+
+STRAIGHT = [(20, 20, 18.5, 19.6)]
+
+
+def _f70_board(points, layer="F.Cu", width=0.2, net="V1", c2=((18.5, 19.6), (17.4, 19.6))):
+    from kicad_placement.model import Track
+    u1 = Footprint("U1", "IC", "QFN", 25, 20, 0.0, "F",
+                   [_pin("1", "V1", 22, 20, "power_in", 0.8, 0.3), _pin("2", "GND", 28, 20, "power_in", 0.8, 0.3),
+                    _pin("3", "A", 25, 17, "input", 0.3, 0.8)], box(21.4, 16.4, 28.6, 23.6))
+    return Board("x", "", [u1, _f70_cap("C1", (20, 20), (20, 19.35)), _f70_cap("C2", *c2)],
+                 box(0, 0, 40, 40), tracks=[Track(*p, width, layer, net) for p in points])
+
+
+@pytest.mark.parametrize("points, layer, width, blocked", [
+    ([], "F.Cu", 0.2, True),
+    (STRAIGHT, "F.Cu", 0.2, False),
+    ([(20, 20, 19.3, 19.85), (19.3, 19.8, 18.5, 19.6)], "F.Cu", 0.2, False),              # two pieces that overlap
+    ([(20, 20, 19.3, 19.9), (19.3, 19.68, 18.5, 19.6)], "F.Cu", 0.2, True),               # and two that do not
+    ([(20, 20, 20.6, 20), (20.6, 20, 20.6, 18.8), (20.6, 18.8, 18.5, 18.8), (18.5, 18.8, 18.5, 19.6)], "F.Cu", 0.2, True),
+    (STRAIGHT, "B.Cu", 0.2, True),
+], ids=["none", "straight", "overlapping", "cut", "round", "back"])
+def test_f70_a_track_laid_straight_is_not_blocked(points, layer, width, blocked):
+    """F70 (the same board): the track from one capacitor to the next of the same pin was laid, straight, and `measure`
+    still said that the ground pad was in the way. One that goes round the pad is what the warning is for."""
+    from kicad_placement.verify import decoupling
+    c1 = next(d for d in decoupling(_f70_board(points, layer, width)) if d["ref"] == "C1")
+    assert "rail C2" in c1["detail"] and c1["blocked"] == blocked
+
+
+def test_f70_the_tracks_of_a_part_that_moved_do_not_count():
+    """F70: the routing of a part that moves is redone, so a track laid for where it was proves nothing."""
+    from kicad_placement.copper import mark_own_routing
+    from kicad_placement.verify import decoupling
+    board = _f70_board(STRAIGHT)
+    mark_own_routing(board)
+    for ref in ("C1", "C2"):
+        moved = replace(board, footprints=[h.move_to(h.x, h.y - 0.05, h.angle) if h.ref == ref else h
+                                           for h in board.footprints])
+        assert [next(d for d in decoupling(b) if d["ref"] == "C1")["blocked"] for b in (board, moved)] == [False, True]
+
+
+def test_f70_orient_leaves_what_is_laid_straight():
+    """F70: nor does `orient` turn it. A track of another net there proves nothing."""
+    from kicad_placement.orient import orient
+
+    def turned(points, net="V1"):
+        b = _f70_board(points, net=net, c2=((17.6, 19.6), (17.6, 18.8)))
+        u1, *caps = b.footprints
+        return orient(replace(b, footprints=[u1.move_to(17.9, 25.8, 270), *caps]), only={"C1"})[1]    # its pin 1, above C2
+    way = [(20, 20, 17.6, 19.6)]
+    for changes in (turned([]), turned(way, "A")):
+        assert [c.ref for c in changes] == ["C1"] and "BLOCKED" in changes[0].detail_before
+    assert turned(way) == []
+
+
+@missing_by
+def test_f70_a_track_that_goes_round_the_pad_still_counts():
+    """F70: the board is routed, and the track from C8 to its pin goes round its ground pad (3.3 mm for 2.5)."""
+    rep = verify(read_board(BY), actions.read_rules(RULES_BY))
+    assert [d["ref"] for d in rep.decoupling if d["blocked"]] == ["C8"]
