@@ -90,6 +90,7 @@ class Footprint:
     attributes: frozenset[str] = frozenset()
     locked: bool = False
     no_courtyard: bool = False   # the courtyard was replaced by the box around the pads
+    net_tie: bool = False        # F76: a net tie with no courtyard, as KiCad's: bare copper, with no part soldered on it
     sheet: str = ""              # schematic sheetname ("/power_1/"; on repeated sheets, one per instance)
     sheet_file: str = ""         # sheetfile: the .kicad_sch holding its symbol (schematic.py)
     path: str = ""               # sheet instances / symbol ("/5E5AB76A/5E6BF56D"): on repeated sheets, the same symbol

@@ -3368,3 +3368,122 @@ def test_f75_by1515():
     homes = _f75_homes(read_board(BY), actions.read_rules(RULES_BY))
     assert homes["R9"] == ["2 Q3:1 gate"] and homes["C13"] == ["1 U4:4 joins", "2 U4:3 joins"]
     assert set(homes) == {"R3", "R6", "R9", "R11", "C13", "C14", "C16", "C17"}
+
+
+# ------------------------------------------------------------------ F76
+
+def _tie(ref, x, y, nets=("VIN", "SENSE"), angle=0.0, side="F"):
+    """KiCad's NetTie-2_SMD_Pad0.5mm, as the reader gives it: two round pads 1 mm apart, with no courtyard."""
+    pads = [Pad(n, net, x + dx, y, 0.5, 0.5, 0, "circle", "smd", (side + ".Cu",)) for n, net, dx in
+            zip("12", nets, (-0.5, 0.5))]
+    h = Footprint(ref, "", "NetTie:NetTie-2_SMD_Pad0.5mm", x, y, 0, side, pads, box(x - 1, y - 0.5, x + 1, y + 0.5),
+                  no_courtyard=True, net_tie=True)
+    return h.move_to(x, y, angle)
+
+
+def _shunt(x=10, y=10, nets=("VIN", "VOUT")):
+    pads = [Pad(n, net, x + dx, y, 1.5, 3, 0, "rect", "smd", ("F.Cu",)) for n, net, dx in zip("12", nets, (-3, 3))]
+    return Footprint("R1", "10m", "R_2512", x, y, 0, "F", pads, box(x - 4, y - 1.8, x + 4, y + 1.8))
+
+
+@pytest.mark.parametrize("name, attr, more, expected", [
+    ("NetTie:NetTie-2_SMD_Pad0.5mm", "exclude_from_pos_files", "", True),                         # KiCad 6
+    ("mine:kelvin", "exclude_from_bom", '(net_tie_pad_groups "1, 2")', True),
+    ("mine:shunt_4_pads", "smd", '(net_tie_pad_groups "1, 2")', False),                           # a part: in the BOM
+    ("mine:kelvin", "exclude_from_bom", "", False),
+    ("NetTie:NetTie-2_SMD_Pad0.5mm", "exclude_from_bom",
+     '(fp_rect (start -1 -1) (end 1 1) (stroke (width 0.05) (type solid)) (layer "F.CrtYd"))', False)])   # it asks for room
+def test_f76_what_is_a_net_tie(name, attr, more, expected):
+    from kicad_placement import sexpr
+    from kicad_placement.kicad_pcb import _footprint as read_footprint
+    h = read_footprint(sexpr.parse(f"""(footprint "{name}" (layer "F.Cu") (at 5 5) (attr {attr}) {more}
+        (pad "1" smd circle (at -0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "A"))
+        (pad "2" smd circle (at 0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "B")))"""))
+    assert h.net_tie is expected and h.move_to(1, 2, 90).net_tie is expected
+
+
+@pytest.mark.parametrize("ties, expected", [
+    ([_tie("NT1", 20, 10, ("A", "B")), _tie("NT2", 20, 10.3, ("C", "D"))], True),       # four nets joined (a private board)
+    ([_tie("NT1", 20, 10, ("A", "B")), _tie("NT2", 20, 10, ("C", "D"), 90)], True),     # crossed, no pad on a pad
+    ([_tie("NT1", 20, 10, ("A", "B")), _tie("NT2", 21, 10, ("B", "C"))], False),        # they touch by B
+    ([_tie("NT1", 20, 10, ("A", "B")), _tie("NT2", 20, 10.3, ("C", "D"), side="B")], False),
+    ([_tie("NT1", 8.2, 10)], False),                 # between the pads of the shunt, touching VIN: how it is sensed
+    ([_tie("NT1", 7.0, 10)], True),                  # SENSE on VIN, outside the net tie
+    ([_tie("NT1", 11.6, 10)], True),                 # SENSE on VOUT
+    ([_tie("NT1", 13.0, 10)], True),                 # VIN on VOUT
+    ([_tie("NT1", 13.0, 10, side="B")], False)])
+def test_f76_measure_sees_the_net_ties(ties, expected):
+    """F76: `measure` did not look at the net ties at all, as they have no body: two of them, one on the other, joined
+    four nets on a private board. Nothing is soldered on them, so what counts is their copper: under a part, or touching
+    their own net, they are fine."""
+    assert bool(overlaps(Board("f76", "0", [_shunt(), *ties], box(0, 0, 30, 20)))) is expected
+
+
+@pytest.mark.parametrize("a, b, most", [("NT1", "R1", 0.3), ("NT1:1", "R1:1", 0.2)])
+def test_f76_place_does_not_join_nets_with_a_net_tie(a, b, most):
+    """F76: with two net ties to place at a shunt, both went to the same site, pad on pad. Between parts, "near" leaves
+    them outside its courtyard; between pads, they have to go in."""
+    from kicad_placement.place import place
+    ties = [_tie("NT1", 24, 4), _tie("NT2", 24, 6, ("VOUT", "SENSE2"))]
+    u1 = Footprint("U1", "", "", 20, 15, 0, "F", [_pad("1", 19, 15, "SENSE"), _pad("2", 21, 15, "SENSE2"),
+                                                 _pad("3", 20, 17, "GND")], box(18, 14, 22, 18))
+    rules = {"movable": ["NT1", "NT2"], "constraints": [
+        {"type": "near", "a": a, "b": b, "max": most},
+        {"type": "near", "a": a.replace("NT1", "NT2"), "b": b.replace(":1", ":2"), "max": most}]}
+    done, placed, no_room = place(Board("f76", "0", [_shunt(), u1, *ties], box(0, 0, 30, 20)), rules, movable={"NT1", "NT2"})
+    rep, hs = verify(done, rules), done.by_ref()
+    assert {c.ref for c in placed} == {"NT1", "NT2"} and not no_room
+    assert rep.overlaps == [] and [c["excess"] for c in rep.constraints] == [0, 0]
+    inside = [any(p.polygon().intersects(hs["R1"].courtyard) for p in hs[r].pads) for r in ("NT1", "NT2")]
+    assert inside == [":" in a] * 2
+
+
+def test_f76_no_part_on_top_of_a_net_tie():
+    """F76: nor did `place` see them as obstacles: C1 went on top of the net tie next to its pin."""
+    from kicad_placement.place import place
+    u1 = Footprint("U1", "", "", 10, 10, 0, "F", [_pad("1", 12, 10, "VCC", w=0.5, h=0.5), _pad("2", 8, 10, "GND"),
+                                                 _pad("3", 8, 12, "SENSE")], box(7, 7, 12.5, 13))
+    c1 = _footprint("C1", 20, 4, [_pad("1", 19.5, 4, "VCC", w=0.5, h=0.5), _pad("2", 20.5, 4, "GND", w=0.5, h=0.5)],
+                    cy=box(19, 3.5, 21, 4.5))
+    nt = _tie("NT1", 13.5, 10, ("SENSE", "A"))
+    done, placed, _ = place(Board("f76", "0", [u1, nt, c1], box(0, 0, 30, 20)), {})
+    assert [c.ref for c in placed] == ["C1"] and overlaps(done) == []
+    assert not any(p.polygon().intersects(done.by_ref()["C1"].courtyard) for p in nt.pads)
+
+
+def test_f76_a_part_does_not_turn_its_other_pad_onto_a_net_tie():
+    """F76: R2 would turn to face U1, and its other pad would end up on the net tie it touches."""
+    from kicad_placement.orient import orient
+    u1 = _footprint("U1", 16, 10, [_pad("1", 14, 10, "A"), _pad("2", 18, 10, "GND"), _pad("3", 18, 12, "GND")],
+                    cy=box(13, 8, 19, 13))
+    r2 = _footprint("R2", 10, 10, [_pad("1", 9, 10, "A"), _pad("2", 11, 10, "GND")], cy=box(8, 9, 12, 11))
+    turned = lambda *more: orient(Board("f76", "0", [u1, r2, *more], box(0, 0, 30, 20)), {})[0]
+    assert turned().by_ref()["R2"].angle == 180
+    beside = turned(_tie("NT1", 12, 10, ("GND", "AGND")))
+    assert beside.by_ref()["R2"].angle != 180 and overlaps(beside) == []
+
+
+def test_f76_a_net_tie_on_a_via_of_its_net():
+    """F76: a pad half on a via of its net loses its solder down the hole; a net tie takes no solder."""
+    via = Via(9.7, 10, 0.6, "VIN", loose=True)
+    b = lambda h: Board("f76", "0", [h], box(0, 0, 30, 20), vias=[via])
+    assert [v["ref"] for v in pads_on_vias(b(replace(_tie("R9", 10.5, 10), net_tie=False)))] == ["R9"]
+    assert pads_on_vias(b(_tie("NT1", 10.5, 10))) == []
+    assert [v["ref"] for v in pads_on_vias(b(_tie("NT1", 10.5, 10, ("X", "Y"))))] == ["NT1"]
+
+
+def test_f76_conservative_does_not_break_a_rule_it_met_for_one_it_cannot():
+    """F76: R1 is at U1, as a rule asks, and far from U2, where another wants it too. Conservative moved it halfway:
+    nearer in all, but with both rules broken."""
+    from kicad_placement.place import place
+    ic = lambda ref, x, net: _footprint(ref, x, 10, [_pad("1", x, 9, net), _pad("2", x, 11, "GND"), _pad("3", x + 1, 9, "")],
+                                        cy=box(x - 2, 8, x + 2, 12))
+    r1 = _footprint("R1", 5, 7.2, [_pad("1", 4.5, 7.2, "A", w=0.5, h=0.5), _pad("2", 5.5, 7.2, "B", w=0.5, h=0.5)],
+                    cy=box(4, 6.7, 6, 7.7))
+    board = Board("f76", "0", [ic("U1", 5, "A"), ic("U2", 25, "B"), r1], box(0, 0, 30, 20))
+    rules = {"constraints": [{"type": "near", "a": "R1", "b": "U1", "max": 0.4},
+                             {"type": "near", "a": "R1", "b": "U2", "max": 0.4},
+                             {"type": "outside", "rect": [6.1, 5.5, 20, 14.5], "refs": ["R1"], "margin": 0}]}
+    broken = lambda b: [c["b"] for c in verify(b, rules).constraints if c["excess"] > 0]
+    done, _, _ = place(board, rules, conservative=True)
+    assert broken(board) == ["U2"] == broken(done)

@@ -162,7 +162,7 @@ def _sides(h: Footprint) -> set[str]:
 
 
 def _counts(h: Footprint) -> bool:
-    return bool(h.pads) and "NetTie" not in h.library
+    return bool(h.pads)
 
 
 def overlap_exempt(rules: dict) -> tuple[list[str], set[frozenset]]:
@@ -178,13 +178,37 @@ def overlap_exempt(rules: dict) -> tuple[list[str], set[frozenset]]:
     return loose, pairs
 
 
+def tie_shapes(a: Footprint, b: Footprint) -> list[tuple]:
+    """F76: [(of `a`, of `b`)], what cannot overlap between two parts when one is a net tie. A net tie is copper with
+    nothing soldered on it: it may lie under a part (the tie that senses a shunt, between its pads) and touch a pad of
+    its own nets; what it cannot touch is a pad of another net, that would join them. So, each pad of the other part
+    against the pads of the tie on other nets, with the copper that joins them."""
+    def grown(pads):
+        return unary_union([p.polygon() for p in pads]).convex_hull.buffer(0.1, join_style="mitre")
+
+    def against(t: Footprint, o: Footprint) -> list[tuple]:
+        out = []
+        for q in o.pads:
+            if _sides(t) & ({"F", "B"} if q.kind in ("thru_hole", "np_thru_hole") else {o.side}):
+                mine = [p for p in t.pads if not (q.net and q.copper and p.net == q.net)]
+                if mine:
+                    out.append((grown(mine), grown([q])))
+        return out
+
+    if a.net_tie and b.net_tie and not a.nets & b.nets:
+        return [(grown(a.pads), grown(b.pads))] if _sides(a) & _sides(b) else []
+    return (against(a, b) if a.net_tie else []) + ([(x, y) for y, x in against(b, a)] if b.net_tie else [])
+
+
 def overlap_area(a: Footprint, ga, b: Footprint, gb) -> float:
     """mm² where `ga` (of `a`) and `gb` (of `b`) overlap, not counting contact between pads of the same net (F11: KiCad
-    does not count it either; two switches whose GND pads touch have a clean DRC)."""
+    does not count it either; two switches whose GND pads touch have a clean DRC). A net tie, only by its copper
+    (F76, `tie_shapes`)."""
     inter = ga.intersection(gb)
     if inter.area < 1e-9:
         return 0.0
-    from shapely.ops import unary_union
+    if a.net_tie or b.net_tie:
+        return sum(x.intersection(y).area for x, y in tie_shapes(a, b))
     same = [pa.polygon().buffer(0.1, join_style="mitre").intersection(pb.polygon().buffer(0.1, join_style="mitre"))
             for pa in a.pads if pa.net and pa.copper for pb in b.pads
             if pb.net == pa.net and pb.copper and pa.polygon().distance(pb.polygon()) < 0.2]

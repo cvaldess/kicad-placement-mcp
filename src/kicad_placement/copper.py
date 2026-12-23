@@ -350,7 +350,7 @@ class BoardCopper:
                 continue
             d = shapely.distance(self._geom_arr[j], g) - self._half[j]
             for jj, dd, ch in zip(j, d, self._hits(p, j, d)):
-                if ch:
+                if ch and not (h.net_tie and p.net and self._net[jj] == p.net):   # F76: a net tie takes no solder paste
                     yield p, int(jj), float(dd)
 
     def intrusion(self, h: Footprint) -> float:

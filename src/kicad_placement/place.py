@@ -43,7 +43,7 @@ from .local_routing import Raster
 from .pairs import (beside as beside_each_other, find as find_pairs, flipped, join, joined, joined_rules, like,
                     separated, sites as pair_sites, split, tied_by_rules, unjoined)
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
-                     gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
+                     tie_shapes, gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
                      fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone, applicable,
                      mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin,
                      rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
@@ -395,7 +395,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
             raster.lift(h)
             now = _score(current, nets, h, ob, pin, restr, raster, assigned)
             r = _place_one(current, nets, h, ob, interior, assigned, served, restr, raster)
-            if r is None or r[4] >= now:
+            if r is None or r[4] >= now or _breaks_more(current, h, r[0], restr):
                 raster.put(h)
                 done[ref].reason = (f"{prev}; {fails}, but there is no better site" if prev
                                     else f"stays: {fails}, but there is no better site")
@@ -841,7 +841,8 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                 # F44: and the crossings leaving an IC do not move it (the designer's finished boards keep 0 to 22)
                 gain -= CROSS_PENALTY * (_crossings_of(current, nets, h, pin, assigned)
                                          - _crossings_of(current, nets, r[0], pin, assigned))
-            if r is None or gain < required or (ref in complied and _stretches_fb(nets, pend[ref], r[0])):
+            if r is None or gain < required or (ref in complied and _stretches_fb(nets, pend[ref], r[0])) \
+                    or (ref in staying and _breaks_more(current, h, r[0], restr)):
                 raster.put(h)
                 continue
             cand, reason, detail, _, _ = r
@@ -2246,6 +2247,13 @@ def _dedup(c: np.ndarray) -> np.ndarray:
     return c[idx]                     # in key order, like the np.unique by rows from before
 
 
+def at_its_pad(a: Footprint, b: Footprint, restr) -> bool:
+    """F76: whether a "near" between pads puts a net tie at a pad of the other part: with a courtyard between them it
+    could not get there. Between parts it is measured from courtyard to courtyard, and the net tie stays outside."""
+    return (a.net_tie or b.net_tie) and any(r[0] == "near" and ":" in r[1] and ":" in r[2]
+                                            and r[2].split(":")[0] == b.ref for r in restr)
+
+
 def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, restr=(), reserve=False, fan=()):
     """Candidates `cand` of `h` turned `g` (`hr`, at the origin) that pass the quick checks, with their quick cost. A
     part turned off the 90° steps fills about half of its box: against the edge, a barrier or a keepout area it is
@@ -2263,9 +2271,14 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
         d = np.min(np.stack([np.hypot(X - tx, Y - ty) for _, (tx, ty) in pins], axis=1), axis=1)
         ok &= d <= DECOUPLING_RADIUS - 1.0
     b, _ = obst.arrays
+    tied = {o.ref: o for o in obst.footprints if at_its_pad(hr, o, restr)}
+    for o in tied.values():              # F76: only by their copper
+        for mine, theirs in tie_shapes(hr, o):
+            ok &= ~_overlap_sat(_piece(mine), _piece(theirs), X, Y)
     for side, geom in hr.occupancy():    # its body; a through-hole part, on the other side only its pads (F2), as the
-        use = [i for i, c in enumerate(obst.sides) if side in c]       # exact check: with its body, a header threw out
-        if not use or not ok.any():                                    # the sites over parts on the other side
+        use = [i for i, c in enumerate(obst.sides)      # exact check: with its body, a header threw out the sites over
+               if side in c and obst.refs[i] not in tied]              # parts on the other side
+        if not use or not ok.any():
             continue
         ob = b[use]
         gx0, gy0, gx1, gy1 = geom.bounds
@@ -2764,6 +2777,13 @@ def _near_misses(board: Board, c: Footprint, restr) -> tuple[int, float]:
         n += d > 0
         pen += CONSTRAINT_PENALTY * max(0.0, d)
     return n, round(pen, 3)
+
+
+def _breaks_more(board: Board, h: Footprint, c: Footprint, restr) -> bool:
+    """F76, `conservative`: whether `h`, still where it was, breaks more "near" and "separate" constraints at `c`. The
+    cost adds what they are exceeded by: a shunt left the net tie it was next to, as a rule asked, to end up a little
+    less far from another one it could not reach."""
+    return _near_misses(board, c, restr)[0] > _near_misses(board, h, restr)[0]
 
 
 def _nearer(board: Board, c: Footprint, obst: _Obstacles, interior, restr) -> Footprint | None:

@@ -82,7 +82,7 @@ from .orient import NO_ROUTE, rotations
 from .passes import room, tight_passes
 from .verify import (FAN_BEHIND, FAN_NEIGHBOURS, FAN_RADIUS, _is_capacitor, converter_loops, decoupling, out_of_order,
                      segments_cross, fan_tracks, fanout_crossings, is_fanned, rf_choke, separation, separations, switch_nodes,
-                     wrap)
+                     tie_shapes, wrap)
 
 GROUP_MAX = 5          # parts searched at once
 GROUP_WIDE = 8         # ...if that is not enough: with those that compete with one of them, and so on (F61)
@@ -270,7 +270,10 @@ def _pair_costs(board: Board, a: Footprint, b: Footprint, sa: np.ndarray, sb: np
             xa, ya, xb, yb = sa[ia, 0][:, None], sa[ia, 1][:, None], sb[ib, 0][None], sb[ib, 1][None]
             dx, dy = xa - xb, ya - yb                          # `A` seen from `B`, which stays at the origin
             w = np.zeros(dx.shape)
-            if not {a.ref, b.ref} & exempt:
+            if not {a.ref, b.ref} & exempt and P.at_its_pad(a, b, nears):   # F76: only by their copper
+                for p, q in tie_shapes(A, B):
+                    w[P._overlap_sat(P._piece(p), P._piece(q), dx.ravel(), dy.ravel()).reshape(w.shape)] = np.inf
+            elif not {a.ref, b.ref} & exempt:
                 for side, body in A.occupancy():
                     for other, theirs in B.occupancy():
                         if side == other:

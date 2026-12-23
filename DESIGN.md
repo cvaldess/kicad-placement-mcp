@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F75 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F76 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -114,6 +114,11 @@ usually goes wrong: the orientation of the passives and the decoupling.
 
 - Overlaps of courtyard ∪ pads. A through-hole part on the other side takes only its pads (like KiCad's DRC, which
   compares courtyards side by side: F2). Pads of the same net of two parts touching is not an overlap (F11).
+- Net ties (F76): KiCad's have no courtyard and nothing is soldered on them, so they are measured by their copper
+  (`verify.tie_shapes`). One may lie under a part, or touch a pad of its own nets; on a pad of another net, or with
+  another net tie across it, it joins two nets and is an overlap. A pad half on a via of its net is no problem either,
+  as there is no solder to lose. For `place`, it takes the 0.25 mm around it of any part without a courtyard, unless a
+  "near" between pads needs it closer. A net tie drawn with a courtyard is a part like any other.
 - Copper closer than 0.5 mm to the edge; passives with their courtyard inside the board (F9). Connectors overhang on
   purpose (`edge_exempt`). Each problem gives the distance to the edge in mm, or the area outside the board in mm².
 - Parts not placed yet (F32): after updating the PCB from the schematic, KiCad leaves the new parts outside the board.
@@ -716,6 +721,8 @@ For placements done by hand: it starts from the current one.
 - A feedback-pin resistor that complied does not move away from its pin (F8).
 - A part that belongs at a pin (F75) has to gain three times as much to move, as the cost counts that pin three times.
   Without that, four capacitors 2.3 mm from their pins moved to 0.6 on a finished board.
+- A part does not move to a site where it breaks more "near" and "separate" rules than where it was (F76), however much
+  nearer it gets to one it cannot meet.
 - The two series parts of a differential pair that are side by side (F64) stay so: they move together or not at all.
   Those that are not are told by `measure`, and are no reason to move them: on a routed board, two filter resistors
   1 mm off level were not worth it.
@@ -826,6 +833,8 @@ times including reading the board.)
 - Of an RC filter only the capacitor has a criterion of its own (F75); the resistor is placed by track length. Which pin
   drives a line is known only by the types of the pins: without them (a KiCad 5 board, or symbols with all their pins
   bidirectional) a series resistor is placed as before.
+- The copper that joins the pads of a net tie is taken as the shape around them; one drawn wider than its pads is not
+  read.
 - One side; anchors are not placed; flipping through IPC is untested.
 - The switch node (F47) is measured by its gap only, and a converter's loops (F49) by the gap from each capacitor's
   ground pad to the converter's ground pad: no loop area, one layer, and the ground through the pour.
@@ -957,3 +966,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F73 | on a board just created with its project, before the parts are brought from the schematic, `measure`, `orient` and `place` stopped with an error of a library's that said nothing ("Array should be of object dtype"); eight private boards were like that. A constraint naming a part that is not on the board stopped them too, with only its reference (`KeyError`) | they say that the board has no parts and which KiCad menu brings them. A constraint naming what is not there is told and not applied, as `decoupling` rules already were, and the others are |
 | F74 | on a board already routed, placed again from scratch, the small parts took the room left between the tracks, and an inductor, two diodes and four large capacitors found none. They were left where they were, no one counted on them, and the others went on top: 14 overlaps, on another board shorts too. `place` said not to apply it | a part without a site takes it from others not larger, that are placed again; if there is none, it stays where it was and the others go round it |
 | F75 | placed from scratch, the resistor in series with a clock went anywhere along its line, up to 59 mm from the pin that drives it (the designer: 2.2), and the capacitor that filters an ADC input 24 mm from its pin (1.0): for track length, any point of a line costs the same | series resistors at the pin that drives the line or at the gate, capacitors between two pins of an IC at both, and filter capacitors at the pin that reads them pull to that pin like a feedback resistor |
+| F76 | on a private board placed from scratch, two net ties went to the same site, pad on pad: a short between four nets, and `measure` said nothing. Neither of them looked at net ties, as they have no body: other parts could go on top of them too | they count as obstacles and are measured by their copper: under a part or touching their own net they are fine, on another net they are an overlap. `place` leaves them outside the courtyards, unless a "near" between pads asks for less. With them in the way, conservative also moved a shunt off the net tie a rule puts it at, to be a little less far from another: it no longer breaks more rules than it did |

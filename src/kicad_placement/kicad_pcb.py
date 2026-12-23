@@ -198,10 +198,19 @@ def _footprint(n: sx.Node) -> Footprint:
         ref=props.get("Reference", ""), value=props.get("Value", ""), library=n[1] if len(n) > 1 and isinstance(n[1], str) else "",
         x=x, y=y, angle=ang, side="B" if layer.startswith("B.") else "F", pads=pads, courtyard=court,
         attributes=frozenset(a for a in (attr[1:] if attr else []) if isinstance(a, str)), locked=is_locked, no_courtyard=missing,
+        net_tie=missing and _is_net_tie(n),
         sheet=sx.value(n, "sheetname", "") or props.get("Sheetname", ""),
         sheet_file=sx.value(n, "sheetfile", "") or props.get("Sheetfile", ""),
         path=str(sx.value(n, "path", "") or ""),
     )
+
+
+def _is_net_tie(n: sx.Node) -> bool:
+    """F76: from KiCad's NetTie library, or (KiCad 7+) one that joins its pads on purpose and is not in the BOM. A
+    jumper or a chip antenna joins pads too, but is a part."""
+    attr = sx.child(n, "attr")
+    return "nettie" in str(n[1] if len(n) > 1 else "").lower() or \
+        (bool(sx.value(n, "net_tie_pad_groups", "")) and attr is not None and "exclude_from_bom" in attr)
 
 
 def _has_copper(p: Pad) -> bool:

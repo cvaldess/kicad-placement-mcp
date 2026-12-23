@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 
 from .model import Footprint, Pad, Board, frame, is_ground
 from .local_routing import MARGIN, Raster, Window, blocks, gap, length, track_room
-from .verify import (_constraint, separations, separation, EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
+from .verify import (_constraint, separations, separation, EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, overlap_area, _is_power_net, _is_capacitor, assign_decoupling,
                      mark_not_decoupling, mark_switch, mark_homes, home_pin, decoupling_rules, loop_return, applicable,
                      is_connector, is_source, feeds, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
                      decoupling_net, rf_choke, rf_series_ends, tee_line, tee_margin, switch_pin, filter_feed)
@@ -177,6 +177,7 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
             sides = _sides(h)                        # what each neighbour takes on my sides (THT: on the other, its pads)
             neighbours = [g for o in current.footprints if o.ref != ref and o.ref in bodies
                           for c, g in o.occupancy() if c in sides]
+            ties = [o for o in current.footprints if o.ref != ref and o.ref in bodies and (o.net_tie or h.net_tie)]
             # M6: an RF series part off its line takes the best rotation along it that fits, even if it gains nothing;
             # M7: the same for an RF choke whose cold pad is towards its line, and none turns it that way
             on = along(h, nets)
@@ -194,6 +195,9 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
                 if tee is not None and tee_margin(cand, tee[1], tee[0]) < 0.0:
                     continue
                 if not _fits(cand, h, neighbours, current) or (vias and vias.intrusion(cand) > vias.intrusion(h) + AREA_MIN):
+                    continue
+                if any(overlap_area(cand, cand.body(), o, o.body()) > overlap_area(h, h.body(), o, o.body()) + 1e-3
+                       for o in ties):                     # F76: nor put another net on the net tie it touches
                     continue
                 if any(a.inside(cand) is not None and a.inside(h) is None for a in keepouts):
                     continue
