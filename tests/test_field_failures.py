@@ -2615,3 +2615,60 @@ def test_f66_a_part_a_little_aside_lets_a_track_through(monkeypatch):
                                         "tight_passes", "pads_shut_in"))
     a, b = before.by_ref()["R5"], done.by_ref()["R5"]
     assert a.angle == b.angle and 0 < abs(a.x - b.x) + abs(a.y - b.y) <= max(together.NUDGE) + 1e-6
+
+
+# ------------------------------------------------------------------ F67
+
+def test_f67_rules_that_cannot_all_be_met_are_met_as_far_as_they_can(monkeypatch):
+    """F67 (one of 160 random boards): five capacitors, each at 0.5 or 0.8 mm from its pin, the pins 0.4 mm apart. There is
+    no room for that, and the group search looked for each part only where its rule can be met: it found no way, and left
+    three rules broken as they were. Now each part may also go a little further, or stay where it is."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(str(i), f"V{i}", 17.6, 18.8 + 0.4 * i, "power_in", 0.8, 0.2) for i in range(1, 6)]
+                   + [_pin("20", "GND", 22.4, 20.0, "power_in", 0.8, 0.2),
+                      _pin("21", "IO", 22.4, 20.4, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    m1 = Footprint("M1", "", "", 15.823, 16.978, 0.0, "F", [_pin("1", "M0", 15.823, 16.978, "passive", 0.904, 0.904)],
+                   box(14.919, 16.075, 16.726, 17.882))
+    parts = [_small(f"C{i}", "100n", (f"V{i}", "GND"), 0.48, (0.56, 0.62), (0.91, 0.46), (30, 24 + 2 * i, 0))
+             for i in range(1, 6)]
+    board = Board("x", "", [u1, m1, *parts], box(0, 0, 40, 40), clearances={"Default": 0.15})
+    rules = {"constraints": [{"type": "near", "a": f"C{i}:1", "b": f"U1:{i}", "max": mm}
+                             for i, mm in enumerate((0.8, 0.8, 0.5, 0.8, 0.5), 1)]}
+    ways = together._Group.ways
+    with monkeypatch.context() as m:
+        m.setattr(together._Group, "ways", lambda self, around, laid, shut, stay: () if stay else ways(self, around, laid, shut))
+        before, _, _ = place(board, rules)
+    done, _, no_room = place(board, rules)
+    was, s = verify(before, rules).summary(), verify(done, rules).summary()
+    assert no_room == [] and (was["constraints_broken"], s["constraints_broken"]) == (3, 1)
+    assert was["constraints_excess_mm"] > 1.5 and s["constraints_excess_mm"] < 0.7
+    assert (s["tracks_left_out"], s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"], s["tight_passes"]) == (0,) * 5
+
+
+def test_f67_a_part_with_no_other_site_stays_and_the_others_go_on(monkeypatch):
+    """F67 (a private board, already routed): one part of the group had no site that passes the filter, not even its own, and
+    the whole group was given up. It is the board of F62, with R5 the part without a site."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    sites, solve, groups = together._sites, together._Group.solve, []
+
+    def none_for_r5(board, nets, h, *a, **k):
+        s, fan = sites(board, nets, h, *a, **k)
+        return (s[:0] if h.ref == "R5" else s), fan
+
+    def noted(self, *a, **k):
+        best = solve(self, *a, **k)
+        groups.append((set(self.group), {h.ref: (h.x, h.y, h.angle) for h in self.footprints}, best is not None))
+        return best
+    monkeypatch.setattr(together, "_sites", none_for_r5)
+    monkeypatch.setattr(together._Group, "solve", noted)
+    done, _, no_room = place(_f62_board(), F62_RULES)
+    s = verify(done, F62_RULES).summary()
+    assert no_room == [] and (s["tracks_left_out"], s["constraints_broken"], s["overlaps"], s["fanout_crossings"]) == (0,) * 4
+    *given_up, (group, was, worked) = groups
+    assert given_up and all("R5" in g and not w for g, _, w in given_up)                     # as it was: nothing moved
+    assert worked and group == set(given_up[0][0]) - {"R5"}
+    r5 = done.by_ref()["R5"]
+    assert (r5.x, r5.y, r5.angle) == was["R5"]

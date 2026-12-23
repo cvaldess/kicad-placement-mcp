@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F66 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F67 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -546,6 +546,22 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    left out are those of the converter. Of the nine boards used to check each change, six came out identical, part by
    part. The other three have fewer tracks left out (7 to 6, 4 to 3 and 18 to 16), with one, two and four parts moved, by
    0.2 mm at most, and no more rules broken, crossings nor narrow passes.
+   **Rules that do not all fit** (F67): the group search looked for each part only where it meets its tightest rule. When
+   the rules of a group cannot all be met at once, it found nothing and left the group as it was, further from its rules
+   than it had to be. On a private board, two capacitors tied to neighbouring pins were left so: none of the 24,024 pairs
+   of sites met both rules. Now, after all the other searches, a group for which nothing was found gets a second one,
+   where each part may go up to 1 mm further than its rule allows, or stay where it is. No rule is relaxed: the ones not
+   met are still told, and there can be no more of them than before, nor by more.
+   Another reason to give up was a part with no site at all, not even its own, as happens on a board with tracks. Now
+   that part stays where it is and the rest of the group goes on without it.
+   On 160 random boards with rules hard to meet together (an IC with 4 to 6 pins on a side, 0.4 or 0.5 mm apart, most of
+   the parts tied to them at 0.3 to 1 mm, and up to two fixed parts beside them), the rules broken went from 265 to 246,
+   and what they are missed by, all together, from 81 to 67 mm. No board got worse in either. Eight have one more track
+   left out and five have one or two fewer (24 to 26 in all), and two have one more crossing: the rules come first. It
+   takes about 17 % longer. On 180 other random boards, like those of F62 and F65, nothing changed.
+   Of the nine boards used to check each change, seven came out identical, part by part. On the other two, 9 and 7 parts
+   moved, and their rules are missed by less: 5.95 mm instead of 7.14 in all, and 10.9 instead of 11.25. The first one has
+   also one track left out and one crossing fewer. Neither has more rules broken, crossings nor tracks left out.
    **Differential pairs** (F64, `pairs.py`): the two series parts of a pair (see Metrics) are placed as one rigid part of
    four pads, and taken apart at the end. They go in parallel, the same way round, courtyard against courtyard (rounded
    up to 0.1 mm), and each site is tried with the P line on one side and on the other: the crossings leaving the IC (F44)
@@ -732,6 +748,9 @@ times including reading the board.)
 - The parts searched at once (F58, F59) are up to 5, or 8 if that is not enough (F61), and only where a rule stays
   broken, a pass is too narrow or a track goes round; a beam search may miss a way that exists. It takes 10 to 35 s per
   group, and up to 80 s for a wide one; one of F62, 4 to 60 s, and up to as much again if it frees nothing (F66).
+- When the rules of a group do not all fit (F67), the parts are looked for only up to 1 mm further than each rule allows.
+  Which one gives way depends on how many are left broken and on the cost, not on how much each matters to the circuit:
+  the tool does not know that.
 - The track of a `near` (F61) is looked for only on F.Cu, between pads that are on it, 0.2 mm wide with 0.2 mm of clearance, whatever the
   net class: where the board allows 0.15 mm, one that fits may be told as having no route.
 - The tracks laid together (F62) are the short ones, up to 6 mm: a long one that goes through the same place is not seen.
@@ -831,3 +850,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F64 | the series resistors of a differential pair, placed one at a time, ended up apart and not level: 3.3 mm on the board of the report, 5.9 mm with another pair between them and 51 mm on private boards (issue #2) | the two are placed as one part, side by side, in the order of the IC's pins (`pairs.py`); `measure` tells the pairs that are not (`pairs_apart`) |
 | F65 | the supply pin of a radio, between its inductor's track and a capacitor: its own track did not fit on the front, and there was no room for a via either, so with the placement finished it could not be routed; the tool said only that the track needed a via | `measure` looks for a place for the via of each track left out, and tells the pads that have none (`pads_shut_in`); the placer frees them, first by moving a part or two next to the pin aside by up to 0.3 mm, then by placing the group again |
 | F66 | a short track left out where one part 0.05 mm aside would let it through: the group search looks at the sites of a grid and found nothing better | when the group search frees nothing, one or two of the parts next to the track are moved aside by up to 0.3 mm, as F65 did only for the pads shut in |
+| F67 | two capacitors tied to neighbouring pins, with no room for both to meet their rules: the group search looked for each part only where it meets its own, found nothing and left them further from their pins than needed. The same when one part of the group had no site at all | when nothing is found, a second search lets each part go up to 1 mm further than its rule allows, or stay where it is; a part with no site stays, and the others go on without it |
