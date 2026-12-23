@@ -30,7 +30,8 @@ Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: savi
    resistors and capacitors); sending only the new angle does not help (it leaves the pads where they were). Hence every
    part turned to or from an angle that is not a multiple of 90° is listed: if the DRC flags it, Update Footprints from
    Library (without ticking any "Reset") puts the library back exactly. KiCad 10.0.10 pairs the graphics within the
-   tolerance (#26312), and so will the final KiCad 11 (#26313); until that has been tested here, the list does not depend on the KiCad version.
+   tolerance (#26312), and so will the final KiCad 11 (#26313); until that has been tested here, the list does not
+   depend on the KiCad version.
 3. Read-back check: the pads of the moved footprints are read again through the API and compared with the model
    (`Footprint.move_to`), which is what confirms that position and rotation are interpreted the same on both sides; and
    each footprint has to keep its graphics, layer by layer, and its 3D models. An empty polygon counts as lost: that is

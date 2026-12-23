@@ -64,6 +64,13 @@ as SHUT_IN tracks left out in the search made for it (`_Group.far`). And the par
 were may be one of those moved a little aside, for a pad shut in only: nothing else in the group search moves them. What
 frees a track may shut in one of these pads, and that one is freed next; if it is not, the parts go back to the best of the
 ways they went through.
+
+F78: a rule is worth a detour. The search for a broken rule may leave one more track going round something for each rule
+it mends; that one has to be a detour, not a track without a route, nor a capacitor blocked. Before, it could leave none.
+And if no way served, it is made again with more of what is around. The loose parts up to LOOSE_FARTHER times as far are
+lifted too: a way that met the rules was lost because a capacitor found no room among those that were not. And the
+decoupling capacitors of the pins between those that the rules name join the group (`_among`): placed after it, they found
+their pin shut in. On the board it was found on, neither was enough without the other.
 """
 from __future__ import annotations
 
@@ -91,6 +98,7 @@ LOOSE_REACH = 3.0      # mm from that pad: parts without rules that are lifted t
 BESIDE_SPAN = 1.5      # mm from the pins their rules name: those of other parts, whose tracks they may get in the way of
 PASS_ROUNDS = 3        # F59: times the search is made again for a pass where not all the tracks fit
 LOOSE_NEXT = 1.0       # ...or from a part of the group: a ferrite next to the inductor closed its best site
+LOOSE_FARTHER = 2.0    # times both, if with those no way serves for a broken rule (F78)
 COARSE, FINE = 0.1, 0.025    # mm of the two grids
 SITES = 600            # cheapest sites of each part
 BEAM, POOL = 150, 600  # combinations kept at each step, and at the last one
@@ -563,6 +571,19 @@ def _in_the_way(board: Board, q: Link, movable: set, assigned: dict, ties, own, 
     return (group, at, pins) if group else None
 
 
+def _among(hs: dict[str, Footprint], pins: set[str], assigned: dict) -> list[str]:
+    """F78: the capacitors that decouple a pin between two of `pins` ("U1:29", "U1:31"), in the same row."""
+    def at(name: str) -> list[tuple[float, float]]:
+        ic, _, n = name.partition(":")
+        return [(p.x, p.y) for p in hs[ic].pads if p.number == n] if ic in hs else []
+
+    def between(name: str) -> bool:
+        ends = [p for x in sorted(pins) if x.split(":")[0] == name.split(":")[0] for p in at(x)]
+        return any(math.dist(a, q) + math.dist(q, b) <= math.dist(a, b) + 0.05
+                   for q in at(name) for a, b in itertools.combinations(ends, 2))
+    return [ref for ref, name in sorted(assigned.items()) if ref in hs and name not in pins and between(name)]
+
+
 def _settled(board: Board) -> set[str]:
     """F62: the parts not to move for a track that can take a via: a converter's inductor and the capacitors of its loops
     (F47, F49, F52) and the RF chokes (M5, M7). What puts them where they are is not all in their cost: on a private
@@ -603,23 +624,32 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
 
     def search(group: list[str], at, pins: set[str], why: str, for_pass: bool = False,
                around: bool = False, laid: bool = False, shut: bool = False, alone: bool = False,
-               nudge: bool = False, stay: bool = False, far: tuple = ()) -> bool:
+               nudge: bool = False, stay: bool = False, far: tuple = (), farther: bool = False) -> bool:
         """Places `group` again at once, with what lies around `at`; `pins`: those its tracks compete at; `for_pass`:
         to open a pass, with no rule broken (F59); `around`: for a track that goes round something (F61); `laid`: for
         one that does not fit with the others (F62); `shut`: nor has room for a via (F65); `alone`: without the loose parts
         around; `nudge`: only a little aside (F65); `stay`: where the search without it found no way that meets the rules of
         all of them, each may also stay where it is (F67); `far`: for the first of these pads that have to go farther and
-        are shut in, (part, which of its pads) (F69)."""
+        are shut in, (part, which of its pads) (F69); `farther`: with the loose parts farther away and `_among` too (F78)."""
         nonlocal footprints
-        key = frozenset(group), around, laid, shut, nudge, far[:1]
+        key = frozenset(group), around, laid, shut, nudge, far[:1], farther
         if (key, stay) in tried or stay and key not in unfit:
             return False
         tried.add((key, stay))
         current = replace(board, footprints=footprints)
         hs = current.by_ref()
-        loose = [h.ref for h in footprints if h.ref in movable and h.ref not in group and not nears[h.ref]
-                 and (h.body(0).distance(at) <= LOOSE_REACH
-                      or any(h.body(0).distance(hs[v].body(0)) <= LOOSE_NEXT for v in group))]
+
+        def lifted(times: float) -> list[str]:
+            return [h.ref for h in footprints if h.ref in movable and h.ref not in group and not nears[h.ref]
+                    and (h.body(0).distance(at) <= times * LOOSE_REACH
+                         or any(h.body(0).distance(hs[v].body(0)) <= times * LOOSE_NEXT for v in group))]
+        loose = lifted(1.0)
+        if farther:
+            among = [r for r in _among(hs, pins, assigned) if r in movable and r not in group and not nears[r]]
+            if not among and lifted(LOOSE_FARTHER) == loose:
+                return False
+            group = (group + among)[:GROUP_WIDE]
+            loose = lifted(LOOSE_FARTHER)
         # those that stay but bring their tracks to pins next to the group's: what the group does to them counts
         beside = {t.target.split(":")[0] for ic in {n.split(":")[0] for n in pins}
                   if ic not in movable and ic in hs and is_fanned(hs[ic])
@@ -662,8 +692,9 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
         return True
 
     # F61: first those that break a rule, so that no track is made shorter with one still broken; and the wide group, if
-    # the other did not fix it
-    for around, stay in itertools.product((False, True), repeat=2):          # F67: `stay`, after all the others
+    # the other did not fix it. F78: then `farther`, only for a rule broken. F67: `stay`, after all the others
+    for around, stay, farther in ((False, False, False), (False, False, True), (False, True, False), (True, False, False),
+                                  (True, True, False)):
         for x in sorted(movable):
             for most in (GROUP_MAX, GROUP_WIDE):
                 current = replace(board, footprints=footprints)
@@ -673,7 +704,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
                 if g is None:
                     break
                 pins = {r[2] for ref in g[0] for r in nears[ref]}
-                if not search(*g[:2], pins, g[2], around=around) and stay:
+                if not search(*g[:2], pins, g[2], around=around, farther=farther) and stay:
                     search(*g[:2], pins, g[2], around=around, stay=True)
     for _ in range(PASS_ROUNDS if movable else 0):             # F59
         moved = False
@@ -708,7 +739,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
                 continue
             g = _in_the_way(current, q, movable - fixed, assigned, ties, own, kept)
             a = _in_the_way(current, q, (movable | aside) - fixed, assigned, ties, own, kept) if aside and q.shut else g
-            if all(x is None or ((frozenset(x[0]), False, True, bool(q.shut), x is not g, far[:1]), False) in tried
+            if all(x is None or ((frozenset(x[0]), False, True, bool(q.shut), x is not g, far[:1], False), False) in tried
                    for x in (g, a)):
                 continue
             left[bool(far)] -= 1
@@ -765,11 +796,12 @@ class _Group:
         self.around = {h.ref for h in footprints if _is_capacitor(h) and
                        min(math.dist((h.x, h.y), (self.was[v].x, self.was[v].y)) for v in group) <= P.TURN_AROUND}
 
-    def score(self, fps: list[Footprint], ref: str) -> tuple[float, int]:
-        """`place._score` of `ref` where it is in `fps`, and how many of its tracks have something in the way: without a
-        route, or DETOUR longer than straight. Of a part of the group, those to the pin it decouples or switches (its
-        cost weighs the rest); of one beside it, all but its rail: it was there first, and nothing else speaks for it (on
-        a private board, a way that met every rule left a 32 kHz crystal without a route to its pin)."""
+    def score(self, fps: list[Footprint], ref: str) -> tuple[float, int, int]:
+        """`place._score` of `ref` where it is in `fps`, how many of its tracks have something in the way: without a
+        route, or DETOUR longer than straight; and how many of these have no route. Of a part of the group, those to the
+        pin it decouples or switches (its cost weighs the rest); of one beside it, all but its rail: it was there first,
+        and nothing else speaks for it (on a private board, a way that met every rule left a 32 kHz crystal without a
+        route to its pin)."""
         h = next(x for x in fps if x.ref == ref)
         others = [x for x in fps if x is not h]
         rest = replace(self.board, footprints=others)
@@ -780,22 +812,25 @@ class _Group:
         cost, routes = P._score_routes(rest, rest.nets(), h, self.obst.plus([x for x in others if x.ref in self.was]),
                                        self.pin(ref), restr, self.raster, self.assigned)
         self.raster.put(h)
-        return cost, sum(1 for name, straight, mm in routes if _goes_round(straight, mm)
-                         and (name.startswith(("pin ", "switch ")) if mine else not name.startswith("rail")))
+        bad = [mm for name, straight, mm in routes if _goes_round(straight, mm)
+               and (name.startswith(("pin ", "switch ")) if mine else not name.startswith("rail"))]
+        return cost, len(bad), bad.count(None)
 
-    def total(self, fps: list[Footprint], refs: list[str]) -> tuple[float, int, int, list[dict], set[str], int]:
+    def total(self, fps: list[Footprint], refs: list[str]) -> tuple[float, int, int, list[dict], set[str], int, tuple]:
         """The cost of `refs`, and of the parts beside them, with the detour of the tracks that do not fit in their pass
-        (F59) and the tracks left out (F62); what makes a way worse whatever it costs: capacitors blocked and tracks with something in the way; the
-        same with the tracks left without a pass, that go round by more than DETOUR or nowhere; those passes; the parts
-        of the group whose track to the pin they decouple or switch has something in the way (F61); and how many tracks
-        are left out."""
+        (F59) and the tracks left out (F62); what makes a way worse whatever it costs: capacitors blocked and tracks with
+        something in the way; the same with the tracks left without a pass, that go round by more than DETOUR or nowhere;
+        those passes; the parts of the group whose track to the pin they decouple or switch has something in the way
+        (F61); how many tracks are left out; and (the capacitors blocked, the tracks with no route at all) (F78)."""
         each = [self.score(fps, r) for r in refs + self.beside]
         tight = tight_passes(replace(self.board, footprints=fps), self.assigned, self.raster, self.ics)
-        stuck, out = sum(n for _, n in each) + self.blocked(fps), self.left_out(fps, vias=self.vias)
-        return (sum(c for c, _ in each) + sum(min(NO_ROUTE, w["detour"] or NO_ROUTE) for w in tight)
+        blocked, out = self.blocked(fps), self.left_out(fps, vias=self.vias)
+        stuck = sum(n for _, n, _ in each) + blocked
+        return (sum(c for c, *_ in each) + sum(min(NO_ROUTE, w["detour"] or NO_ROUTE) for w in tight)
                 + P.CROSS_PENALTY * out, stuck,
                 stuck + sum(1 for w in tight if w["detour"] is None or w["detour"] > DETOUR), tight,
-                {r for r, (_, n) in zip(refs, each) if n and r in self.group}, out)
+                {r for r, (_, n, _) in zip(refs, each) if n and r in self.group}, out,
+                (blocked, sum(k for *_, k in each)))
 
     def within(self, q) -> bool:
         """Whether a short track is one that the group may leave without a way (F62)."""
@@ -850,7 +885,9 @@ class _Group:
         for one that has no way beside the others, so it has to free one; `hot` (F65): nor room for a via at one end, and
         what `_hot` measured before the first of those searches; `nudge`: with the parts only a little aside."""
         self.vias, self.hot = laid, hot                        # F65: a rule is not left broken for a via: they come after
-        (now, stuck0, _, tight, _, out0), (n, mm) = self.total(self.footprints, self.refs), self.broken(self.footprints)
+        mends = not (for_pass or around or laid)               # F78
+        now, stuck0, _, tight, _, out0, lost0 = self.total(self.footprints, self.refs)
+        n, mm = self.broken(self.footprints)
         most = len(tight) + out0 + self.crossings(self.footprints) if for_pass else math.inf
         for h in self.was.values():
             self.raster.lift(h)
@@ -858,13 +895,16 @@ class _Group:
         self.start = n, mm + 1e-9
         ways = self.nudges(out0) if nudge else self.ways(around, laid, hot is not None, stay)
         for fps in ways:                                        # each comes with its parts on the raster
-            (cost, stuck, worse, tight, _, out), (bn, bmm) = self.total(fps, self.refs), self.broken(fps)
-            if (cost < now - P.MIN_GAIN or around and stuck < stuck0) and stuck <= stuck0 \
+            (cost, stuck, worse, tight, _, out, lost), (bn, bmm) = self.total(fps, self.refs), self.broken(fps)
+            more = sum(max(0, z - a) for z, a in zip(lost, lost0))        # F78: blocked or without a route, not a detour
+            may = stuck0 + n - bn if mends and not more else stuck0       # one more detour for each rule mended
+            rank = (worse + bn + more, bn, cost) if mends else (worse, bn, cost)
+            if (cost < now - P.MIN_GAIN or around and stuck < stuck0) and stuck <= may \
                     and (not laid or out < out0) and bn <= n and bmm <= mm + 1e-9 \
-                    and (best is None or (worse, bn, cost) < best[0]) \
+                    and (best is None or rank < best[0]) \
                     and (not for_pass or len(tight) + out + self.crossings(fps) <= most) \
                     and self.gives(fps):
-                self.best = best = ((worse, bn, cost), fps)
+                self.best = best = (rank, fps)
         for h in (best[1] if best else self.footprints):
             if h.ref in self.was:
                 self.raster.put(h)
@@ -1003,7 +1043,7 @@ class _Group:
                 if key in ranked or (fps := put(dict(key))) is None or not self.gives(fps, COARSE):
                     continue
                 self.on_raster(fps, True)
-                cost, _, stuck, tight, blocked, _ = self.total(fps, self.group)
+                cost, _, stuck, tight, blocked, *_ = self.total(fps, self.group)
                 ranked[key] = (stuck, round(cost, 6), len(ranked)), dict(key), extra, tight, blocked
                 self.fits = True
                 self.on_raster(fps, False)
@@ -1067,7 +1107,7 @@ class _Group:
         for ref in order[::-1] + self.loose:
             i = next(k for k, h in enumerate(fps) if h.ref == ref)
             h, others = fps[i], fps[:i] + fps[i + 1:]
-            now, _ = self.score(fps, ref)
+            now = self.score(fps, ref)[0]
             self.raster.lift(h)
             r = self.one(others, h, extra)
             if r is not None and r[4] < now - P.MIN_GAIN:

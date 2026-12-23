@@ -3571,3 +3571,70 @@ def test_f77_prueba_ina():
     homes = _f75_homes(read_board(INA))
     assert {r: w for r, w in homes.items() if "reads" in w[0]} == {
         "R21": ["2 U5:5 reads"], "R22": ["1 U5:5 reads"], "R30": ["2 U7:1 reads"], "R31": ["1 U7:1 reads"]}
+
+
+# ------------------------------------------------------------------ F78
+
+def _f78_board():
+    """U1, with four supply pins 0.4 mm apart on its left; C1, C3 and C4 tied to pins 1, 3 and 4, and C2, without a rule,
+    of pin 2."""
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(str(i), f"V{i}", 17.6, 19.0 + 0.4 * i, "power_in", 0.8, 0.2) for i in range(1, 5)]
+                   + [_pin("20", "GND", 22.4, 20.0, "power_in", 0.8, 0.2),
+                      _pin("21", "IO", 22.4, 20.4, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    parts = [_small(f"C{i}", "100n", (f"V{i}", "GND"), 0.48, (0.56, 0.62), (0.91, 0.46), at)
+             for i, at in ((1, (30, 26, 0)), (3, (30, 30, 0)), (4, (30, 32, 0)), (2, (34, 26, 0)))]
+    return Board("x", "", [u1, *parts], box(0, 0, 40, 40), clearances={"Default": 0.15})
+
+
+F78_RULES = {"constraints": [{"type": "near", "a": f"C{i}:1", "b": f"U1:{i}", "max": 0.5} for i in (1, 3, 4)]}
+
+
+def test_f78_a_rule_is_worth_a_detour():
+    """F78 (one of 160 random boards): three capacitors at 0.5 mm from pins 1, 3 and 4, and a loose one on pin 2. The group
+    search found how to meet the three rules, but the track of the loose one went round something, and it did not take
+    it: C4 stayed at 0.82 mm."""
+    from kicad_placement.place import place
+    done, _, no_room = place(_f78_board(), F78_RULES)
+    s = verify(done, F78_RULES).summary()
+    assert no_room == [] and s["constraints_broken"] == 0
+    assert (s["tracks_left_out"], s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"], s["tight_passes"]) == (0,) * 5
+
+
+def test_f78_the_capacitor_between_is_placed_with_them():
+    """F78 (one of 60 random boards): three resistors in series, at 0.3, 0.5 and 0.5 mm from pins 1, 4 and 5, and the
+    capacitor of pin 3, without a rule. Placed after them it had no room, so two rules stayed broken. There is no way of
+    meeting the three: now only one is missed, by 0.07 mm."""
+    from kicad_placement.place import place
+    nets = ("S1", "V2", "V3", "S4", "S5")
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(str(i), n, 17.6, 18.8 + 0.4 * i, "power_in" if n[0] == "V" else "bidirectional", 0.8, 0.2)
+                    for i, n in enumerate(nets, 1)]
+                   + [_pin("20", "GND", 22.4, 20.0, "power_in", 0.8, 0.2),
+                      _pin("21", "IO", 22.4, 20.4, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    j1 = Footprint("J1", "CONN", "", 11.0, 20, 0.0, "F",
+                   [_pin(str(k), f"X{i}", 11.0, 18.4 + 0.8 * k, "passive", 0.8, 0.3) for k, i in enumerate((1, 4, 5), 1)]
+                   + [_pin("9", "GND", 11.0, 24, "passive", 0.8, 0.3)], box(10.4, 17.0, 11.6, 24.5))
+    parts = [_small(ref, value, two, 0.48, (0.56, 0.62), (0.91, 0.46), at) for ref, value, two, at in (
+        ("R1", "33", ("S1", "X1"), (30, 26, 0)), ("C3", "100n", ("V3", "GND"), (30, 30, 0)),
+        ("R4", "33", ("S4", "X4"), (36, 32, 0)), ("R5", "33", ("S5", "X5"), (30, 34, 0)))]
+    rules = {"anchors": ["J1"], "constraints": [{"type": "near", "a": f"R{i}:1", "b": f"U1:{i}", "max": mm}
+                                                for i, mm in ((1, 0.3), (4, 0.5), (5, 0.5))]}
+    done, _, no_room = place(Board("x", "", [u1, j1, *parts], box(0, 0, 40, 40), clearances={"Default": 0.15}), rules)
+    s = verify(done, rules).summary()
+    assert no_room == [] and s["constraints_broken"] == 1 and s["constraints_excess_mm"] < 0.1
+    assert (s["tracks_left_out"], s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"], s["tight_passes"]) == (0,) * 5
+
+
+def test_f78_the_capacitors_of_the_pins_between():
+    """F78 (a private board): the rules tied series resistors to the pins on both sides of a supply pin, and its capacitors,
+    placed after them, had no way to it. Those of the pins beyond, or on another side, are not among them."""
+    from kicad_placement.together import _among
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(str(i), f"N{i}", 17.6, 19.0 + 0.4 * i, "passive", 0.8, 0.2) for i in range(1, 6)]
+                   + [_pin("6", "N6", 19.0, 22.4, "passive", 0.2, 0.8)], box(17.0, 17.0, 23.0, 23.0))
+    of = {"C1": "U1:1", "C3": "U1:3", "C4": "U1:4", "C5": "U1:5", "C6": "U1:6", "C7": "U1:3", "C9": "U9:3"}
+    hs = {"U1": u1, **dict.fromkeys(of)}
+    assert _among(hs, {"U1:2", "U1:4"}, of) == ["C3", "C7"]
+    assert _among(hs, {"U1:2", "U1:5"}, of) == ["C3", "C4", "C7"]
+    assert _among(hs, {"U1:3"}, of) == [] == _among(hs, {"U1:2", "U9:4"}, of)

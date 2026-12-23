@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F77 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F78 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -400,11 +400,9 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    from 22.1 to 9.5 and from 33.5 to 4.3 on two others, and from 20.8 to 8.8 on the input that detects the USB supply.
    Of the 18 nodes on five of those boards, 13 are shorter, one is the same and four are longer, by 0.1 to 3.2 mm:
    where several nodes go to neighbouring pins, there is not room for all of them next to the IC.
-   The price is on the sixth board, the most crowded one. Its seven nodes go from 59.6 to 47.4 mm in all, but two
-   resistors that a rule puts at 2.0 mm at most from their pins end at 2.24 and 2.88: 10 rules broken instead of 8. It is
-   not chance: with that weight from 2.8 to 3.2 it is always those two, and without this criterion, never. The search
-   for several parts at once (F61) finds ways that meet both rules, but each leaves one more capacitor whose track goes
-   round something, and it does not take those. In `conservative` that board stays as it was.
+   On the sixth board, the most crowded one, its seven nodes go from 59.6 to 47.4 mm in all. Two resistors that a rule
+   puts at 2.0 mm at most from their pins ended at 2.24 and 2.88 because of it, until F78. In `conservative` that board
+   stays as it was.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -649,6 +647,23 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    Of the nine boards used to check each change, seven came out identical, part by part. On the other two, 9 and 7 parts
    moved, and their rules are missed by less: 5.95 mm instead of 7.14 in all, and 10.9 instead of 11.25. The first one has
    also one track left out and one crossing fewer. Neither has more rules broken, crossings nor tracks left out.
+   **A rule is worth a detour** (F78): the group search took no way that left one more track going round something, not
+   even to meet a rule. On a private board, two of six resistors in a row stayed at 2.24 and 2.88 mm from their pins,
+   with a rule of 2.0 at most. Now the search for a broken rule may leave one more detour for each rule it mends. That
+   one has to be a detour: not a track without a route, nor a capacitor blocked.
+   That was not enough on that board. Between the pins of the resistors there is a supply pin, and its two capacitors,
+   without rules, were placed after them, with no way left to reach it. So, if no way served, the search is made again
+   with more of what is around: the capacitors of the pins between those that the rules name join the group, and the
+   parts without rules up to twice as far are lifted too. It took both: with either of them alone, the search found
+   no way. The two resistors now meet their rules, and the board has 8 rules broken instead of 10. It has also one
+   crossing fewer, one more track left out and one more pass too narrow. KiCad 11's DRC finds nothing new between its
+   parts. The other eight boards came out identical, part by part, and so did the ten in `conservative`.
+   On 160 random boards like those of F67, with 3 to 6 loose parts as well, the rules broken went from 301 to 272, and
+   what they are missed by, all together, from 114 to 95 mm. Twenty boards have fewer rules broken; one has two and had
+   none. The crossings went from 50 to 43. The tracks left out (98 to 97) and the capacitors blocked (17 to 18) hardly
+   change. On 60 harder ones, with capacitors without rules on the pins between, the rules broken went from 107 to 96
+   with the first change, and to 92 with both. It takes about 20 % longer on the first ones and up to half as much again
+   on the others, since the second search is made only where a rule stays broken.
    **The other pins with no way out** (F69): F65 frees the pins shut in at the end of a short track. The ones whose net goes
    across the board (F68) were only told, and the designer had to move the part by hand. Now the placer frees those too, in
    the same way: first one or two of the parts next to the pin, a little aside; then the group again; then each of its
@@ -879,6 +894,7 @@ times including reading the board.)
 - The parts searched at once (F58, F59) are up to 5, or 8 if that is not enough (F61), and only where a rule stays
   broken, a pass is too narrow or a track goes round; a beam search may miss a way that exists. It takes 10 to 35 s per
   group, and up to 80 s for a wide one; one of F62, 4 to 60 s, and up to as much again if it frees nothing (F66).
+- A broken rule may cost one detour more, however long (F78): the tool does not know which of the two matters more.
 - When the rules of a group do not all fit (F67), the parts are looked for only up to 1 mm further than each rule allows.
   Which one gives way depends on how many are left broken and on the cost, not on how much each matters to the circuit:
   the tool does not know that.
@@ -993,3 +1009,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F75 | placed from scratch, the resistor in series with a clock went anywhere along its line, up to 59 mm from the pin that drives it (the designer: 2.2), and the capacitor that filters an ADC input 24 mm from its pin (1.0): for track length, any point of a line costs the same | series resistors at the pin that drives the line or at the gate, capacitors between two pins of an IC at both, and filter capacitors at the pin that reads them pull to that pin like a feedback resistor |
 | F76 | on a private board placed from scratch, two net ties went to the same site, pad on pad: a short between four nets, and `measure` said nothing. Neither of them looked at net ties, as they have no body: other parts could go on top of them too | they count as obstacles and are measured by their copper: under a part or touching their own net they are fine, on another net they are an overlap. `place` leaves them outside the courtyards, unless a "near" between pads asks for less. With them in the way, conservative also moved a shunt off the net tie a rule puts it at, to be a little less far from another: it no longer breaks more rules than it did |
 | F77 | placed from scratch, the pull-down and the series resistor of a boot pin went 32 and 34 mm from it (the designer: 1.2 and 2.3), and the divider of an ADC input 22 mm (5.2): the weak side of a resistor and the driven one cost the same in track length. Conservative also moved such resistors from where the designer had them | the resistors on a net that only resistors of 1 kΩ or more hold, read by a single pin, pull to that pin |
+| F78 | on a crowded private board placed from scratch, two resistors stayed at 2.24 and 2.88 mm from pins where a rule asks for 2.0 at most: each way that met both rules left one more track going round something, and the group search took none of those | a way that meets a rule may leave one more detour, but not a track without a route nor a capacitor blocked. If none serves, the search is made again with the capacitors of the pins between those of the rules in the group too, and with loose parts from farther away |
