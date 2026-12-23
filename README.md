@@ -178,7 +178,7 @@ what is wrong in my placement without moving the rest"* (conservative mode), *"a
 | Action | What it does | Touches the board? |
 |---|---|---|
 | `measure` | metrics and problems of the current placement | no |
-| `place` | proposes positions for the two-pad parts that are not anchors, or only for those you list (`movable`). `conservative` keeps the ones that already comply | no |
+| `place` | proposes positions for the two-pad parts that are not anchors, or only for those you list (`movable`). `conservative` keeps the ones that already comply (one may move up to 0.3 mm if a pad next to it cannot be routed) | no |
 | `orient` | proposes rotations only | no |
 | `apply` | takes the last proposal to the board open in KiCad, as one change (one Ctrl+Z). It does not save | yes |
 
@@ -307,12 +307,12 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F68 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F69 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 209 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 213 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
-- 39 more on private boards, which I run on my machine and cannot publish.
+- 40 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
   nightly) without a window, inside Docker. It moves and rotates parts through KiCad's API, saves the board and reads
   it back pad by pad. GitHub runs them apart, every Monday and on demand, with that week's nightly (the image takes

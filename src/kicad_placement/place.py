@@ -18,7 +18,8 @@ At the end, an orientation pass over what was placed.
 `conservative`: start from the current placement. Each part that already complies where it is (fits, inside the edge
 and its zone, not on vias, foreign tracks or barriers, with its "near" constraints and without a blocked decoupling
 route) stays; the others are placed; and in the improvement phase a part only moves if it gains more than `threshold`
-mm of cost and, if it complied, without moving away from its FB pin (F8). For use on hand placements.
+mm of cost and, if it complied, without moving away from its FB pin (F8). One that stays may still move a little aside
+if a pad next to it has no way out (F69). For use on hand placements.
 """
 from __future__ import annotations
 
@@ -715,9 +716,11 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                                 lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
         result = _untangle(board, result, done, rotate, assigned, raster, interior, exempt, served,
                            lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
+    aside = (staying | set(nudged)) - laid
+    if rotate or aside:
         from .together import place_together   # (it imports this module)
         result = place_together(board, result, done, rotate, assigned, raster, interior, exempt, served,
-                                lambda x, f, rest: constraints(x, f, rest) + surroundings(x), rules)      # F58
+                                lambda x, f, rest: constraints(x, f, rest) + surroundings(x), rules, aside)      # F58
     # M8: repeated sheets (4ch-RF-FE: its four channels): each copy takes the placement of the first, moved like its
     #     fixed parts, where it fits
     result = _replicate(board, result, done, pend, rotate, assigned, rules, exempt, interior,

@@ -58,6 +58,12 @@ F67: the rules of a group may not all fit at once; looking for each part only wh
 way at all and left the group as it was, with more rules broken than needed. So when it finds none, after all the other
 searches, it is made again with each part up to STAY_REACH mm further than its tightest rule allows, or where it is now
 (`stay`). A part with no site even so stays where it is, and the others go on without it (`_Group.nowhere`).
+
+F69: the same for the pads whose net goes farther (`joint.shut_in`, F68), once nothing else is left to free: each one counts
+as SHUT_IN tracks left out in the search made for it (`_Group.far`). And the parts that `conservative` leaves where they
+were may be one of those moved a little aside, for a pad shut in only: nothing else in the group search moves them. What
+frees a track may shut in one of these pads, and that one is freed next; if it is not, the parts go back to the best of the
+ways they went through.
 """
 from __future__ import annotations
 
@@ -69,7 +75,7 @@ import numpy as np
 import shapely
 
 from . import place as P
-from .joint import GRID, Link, filtered, lay, links, tied_pads
+from .joint import GRID, Link, filtered, lay, links, shut_in, tied_pads
 from .local_routing import CLEARANCE, HALF_TRACK, MARGIN, STEP, distances, length, on_front
 from .model import Board, Footprint, Pad, is_ground
 from .orient import NO_ROUTE, rotations
@@ -450,23 +456,28 @@ def _in_the_pass(board: Board, tight: dict, movable: set, assigned: dict) -> tup
     return (group, at, pins) if group else None
 
 
-def _in_the_way(board: Board, q, movable: set, assigned: dict, ties, own, kept) -> tuple[list[str], object, set[str]] | None:
+def _in_the_way(board: Board, q: Link, movable: set, assigned: dict, ties, own, kept) -> tuple[list[str], object, set[str]] | None:
     """F62: the movable parts at the ends of a track that has no way with the others there (`joint.Link`), at those of
-    the tracks laid where it would go, and at those of the pins next to them, nearest first → (refs, where, the pins)."""
-    straight = shapely.shortest_line(q.a[1].polygon(), q.b[1].polygon())
-    at, ends = straight.centroid, [e for t in (q, *q.over) for e in (t.a, t.b)]
+    the tracks laid where it would go, and at those of the pins next to them, nearest first → (refs, where, the pins).
+    F69: or of a pad shut in, `q` without `b`: first the ones at the ends of the tracks in its way."""
+    straight = shapely.shortest_line(q.a[1].polygon(), q.b[1].polygon()) if q.b else q.a[1].polygon()
+    at, mine = straight.centroid, len(q.ends)
+    ends = [e for t in (q, *q.over) for e in t.ends]
     hs, nets = board.by_ref(), board.nets()
-    near = {h.ref for h, _ in ends[2:]}
+    near = {h.ref for h, _ in ends[mine:]}
+    first = set() if q.b else set(near)
     pins = {f"{h.ref}:{p.number}" for h, p in ends if h.ref not in movable}
     for ic in {h.ref for h, _ in ends if h.ref not in movable and is_fanned(h)}:
         near |= {t.target.split(":")[0] for t in _next_to(hs[ic], pins, nets, assigned)}
     near |= {r for r in movable if hs[r].body(0).distance(straight) <= LOOSE_NEXT}
-    group = [h.ref for h, _ in ends[:2]] + sorted(near, key=lambda r: (round(hs[r].body(0).distance(at), 6), r))
+    group = [h.ref for h, _ in ends[:mine]] \
+        + sorted(near, key=lambda r: (r not in first, round(hs[r].body(0).distance(at), 6), r))
     group = [r for r in dict.fromkeys(group) if r in movable][:GROUP_WIDE]
-    if not {h.ref for h, _ in ends[:2]} & set(group):          # neither end may move: is it the parts, or the rest?
+    if group and not {h.ref for h, _ in ends[:mine]} & set(group):     # no end may move: is it the parts, or the rest?
         less = replace(board, footprints=[h for h in board.footprints if h.ref not in group])
-        if any(t.mm is None and {id(t.a[1]), id(t.b[1])} == {id(q.a[1]), id(q.b[1])} for t in
-               lay(less, links(less, assigned, ties, own), kept=kept[GRID])):
+        todo = lay(less, links(less, assigned, ties, own), kept=kept[GRID], vias=not q.b)
+        still = [t for t in todo if t.mm is None] if q.b else shut_in(less, todo, kept[GRID])
+        if any({id(p) for _, p in t.ends} == {id(p) for _, p in q.ends} for t in still):
             return None
     return (group, at, pins) if group else None
 
@@ -499,24 +510,27 @@ def _next_to(ic: Footprint, pins: set[str], nets, assigned: dict) -> list:
 
 
 def place_together(board: Board, result: Board, done: dict, movable: set, assigned: dict, raster, interior, exempt: set,
-                   served: set, restr_of, rules: dict) -> Board:
-    """See the module's docstring. `movable`: the parts placed in this run; `done`: what is told of each (updated)."""
+                   served: set, restr_of, rules: dict, aside: set = frozenset()) -> Board:
+    """See the module's docstring. `movable`: the parts placed in this run; `done`: what is told of each (updated);
+    `aside` (F69): those that stay where they were, that only move a little and for a pad shut in."""
     footprints = list(result.footprints)
     nears = {ref: [r for r in P._constraints_of(ref, rules) if r[0] == "near"] for ref in movable}
     ties, hot = tied_pads(board, rules), {}
     own, kept = filtered(board, board.nets()), {GRID: {}, ROUGH: {}}              # F62
     tried, unfit = set(), set()
+    was = {h.ref: (h.x, h.y) for h in board.footprints if h.ref in aside}
 
     def search(group: list[str], at, pins: set[str], why: str, for_pass: bool = False,
                around: bool = False, laid: bool = False, shut: bool = False, alone: bool = False,
-               nudge: bool = False, stay: bool = False) -> bool:
+               nudge: bool = False, stay: bool = False, far: tuple = ()) -> bool:
         """Places `group` again at once, with what lies around `at`; `pins`: those its tracks compete at; `for_pass`:
         to open a pass, with no rule broken (F59); `around`: for a track that goes round something (F61); `laid`: for
         one that does not fit with the others (F62); `shut`: nor has room for a via (F65); `alone`: without the loose parts
         around; `nudge`: only a little aside (F65); `stay`: where the search without it found no way that meets the rules of
-        all of them, each may also stay where it is (F67)."""
+        all of them, each may also stay where it is (F67); `far`: for the first of these pads that have to go farther and
+        are shut in, (part, which of its pads) (F69)."""
         nonlocal footprints
-        key = frozenset(group), around, laid, shut, nudge
+        key = frozenset(group), around, laid, shut, nudge, far[:1]
         if (key, stay) in tried or stay and key not in unfit:
             return False
         tried.add((key, stay))
@@ -533,7 +547,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
             group, loose = (group + [r for r in loose if r not in settled and not alone and not nudge])[:LAID_MAX], []
         while True:
             g = _Group(board, footprints, group, loose, sorted(beside - set(group) - set(loose)), assigned, raster, interior,
-                       exempt, served, restr_of, rules, (ties, own, kept))
+                       exempt, served, restr_of, rules, (ties, own, kept), far)
             best = g.solve(for_pass, around, laid, hot if shut else None, nudge, stay)
             if best is not None or not g.nowhere:
                 break
@@ -556,6 +570,12 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
             d.detail = P._evaluate(P._window(after, h, objs, raster), h, objs)[1] if objs else ""
             before = d.reason.split(" → ")[0] + " → " if " → " in d.reason else ""
             d.x, d.y, d.angle = round(h.x, 3), round(h.y, 3), h.angle
+            if ref in aside:
+                kind, _, told = d.reason.partition(": ")       # (it may have said why it moved, or what still fails)
+                told = told.removeprefix("where it was, ")
+                d.reason = f"moves {math.dist((h.x, h.y), was[ref]):.2f} mm: where it was, " + \
+                    (f"{told}; {why}" if kind.startswith("moves") else why if told.startswith("already") else f"{why}; {told}")
+                continue
             mates = ", ".join(r for r in group if r != ref)
             d.reason = f"{before}{reason} (placed {f'together with {mates}' if mates else 'again'}: {why})"
         return True
@@ -574,7 +594,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
                 pins = {r[2] for ref in g[0] for r in nears[ref]}
                 if not search(*g[:2], pins, g[2], around=around) and stay:
                     search(*g[:2], pins, g[2], around=around, stay=True)
-    for _ in range(PASS_ROUNDS):                               # F59
+    for _ in range(PASS_ROUNDS if movable else 0):             # F59
         moved = False
         for tight in tight_passes(replace(board, footprints=footprints), assigned, raster):
             g = _in_the_pass(replace(board, footprints=footprints), tight, movable, assigned)
@@ -585,39 +605,56 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
                 break                                          # the other passes were measured before that
         if not moved:
             break
-    left, moved, settled = LAID_GROUPS, True, _settled(replace(board, footprints=footprints))
+    left, moved, settled = [LAID_GROUPS] * 2, True, _settled(replace(board, footprints=footprints))
     chokes, hot = _chokes(board), _hot(replace(board, footprints=footprints))
+    best: tuple = (math.inf,)
     while moved:                                               # F62
         current, moved = replace(board, footprints=footprints), False
         todo = lay(current, links(current, assigned, ties, own), kept=kept[GRID], vias=True)
         # F65: first the ends shut in, that cannot take a via; if nothing else frees them, what is settled gives a little
         shut = sorted((q for q in todo if q.shut), key=lambda q: -len(q.shut))
-        for q, fixed in [(q, settled) for q in shut] + [(q, chokes) for q in shut] + [(q, settled) for q in todo if not q.shut]:
-            g = None if q.mm is not None or not left else \
-                _in_the_way(current, q, movable - fixed, assigned, ties, own, kept)
-            if g is None or ((frozenset(g[0]), False, True, bool(q.shut), False), False) in tried:
+        # F69: and at the end the pads shut in that have to go farther, each with where they all are, itself first. What
+        # frees a track may shut in one of those, to be freed next: if it is not, the best way it went through stays
+        farther = shut_in(current, todo, kept[GRID])
+        at = [(q.a[0].ref, next(i for i, p in enumerate(q.a[0].pads) if p is q.a[1])) for q in farther]
+        out = sum(1 + SHUT_IN * len(q.shut) for q in todo if q.mm is None) + SHUT_IN * len(farther)
+        if out <= best[0]:
+            best = out, footprints, {ref: replace(d) for ref, d in done.items()}
+        for q, fixed, far in [(q, fixed, ()) for fixed in (settled, chokes) for q in shut] \
+                + [(q, settled, ()) for q in todo if not q.shut] \
+                + [(q, fixed, (k, *(x for x in at if x != k))) for fixed in (settled, chokes) for q, k in zip(farther, at)]:
+            if q.mm is not None or not left[bool(far)]:
                 continue
-            left -= 1
+            g = _in_the_way(current, q, movable - fixed, assigned, ties, own, kept)
+            a = _in_the_way(current, q, (movable | aside) - fixed, assigned, ties, own, kept) if aside and q.shut else g
+            if all(x is None or ((frozenset(x[0]), False, True, bool(q.shut), x is not g, far[:1]), False) in tried
+                   for x in (g, a)):
+                continue
+            left[bool(far)] -= 1
             why = f"{q.name.replace(' → ', '–')} did not fit with the tracks beside it" \
                 + (f", nor a via at {' and '.join(q.shut)}" if q.shut else "")
+            if far:
+                why = f"{q.name} was shut in" + " by " * bool(q.over) + " and ".join(t.name.replace(" → ", "–") for t in q.over)
 
-            def again(**how) -> bool:
-                return search(*g, why, True, laid=True, shut=bool(q.shut), **how)
+            def again(g=g, **how) -> bool:
+                return g is not None and search(*g, why, True, laid=True, shut=bool(q.shut), far=far, **how)
             if q.shut:                                         # F65: a little aside; if not, all of them anew; and if
-                moved = again(nudge=True) or again() or len(g[0]) > 1 and any(        # not, one of them, thoroughly
-                    search([r], *g[1:], why, True, laid=True, shut=True, alone=True) for r in g[0]) or again(stay=True)
+                moved = again(a, nudge=True) or again() or g is not None and len(g[0]) > 1 and any(
+                    again(([r], *g[1:]), alone=True) for r in g[0]) or again(stay=True)        # not, one, thoroughly
             else:                                              # F66: a little aside only if that frees nothing
                 moved = again() or again(nudge=True) or again(stay=True)
             if moved:
                 break
-    return replace(result, footprints=footprints)
+    for ref, d in best[2].items():                             # (the caller holds the same objects)
+        vars(done[ref]).update(vars(d))
+    return replace(result, footprints=best[1])
 
 
 class _Group:
     """One group of parts, lifted from the board: what stays, and how to measure a way of placing them."""
 
     def __init__(self, board, footprints, group, loose, beside, assigned, raster, interior, exempt, served, restr_of, rules,
-                 tracks):
+                 tracks, far=()):
         self.board, self.footprints, self.group, self.refs = board, footprints, group, group + loose
         self.beside, self.loose, self.assigned, self.raster, self.interior = beside, loose, assigned, raster, interior
         self.exempt, self.served, self.restr_of, self.rules = exempt, served, restr_of, rules
@@ -629,6 +666,12 @@ class _Group:
                     and h.body(0).distance(near) <= FAN_RADIUS}
         self.ties, self.own, self.kept = tracks
         self.zone, self.vias, self.hot = near.buffer(TRACKS_AROUND), False, None
+        # F69: the pads shut in that have to go farther: the one it is for, with the tracks around it, and the others there
+        hs = {h.ref: h for h in footprints}
+        at = [hs[ref].pads[i].polygon() for ref, i in far]
+        if far:
+            self.zone = shapely.union(self.zone, at[0].buffer(TRACKS_AROUND))
+        self.far = [k for k, g in zip(far, at) if self.zone.intersects(g)]
         self.fits, self.nowhere = False, set()                 # F67: whether any way was found, and the parts without a site
         nets = board.nets()
         self.nets = {p.net for h in self.was.values() for p in h.pads if p.net}
@@ -686,6 +729,11 @@ class _Group:
         if vias and len(fps) < len(self.footprints):           # the parts still to come need a way out of their pins
             there = {h.ref for h in fps}
             todo += [Link(net, y, None) for ref, net, y in self.waiting if ref not in there]
+        if vias and self.far:                                  # F69
+            hs, nets = board.by_ref(), board.nets()
+            shut = [(hs[ref], hs[ref].pads[i]) for ref, i in self.far if ref in hs]
+            todo += [Link(p.net, (h, p), None, goes=[q for _, q in nets[p.net] if q.copper and on_front(q)
+                                                     and not any(q is o for _, o in shut)]) for h, p in shut]
         return sum(1 + SHUT_IN * len(q.shut) for q in lay(board, todo, kept=self.kept[grid], grid=grid, vias=vias)
                    if q.mm is None)
 
@@ -725,7 +773,7 @@ class _Group:
         most = len(tight) + out0 + self.crossings(self.footprints) if for_pass else math.inf
         for h in self.was.values():
             self.raster.lift(h)
-        best = None
+        self.best = best = None
         self.start = n, mm + 1e-9
         ways = self.nudges(out0) if nudge else self.ways(around, laid, hot is not None, stay)
         for fps in ways:                                        # each comes with its parts on the raster
@@ -735,7 +783,7 @@ class _Group:
                     and (best is None or (worse, bn, cost) < best[0]) \
                     and (not for_pass or len(tight) + out + self.crossings(fps) <= most) \
                     and self.gives(fps):
-                best = ((worse, bn, cost), fps)
+                self.best = best = ((worse, bn, cost), fps)
         for h in (best[1] if best else self.footprints):
             if h.ref in self.was:
                 self.raster.put(h)
@@ -761,8 +809,10 @@ class _Group:
         ways = [(m,) for v in at for m in at[v]] + [w for u, v in itertools.combinations(at, 2)
                                                     for w in itertools.product(at[u], at[v])]
         ways = [(round(sum(math.dist((m.x, m.y), (self.was[m.ref].x, self.was[m.ref].y)) for m in w), 6), w) for w in ways]
-        found, looked, most = 0, 0, NUDGES[self.hot is None]
-        for _, w in sorted(ways, key=lambda t: t[0]):
+        found, looked, most, near = 0, 0, NUDGES[self.hot is None], math.inf
+        for mm, w in sorted(ways, key=lambda t: t[0]):
+            if mm > near + NUDGE[0]:
+                return
             by = {m.ref: m for m in w}
             fps = [by.get(h.ref, h) for h in self.footprints]
             obst = self.obst.plus([self.was[v] for v in self.group if v not in by])
@@ -781,6 +831,8 @@ class _Group:
                     yield fps
                     self.on_raster(fps, False)
                     found += 1
+                    if self.far and self.best:                 # F69: each takes longer: once one will do, only those as short
+                        near = min(near, mm)
                 if looked == most or found == SETTLED:
                     return
 

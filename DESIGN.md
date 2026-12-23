@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F68 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F69 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -571,6 +571,23 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    Of the nine boards used to check each change, seven came out identical, part by part. On the other two, 9 and 7 parts
    moved, and their rules are missed by less: 5.95 mm instead of 7.14 in all, and 10.9 instead of 11.25. The first one has
    also one track left out and one crossing fewer. Neither has more rules broken, crossings nor tracks left out.
+   **The other pins with no way out** (F69): F65 frees the pins shut in at the end of a short track. The ones whose net goes
+   across the board (F68) were only told, and the designer had to move the part by hand. Now the placer frees those too, in
+   the same way: first one or two of the parts next to the pin, a little aside; then the group again; then each of its
+   parts alone. It does so at the end, when nothing else is left to free. If the pin stays shut in even without those
+   parts, it does not search.
+   In `conservative` the parts that comply stay, so nothing could free a pin on a finished board. Now one of them may move
+   aside too, by up to 0.3 mm, but only for a pin with no way out (of F65 or of F68). On the private board of F68, the
+   crystal moves 0.10 mm and nothing else changes: with 0.05 mm the via did not fit.
+   A move that lets a track through may shut in one of these pins. It is allowed, because that pin is often freed next. If
+   it is not, the parts go back to the best of the placements they went through.
+   On 120 random boards (an IC with 6 to 9 pins on a side, 0.4 or 0.5 mm apart, some with a capacitor, a resistor or a
+   crystal and the others with a net that goes across the board), the pads shut in went from 33, on 29 boards, to 2. On
+   most of the boards that changed, one or two parts moved. No more rules are broken, but two boards have one more
+   track left out, that can take a via, and two others one more crossing. It takes 25 s per board instead of 10; the
+   slowest one, 6 minutes. On 57 copies of the private board with parts moved at random, in `conservative`, they went
+   from 58 to none, nearly always with one part moved 0.05 or 0.1 mm. The nine boards used to check each change, that had
+   none, came out identical, in both modes.
    **Differential pairs** (F64, `pairs.py`): the two series parts of a pair (see Metrics) are placed as one rigid part of
    four pads, and taken apart at the end. They go in parallel, the same way round, courtyard against courtyard (rounded
    up to 0.1 mm), and each site is tried with the P line on one side and on the other: the crossings leaving the IC (F44)
@@ -628,6 +645,7 @@ For placements done by hand: it starts from the current one.
   away, and never more than 5 mm unless a rule demands it (F10; without it a diode went 59 mm away "because it gains").
 - What only misses a `near` is reviewed one by one, measuring again, least-tied first (F4). If there is no better site,
   it stays.
+- What complies may still move aside, by up to 0.3 mm, if a pad next to it has no way out (F69).
 - The sites of parts not yet placed are reserved, so nothing ends on top of a part that "stays" (F15). `place` warns if
   the proposal creates overlaps that were not there.
 - A pad on foreign copper first tries the smallest nudge (0.05 mm grid up to 0.5 mm, same rotation); a short circuit
@@ -767,9 +785,8 @@ times including reading the board.)
   crowded group that a slower router laid whole, it left one out. The parts at the ends of such a track may be all fixed,
   or their rules may leave them no other place: then the track stays told, and it is for the designer to choose which one
   takes the via.
-- The placer frees the pads shut in at the ends of short tracks (F65), though not all of them, even where there is a way.
-  Those whose net goes farther (F68) are only told: it does not move parts for them yet. Each one is looked at on its
-  own, so two pads that need the same place for their vias are not seen.
+- The placer frees most of the pads shut in (F65, F69), not all of them, even where there is a way. `measure` looks at
+  each pad whose net goes farther (F68) on its own, so two that need the same place for their vias are not seen.
 - Differential pairs (F64) are known by the names of their nets only: two lines called A and B are not seen. It places
   their series parts, two by two. It does not match lengths, nor keep the pair's gap or impedance, and other parts on
   the lines (ESD diodes, terminations) are placed as before.
@@ -861,3 +878,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F66 | a short track left out where one part 0.05 mm aside would let it through: the group search looks at the sites of a grid and found nothing better | when the group search frees nothing, one or two of the parts next to the track are moved aside by up to 0.3 mm, as F65 did only for the pads shut in |
 | F67 | two capacitors tied to neighbouring pins, with no room for both to meet their rules: the group search looked for each part only where it meets its own, found nothing and left them further from their pins than needed. The same when one part of the group had no site at all | when nothing is found, a second search lets each part go up to 1 mm further than its rule allows, or stay where it is; a part with no site stays, and the others go on without it |
 | F68 | a pin next to a crystal's, with the crystal's track going past it 0.7 mm away: no way out on the front and no room for a via. Its net went across the board, so no check looked at it, and it was found with the routing already begun | `measure` looks at every pad that has to go farther than the short tracks, and tells the ones with no way out (`shut_in`, counted in `pads_shut_in`) |
+| F69 | a pin with no way out (F68) was only told: with the placement finished, `place` left the crystal that shut it in where it was, and it had to be moved by hand | the placer frees these pins too, moving one or two parts next to them a little; in `conservative` also those that comply, up to 0.3 mm and only for this |

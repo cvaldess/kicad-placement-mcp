@@ -2582,11 +2582,14 @@ def test_f65_no_pin_is_shut_in_on_the_public_boards():
 
 # ------------------------------------------------------------------ F66
 
-def test_f66_a_part_a_little_aside_lets_a_track_through(monkeypatch):
-    """F66 (one of 160 random boards): R5 went where it costs least, and its track did not fit beside that of R4. The
-    search of F62 looks at the sites of a grid and placed nothing better; R5 0.05 mm aside is enough."""
-    from kicad_placement import together
-    from kicad_placement.place import place
+F66_RULES = {"anchors": ["J1"], "constraints": [{"type": "near", "a": "C2:1", "b": "U1:2", "max": 1.5},
+                                                {"type": "near", "a": "C3:1", "b": "U1:3", "max": 2.0},
+                                                {"type": "near", "a": "R4:1", "b": "U1:4", "max": 3.0},
+                                                {"type": "near", "a": "R5:1", "b": "U1:5", "max": 1.5}]}
+
+
+def _f66_board():
+    """U1, with a capacitor or a resistor on each of its pins 2 to 6, all of them placed but R5."""
     left = [("V1", "power_in"), ("V2", "power_in"), ("V3", "power_in"), ("S4", "bidirectional"), ("S5", "bidirectional"),
             ("S6", "bidirectional")]
     u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
@@ -2599,12 +2602,16 @@ def test_f66_a_part_a_little_aside_lets_a_track_through(monkeypatch):
     parts = [("C2", "100n", ("V2", "GND"), (15.5, 18.9, 90)), ("C3", "100n", ("V3", "GND"), (16.5, 22.1, 270)),
              ("R4", "33", ("S4", "X4"), (14.1, 19.6, 180)), ("R5", "33", ("S5", "X5"), (30, 30, 0)),
              ("R6", "33", ("S6", "X6"), (14.75, 22.5, 180))]
-    board = Board("x", "", [u1, j1, *(_small(ref, value, nets, 0.48, (0.56, 0.62), (0.91, 0.46), at)
-                                      for ref, value, nets, at in parts)], box(0, 0, 40, 40))
-    rules = {"anchors": ["J1"], "constraints": [{"type": "near", "a": "C2:1", "b": "U1:2", "max": 1.5},
-                                                {"type": "near", "a": "C3:1", "b": "U1:3", "max": 2.0},
-                                                {"type": "near", "a": "R4:1", "b": "U1:4", "max": 3.0},
-                                                {"type": "near", "a": "R5:1", "b": "U1:5", "max": 1.5}]}
+    return Board("x", "", [u1, j1, *(_small(ref, value, nets, 0.48, (0.56, 0.62), (0.91, 0.46), at)
+                                     for ref, value, nets, at in parts)], box(0, 0, 40, 40))
+
+
+def test_f66_a_part_a_little_aside_lets_a_track_through(monkeypatch):
+    """F66 (one of 160 random boards): R5 went where it costs least, and its track did not fit beside that of R4. The
+    search of F62 looks at the sites of a grid and placed nothing better; R5 0.05 mm aside is enough."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    board, rules = _f66_board(), F66_RULES
     with monkeypatch.context() as m:
         m.setattr(together._Group, "nudges", lambda *a: ())
         before, _, _ = place(board, rules, {"R5"})
@@ -2736,3 +2743,93 @@ def test_f68_what_is_not_told():
     pile = [_small(f"R{k}", "1k", ("BUSY", f"A{k}"), 0.48, (0.56, 0.62), (0.91, 0.46), (30, 30 + 0.1 * k, 0)) for k in range(5)]
     off = [_small(f"R{k + 5}", "1k", (f"A{k}", "IO"), 0.48, (0.56, 0.62), (0.91, 0.46), (50, 30 + 3 * k, 0)) for k in range(5)]
     assert verify(_f68_board(12.0, more=pile + off)).shut_in == []
+
+
+# ------------------------------------------------------------------ F69
+
+def test_f69_the_part_that_shuts_a_pin_in_moves_a_little(monkeypatch):
+    """F69 (the private board of F68): the crystal complied where it was, so `conservative` left it there, with the next
+    pin shut in. Now it gives way, only as much as it takes, and says why. The others stay."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    keep = {"conservative": True, "threshold": 20.0}
+    with monkeypatch.context() as m:                           # as it was
+        m.setattr(together, "shut_in", lambda *a: [])
+        before, placed, _ = place(_f68_board(), {}, {"Y1", "C1", "C2"}, **keep)
+    assert verify(before).summary()["pads_shut_in"] == 1 and all(c.reason.startswith("stays") for c in placed)
+    done, placed, no_room = place(_f68_board(), {}, {"Y1", "C1", "C2"}, **keep)
+    s = verify(done).summary()
+    assert no_room == [] and (s["pads_shut_in"], s["tracks_left_out"], s["overlaps"], s["decoupling_blocked"]) == (0,) * 4
+    y1 = done.by_ref()["Y1"]
+    assert (y1.x, y1.y, y1.angle) == (15.15, 20.1, 0.0)
+    assert {c.ref: c.reason for c in placed} == {
+        "C1": "stays: already complies where it is", "C2": "stays: already complies where it is",
+        "Y1": "moves 0.05 mm: where it was, U1:4 was shut in by U1:3–Y1:1"}
+    fixed, _, _ = place(_f68_board(), {}, {"C1", "C2"}, **keep)                    # what may not move does not
+    assert fixed.by_ref()["Y1"].x == 15.2 and [x["pad"] for x in verify(fixed).shut_in] == ["U1:4"]
+
+
+def test_f69_what_stays_does_not_move_for_a_track_that_can_take_a_via(monkeypatch):
+    """F69: in `conservative`, only a pad shut in is worth moving a part that complies."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    with monkeypatch.context() as m:
+        m.setattr(together._Group, "nudges", lambda *a: ())
+        before, _, _ = place(_f66_board(), F66_RULES, {"R5"})  # (R5 0.05 mm aside would let its track through: F66)
+    s = verify(before, F66_RULES).summary()
+    assert (s["tracks_left_out"], s["pads_shut_in"]) == (1, 0)
+    done, _, _ = place(before, F66_RULES, {"R5"}, conservative=True, threshold=20.0)
+    a, b = before.by_ref()["R5"], done.by_ref()["R5"]
+    assert (a.x, a.y, a.angle) == (b.x, b.y, b.angle)
+
+
+def test_f69_the_placer_leaves_a_way_out_of_the_pins_of_long_nets(monkeypatch):
+    """F69 (one of 120 random boards): two capacitors, each as near its pin as it could, shut in the pin between them, of a
+    net that goes across the board."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    kinds = "LLLVLVL"
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(str(i + 1), f"{c}{i + 1}", 17.04, 18.8 + 0.4 * i, "power_in" if c == "V" else "bidirectional", 0.77, 0.2)
+                    for i, c in enumerate(kinds)]
+                   + [_pin("20", "GND", 22.96, 20.0, "power_in", 0.77, 0.2),
+                      _pin("21", "GND", 20, 20, "power_in", 4.4, 4.4)], box(16.4, 16.4, 23.6, 23.6))
+    j1 = Footprint("J1", "CONN", "", 2, 20, 0.0, "F",
+                   [_pin(str(i + 1), f"L{i + 1}", 2, 14 + 1.6 * i, "passive", 0.8, 0.5) for i, c in enumerate(kinds) if c == "L"],
+                   box(1, 12, 3, 28))
+    caps = [_small(f"C{i}", "100n", (f"V{i}", "GND"), 0.48, (0.56, 0.62), (0.91, 0.46), (30, 26 + 2 * i, 0)) for i in (4, 6)]
+    board = Board("x", "", [u1, j1, *caps], box(0, 0, 40, 60), clearances={"Default": 0.15}, via=0.6, min_via=0.45)
+    rules = {"anchors": ["J1"], "constraints": [{"type": "near", "a": "C4:1", "b": "U1:4", "max": 1.5}]}
+    with monkeypatch.context() as m:
+        m.setattr(together, "shut_in", lambda *a: [])
+        before, _, _ = place(board, rules)
+    done, placed, no_room = place(board, rules)
+    was, now = verify(before, rules), verify(done, rules)
+    assert [x["pad"] for x in was.shut_in] == ["U1:5"] and (no_room, now.shut_in) == ([], [])
+    a, s = was.summary(), now.summary()
+    assert all(s[k] == a[k] for k in ("constraints_broken", "overlaps", "decoupling_blocked", "fanout_crossings",
+                                      "tight_passes", "tracks_left_out"))
+    assert any("U1:5 was shut in by " in c.reason for c in placed)
+
+
+def test_f69_a_track_let_through_at_the_cost_of_a_pad_goes_back(monkeypatch):
+    """F69: what frees a track may shut in a pad, to be freed next. If nothing frees it, the parts go back to where they
+    were, and so does what is told of them. Here, any move of R5 would shut one in."""
+    from kicad_placement import joint, together
+    from kicad_placement.place import place
+    with monkeypatch.context() as m:
+        m.setattr(together._Group, "nudges", lambda *a: ())
+        before, told, _ = place(_f66_board(), F66_RULES, {"R5"})
+    r5, seen = before.by_ref()["R5"], []
+
+    def shut_in(board, todo, kept):
+        h = board.by_ref()["R5"]
+        seen.append((h.x, h.y))
+        u1 = board.by_ref()["U1"]
+        return [] if (h.x, h.y) == (r5.x, r5.y) else [joint.Link("V1", (u1, u1.pads[0]), None, shut={"U1:1": []})]
+    monkeypatch.setattr(together, "shut_in", shut_in)
+    done, placed, _ = place(_f66_board(), F66_RULES, {"R5"})
+    assert len(set(seen)) == 2                                 # it moved, and went back
+    h = done.by_ref()["R5"]
+    assert (h.x, h.y, h.angle) == (r5.x, r5.y, r5.angle)
+    assert [(c.ref, c.x, c.y, c.angle, c.reason) for c in placed] == [(c.ref, c.x, c.y, c.angle, c.reason) for c in told]

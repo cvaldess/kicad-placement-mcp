@@ -67,20 +67,21 @@ def left_out(board: Board, assigned: dict[str, str], rules: dict) -> tuple[list[
     todo = lay(board, links(board, assigned, tied_pads(board, rules)), kept=kept, vias=True)
     return [{"track": q.name, "mm": None if q.alone is None else round(q.alone, 2), "with": [o.name for o in q.over],
              "vias": {k: None if at is None else [round(c, 3) for c in at] for k, at in q.vias.items()}, "shut": q.shut}
-            for q in todo if q.mm is None], shut_in(board, todo, kept)
+            for q in todo if q.mm is None], [{"pad": q.name, "net": q.net, "with": q.shut[q.name]}
+                                             for q in shut_in(board, todo, kept)]
 
 
 @dataclass
 class Link:
-    """A track to lay, from pad `a` to pad `b` of the same net. Without `b`, a pad whose part is still to be placed: there
-    is nothing to lay, but it needs a way out, that is, a place for a via (F65)."""
+    """A track to lay, from pad `a` to pad `b` of the same net. Without `b`, a pad whose part is still to be placed, or
+    that has to go farther (F68): there is nothing to lay, but it needs a way out, that is, a place for a via (F65)."""
     net: str
     a: tuple[Footprint, Pad]
     b: tuple[Footprint, Pad] | None
     alone: float | None = None           # mm, with no other track there; None if not even so
     mm: float | None = None              # mm, with the others
     line: list[tuple[float, float]] = field(default_factory=list)
-    over: list["Link"] = field(default_factory=list)      # left out: the tracks laid where it would go
+    over: list["Link"] = field(default_factory=list)      # left out: the tracks laid where it would go, or its via (F69)
     vias: dict[str, tuple | None] = field(default_factory=dict)      # ...where the via of each end fits, if it does (F65)
     shut: dict[str, list[str]] = field(default_factory=dict)         # ...and if not, the tracks in its way
     goes: list[Pad] | None = None        # without `b`: it may also leave by the front, or get to one of these pads (F68)
@@ -424,7 +425,8 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
                 near.append(around(k, pads, tree))
                 of[k] = p
                 if todo[i].goes is not None:
-                    goes[k] = [g for g in (q.polygon() for q in todo[i].goes) if g.distance(p.polygon()) <= REACH]
+                    goes[k] = [g for g in (q.polygon() for q in todo[i].goes if not any(q is o for o in group))
+                               if g.distance(p.polygon()) <= REACH]
                 beside[k] = [(name, g, hole if net == nets[k] else max(clear[nets[k]], board.clearance(net)) + hole - CUT / 2)
                              for name, net, g in (every[t] for t in np.sort(tree_of_all.query(v.box.buffer(1.0))))]
                 ends.append((shapely.union_all([q.polygon() for q in group]), None))
@@ -536,11 +538,12 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
     return todo
 
 
-def shut_in(board: Board, todo: list[Link], kept: dict | None = None) -> list[dict]:
+def shut_in(board: Board, todo: list[Link], kept: dict | None = None) -> list[Link]:
     """F68: the pads that have to go farther than the tracks `todo`, already laid, take them, and cannot: from none of
     those joined there does a track get to a place for a via, to AWAY mm on the front, nor to another pad of the net that
-    has a way out, even if the tracks around go another way. {"pad", "net", "with" (the tracks laid in its way)}. Each one
-    is looked at on its own. Not told: those that their own part shuts in, as no placement would mend them."""
+    has a way out, even if the tracks around go another way. As links without `b`, with the tracks laid in its way (`shut`,
+    `over`). Each one is looked at on its own. Not told: those that their own part shuts in, as no placement would mend
+    them."""
     kept = {} if kept is None else kept
     ends = {id(p) for q in todo if q.mm is None and q.b for _, p in q.ends}        # (F65 looks at those)
     left = [g for g in _to_leave(board, todo) if not any(id(p) in ends for _, p in g)]
@@ -570,8 +573,10 @@ def shut_in(board: Board, todo: list[Link], kept: dict | None = None) -> list[di
     for g in left:
         own = {h.ref for h, _ in g}
         if not blocked(g, replace(board, footprints=[h for h in board.footprints if h.ref in own], keepouts=[]), []):
-            told.append({"pad": f"{g[0][0].ref}:{g[0][1].number}", "net": g[0][1].net, "with": sorted(
-                {name for q in blocked(g, board, around(g)) for names in q.shut.values() for name in names})})
+            q, *more = blocked(g, board, around(g))
+            names = {name for x in (q, *more) for names in x.shut.values() for name in names}
+            q.shut, q.over = {q.name: sorted(names)}, [x for x in laid if x.name in names]
+            told.append(q)
     return told
 
 

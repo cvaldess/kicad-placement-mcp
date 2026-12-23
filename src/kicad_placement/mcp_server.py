@@ -124,7 +124,8 @@ def place(board: str, rules: str | None = None, movable: str | None = None, cons
 
     board: path of the .kicad_pcb. rules: as in `measure`. movable: comma-separated references (default: every 2-pad
     passive that is not an anchor). conservative: start from the current placement; what already complies stays and
-    only what breaks something or gains more than `threshold` mm of cost (default 3) moves: for hand placements.
+    only what breaks something or gains more than `threshold` mm of cost (default 3) moves, or up to 0.3 mm to give a
+    way out to a pad that has none: for hand placements.
     force: place even if the .kicad_dru has an isolation clearance the rules do not cover (by default it refuses).
     It may take a few minutes on large boards.
     Returns the parts that change (with how much they move), those that stay, those with no room, the before/after
