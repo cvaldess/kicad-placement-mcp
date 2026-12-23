@@ -287,6 +287,7 @@ class Board:
     tracks: list[Track] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)              # from the reader (e.g. doubtful outline)
     clearances: dict[str, float] = field(default_factory=dict)     # net class → clearance (mm), from the .kicad_pro
+    widths: dict[str, float] = field(default_factory=dict)         # net class → track width (mm), from the .kicad_pro
     track: float = TRACK                                            # width of the Default net class (mm), from the .kicad_pro
     min_track: float = 0.0                                          # the board's narrowest track (mm), from the .kicad_pro
     via: float = VIA                                                # via diameter of the Default net class (mm), from the .kicad_pro
@@ -298,6 +299,10 @@ class Board:
         """Copper clearance of `net`'s class (Default if it has none; KiCad's default if there is no .kicad_pro)."""
         default = self.clearances.get("Default", DEFAULT_CLEARANCE)
         return self.clearances.get(self.net_class.get(net, "Default"), default)
+
+    def width(self, net: str) -> float:
+        """Track width of `net`'s class (Default if it has none; KiCad's default if there is no .kicad_pro)."""
+        return self.widths.get(self.net_class.get(net, "Default"), self.track)
 
     def by_ref(self) -> dict[str, Footprint]:
         return {h.ref: h for h in self.footprints}

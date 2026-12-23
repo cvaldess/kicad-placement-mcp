@@ -71,6 +71,7 @@ class Raster:
     shifted it by a fraction of a cell when rotated, and the route lengths and the proposal changed with them."""
 
     def __init__(self, board, exclude: set[str] = frozenset(), edge: float | None = None):
+        self.board = board                                       # for its net classes only (`track_room`): its parts move
         boxes = [h.body(0).bounds for h in board.footprints if h.pads]
         if board.outline is not None:
             boxes.append(board.outline.bounds)
@@ -299,15 +300,20 @@ def distances(v: Window, blocked: np.ndarray, a: BaseGeometry, limit: float = 30
     return np.where(_cells(last, v.ny, v.nx), at * v.step, np.inf)
 
 
-def blocks(own: BaseGeometry, a: BaseGeometry, b: BaseGeometry) -> bool:
-    """Does pad `own` (of another net, in the same part) stand in the straight line between `a` and `b`?"""
+def track_room(board, a, b, own, supply: bool) -> float:
+    """mm there have to be from pad `own` to the middle of a track between pads `a` and `b` (F71): the clearance of their
+    net classes, plus half of the track. On the way of the `supply` (a decoupling capacitor's), it is as wide as its class
+    says; what only takes a little from the rail (a feedback resistor) gets by with the Default one. Never wider than the
+    pads it joins."""
+    width = min(board.width(a.net) if supply else min(board.width(a.net), board.track), a.width, a.height, b.width, b.height)
+    return max(board.clearance(a.net), board.clearance(own.net)) + width / 2
+
+
+def blocks(own: BaseGeometry, a: BaseGeometry, b: BaseGeometry, room: float) -> bool:
+    """Does pad `own` (of another net, in the same part) stand in the straight line between `a` and `b`? That is, closer
+    to it than `room` mm (`track_room`)."""
     line = shapely.shortest_line(a, b)
-    if line is None or line.length == 0:
-        return False
-    d, reach = line.distance(own), HALF_TRACK + CLEARANCE
-    if not 0.99 * reach < d < 1.01 * reach:          # the buffers, polygons, only tell in between
-        return d < reach
-    return line.buffer(HALF_TRACK).intersects(own.buffer(CLEARANCE))
+    return line is not None and line.length > 0 and line.distance(own) < room - 1e-6
 
 
 def gap(v: Window, blocked: np.ndarray, pad: BaseGeometry, enough: float = math.inf) -> float:

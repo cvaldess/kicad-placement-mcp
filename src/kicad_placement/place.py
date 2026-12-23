@@ -711,6 +711,25 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
             c.x, c.y, c.angle, c.detail = round(cand.x, 3), round(cand.y, 3), cand.angle, detail
             c.reason = f"{before}{reason} (blocked with everything placed: re-placed)"
         result = replace(result, footprints=footprints)
+    for pin, big, small in _big_nearer(result, assigned, rotate):          # F72
+        if any(x[0] == "near" for ref in (big, small) for x in _constraints_of(ref, rules)):
+            continue                           # the rules already say which goes nearer, and the search follows them
+        from .together import small_first      # (it imports this module)
+        pair = small_first(result, pin, big, small, assigned, raster, interior, exempt, served,
+                           lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
+        if pair is None:
+            continue
+        result = replace(result, footprints=[next((x for x in pair if x.ref == h.ref), h) for h in result.footprints])
+        nets = result.nets()
+        for h, note in zip(pair, (f"the small capacitor of the converter's input, nearer its pin than {big}",
+                                  f"placed again behind {small}, the small one of the converter's input")):
+            d = done[h.ref]
+            objs, reason = _targets(result, h, nets, pin)
+            before = d.reason.split(" → ")[0] + " → " if " → " in d.reason else ""
+            raster.lift(h)
+            d.detail = _evaluate(_window(result, h, objs, raster), h, objs)[1]
+            raster.put(h)
+            d.x, d.y, d.angle, d.reason = round(h.x, 3), round(h.y, 3), h.angle, f"{before}{reason} ({note})"
     if rotate:
         result = _turn_in_place(board, result, done, rotate, assigned, raster, interior, exempt,
                                 lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
@@ -1352,6 +1371,7 @@ def _hot_loops(board: Board, pend: dict, assigned: dict,
     return out
 
 
+SAME_GAP = 0.1             # mm: with less between their gaps to a pin, two capacitors are as near one as the other (F72)
 LEAVE_TRIES = 4            # sites a part tries so as not to take a decoupling capacitor's (F53)
 OUTPUT_REACH = 1.5         # mm: from a switch pin, the outputs of a converter whose inductor joins two of them (F52)
 
@@ -1806,6 +1826,30 @@ def _aims(board: Board, nets: dict, h: Footprint, assigned: dict, served: set,
             gp = next(p for p in h.pads if is_ground(p.net))
             dests = {**dests, gp.number: [(WEIGHT["return" if ret[4] == "input" else "return_out"], (ret[2], ret[3]))]}
     return power_net, pins, dests
+
+
+def _big_nearer(board: Board, assigned: dict, rotate: set) -> list[tuple[str, str, str]]:
+    """F72: the input pins of converters with their bulk capacitor nearer than their small one, both placed in this run
+    → [(pin, the bulk one, the small one)]. The bulk one goes first (`_hot_loops`) and took the site at the pin; on
+    finished boards the small one, that serves the fastest edges, has it, with the bulk one right behind: at 10 input
+    pins of converters out of 11 (and at 53 of the 76 power pins with both kinds)."""
+    hs, at = board.by_ref(), {}
+    for h in board.footprints:
+        r, _, n = assigned.get(h.ref, "").partition(":")
+        if h.ref in rotate and r in hs and _is_capacitor(h) and any(n == i for i, _, _ in hs[r].returns):
+            at.setdefault((r, n), []).append((pin_gap(h, hs[r], n), h.ref, is_bulk(h)))
+    out = []
+    for (r, n), caps in sorted(at.items()):
+        small, bulk = (min((c for c in caps if c[2] is b), default=None) for b in (False, True))
+        if small and bulk and bulk[0] < small[0] - SAME_GAP:
+            out.append((f"{r}:{n}", bulk[1], small[1]))
+    return out
+
+
+def pin_gap(h: Footprint, ic: Footprint, n: str) -> float:
+    """mm between the copper of `h` and that of pin `n` of `ic`, on its net."""
+    return min((p.polygon().distance(q.polygon()) for q in ic.pads if q.number == n for p in h.pads if p.net == q.net),
+               default=math.inf)
 
 
 def _the_other_way_round(board: Board, footprints: list[Footprint], i: int, assigned: dict, rotate: set, raster,

@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F70 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F72 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -209,6 +209,14 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
   pad, it does: that is what the warning is for (C8 of BY1515: 3.3 mm of track for 2.5). On the author's routed boards
   the tracks that go round are at least 0.35 mm longer; the one that goes straight, 0.02. A track counts only while
   both pads are where they were when the board was read: the tracks of a part that moves are laid again.
+- **Whether a part is in its own way depends on the board's rules** (F71). The straight way has to pass the part's other
+  pad with the clearance of their net classes and half of the track. Before, it was always 0.2 mm of each, which is
+  KiCad's default. On the supply of a decoupling capacitor the track is as wide as its class says; anything else, such as
+  a feedback resistor, gets by with the width of the Default class: with the 0.4 mm of its supply's class, one ended up
+  2.6 mm from its pin instead of 0.7. Checked against 1510 short tracks laid straight on 17 routed boards: 9 of them were
+  told as blocked, and now 3 are. On two more boards, a capacitor whose supply track goes round, 0.7 and 1.4 mm longer, is
+  now seen. Where there is no way on the front, or the target is over 8 mm away, nothing is blocked: parts not placed yet,
+  beside the board, were.
 - **The capacitor goes on the path of the supply** (rail → capacitor pad → pin tip): the deviation from that line is
   measured too.
 - **The ground pad does not look for a via or a ground pin**: the ground pour collects it and stitching vias are added
@@ -335,6 +343,18 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    pin, its ground pad to the converter's. With the outputs first, as F52, the inductor went 1.76 mm away and another
    capacitor of the SoC lost its site. On a private board the inductor goes 0.68 mm from DCC and the output capacitor
    0.66 mm from DECD and 0.84 mm from VSS.
+   **The small capacitor of a converter's input** (F72). An input pin often has a bulk capacitor and a 100 nF. The bulk
+   one goes first (F47), so it can take the site at the pin and leave the 100 nF behind it. On finished boards it is the
+   other way round: the small one is nearer at 10 of 11 converter input pins, and at 53 of 76 supply pins with two
+   values (some are versions of the same board). When the bulk one ends up nearer, the two are placed again: up to 16
+   sites of the small one, each with the best site left for the bulk one, and the cheapest pair that blocks neither. The
+   bulk one closes the converter's loop, so it has to stay right behind, at most 1.25 mm farther from the pin, and the
+   pair may not cost more than what was there. The first version had neither limit: on one private board the bulk
+   capacitor of a buck went from 0.9 to 3.9 mm from its pin, and on another the ground of the input loop from 0.55 to
+   1.02 mm. With a "near" rule on either of the two, nothing is done: the rule already says how near. On two private
+   boards the 100 nF went from 1.9 to 0.9 mm (a radio SoC's DC/DC) and from 2.2 to 0.8 mm (a buck).
+   In a SoC's DC/DC this step takes both to the pin alone, without the pull of the converter's ground pad (F55). Taking
+   that pull away everywhere made the rest of the search find worse places on the same board, so the other steps keep it.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -786,8 +806,10 @@ times including reading the board.)
 - When the rules of a group do not all fit (F67), the parts are looked for only up to 1 mm further than each rule allows.
   Which one gives way depends on how many are left broken and on the cost, not on how much each matters to the circuit:
   the tool does not know that.
-- The track of a `near` (F61) is looked for only on F.Cu, between pads that are on it, 0.2 mm wide with 0.2 mm of clearance, whatever the
-  net class: where the board allows 0.15 mm, one that fits may be told as having no route.
+- The way of a single track (a capacitor's, or that of a `near`, F61) is looked for only on F.Cu, 0.2 mm wide with 0.2 mm
+  of clearance, whatever the net class: where the board allows less, one that fits may be told as having no route. It is
+  rare. Of 2074 short tracks that run whole on F.Cu on 17 routed boards, 2 were given no route and 28 a longer one; with
+  each board's own clearance, 1 and 26.
 - The tracks laid together (F62) are the short ones, up to 6 mm: a long one that goes through the same place is not seen.
   Straight and 45° stretches on F.Cu only, without vias; the ground is left to the pour. In 3 of 31 ways of placing a
   crowded group that a slower router laid whole, it left one out. The parts at the ends of such a track may be all fixed,
@@ -888,3 +910,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F68 | a pin next to a crystal's, with the crystal's track going past it 0.7 mm away: no way out on the front and no room for a via. Its net went across the board, so no check looked at it, and it was found with the routing already begun | `measure` looks at every pad that has to go farther than the short tracks, and tells the ones with no way out (`shut_in`, counted in `pads_shut_in`) |
 | F69 | a pin with no way out (F68) was only told: with the placement finished, `place` left the crystal that shut it in where it was, and it had to be moved by hand | the placer frees these pins too, moving one or two parts next to them a little; in `conservative` also those that comply, up to 0.3 mm and only for this |
 | F70 | on a routed board, `measure` said that two decoupling capacitors were blocked by their own ground pad, and there was nothing wrong with them. The track of one was already laid, straight; the other was measured towards the capacitor of another pin, because the module they decouple has a power output and counted as the source of the net it only consumes | a way whose track is laid straight is not blocked, nor is the way to a capacitor that the power does not come from |
+| F71 | whether a capacitor's own ground pad is in the way was judged with KiCad's default track and clearance, 0.2 mm each, whatever the board. With 0.15 mm of clearance, `measure` told as blocked a capacitor whose track then went straight. With supply tracks of 0.4 mm, it missed two that had to go round. And on a board with its parts still beside it, it told 42 capacitors as blocked, over 40 mm away from their pins | the clearance and track width of each net's class are used; nothing is blocked where there is no way on the front, or beyond 8 mm |
+| F72 | on the input pin of a converter, the 10 µF took the site at the pin and the 100 nF went behind it, 1.95 mm away; on finished boards the small one is nearer | when the bulk one ends up nearer, the two are placed again as a pair, the small one nearer the pin; not if a "near" rule ties either of them |

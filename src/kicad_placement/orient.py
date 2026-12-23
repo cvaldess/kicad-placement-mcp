@@ -18,7 +18,7 @@ import math
 from dataclasses import dataclass, replace
 
 from .model import Footprint, Pad, Board, frame, is_ground
-from .local_routing import MARGIN, Raster, Window, gap, length, blocks
+from .local_routing import MARGIN, Raster, Window, blocks, gap, length, track_room
 from .verify import (_constraint, separations, separation, EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
                      mark_not_decoupling, mark_switch, decoupling_rules, loop_return,
                      is_connector, is_source, feeds, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
@@ -389,11 +389,14 @@ def _evaluate(v: Window, h: Footprint, objs: list[Target], board: Board | None =
         p = pads[o.pad]
         pg, dg = p.polygon(), o.dest.polygon()
         if math.dist((o.dest.x, o.dest.y), (h.x, h.y)) > REACH:
-            L = pg.distance(dg)
+            L, way = pg.distance(dg), False
         else:
             L = length(v, v.blocked(p.net, own), pg, dg)
-        blocked = any(blocks(g, pg, dg) for r, g in own if r != p.net)
-        if blocked and (o.chain or board is not None and laid(board, p, o.dest, pg.distance(dg) + AS_LAID)):
+            way = L is not None                       # F71: with no way there, or so far, nothing is in the way
+        supply = o.exit is not None or o.name.startswith("rail")
+        blocked = way and not o.chain and any(blocks(q.polygon(), pg, dg, track_room(v.r.board, p, o.dest, q, supply))
+                                              for q in h.pads if q.net != p.net)
+        if blocked and board is not None and laid(board, p, o.dest, pg.distance(dg) + AS_LAID):
             blocked = False
         meas["routes"][o.name] = None if L is None else round(L, 2)
         meas["blocked"] |= blocked and not o.loop

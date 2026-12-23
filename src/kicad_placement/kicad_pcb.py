@@ -35,7 +35,7 @@ def read_board(path: str | Path) -> Board:
     pro = path.with_suffix(".kicad_pro")
     if pro.exists():
         board.net_class = _net_classes(pro, {p.net for h in footprints for p in h.pads if p.net})
-        board.clearances = _class_clearances(pro)
+        board.clearances, board.widths = _by_class(pro, "clearance"), _by_class(pro, "track_width")
         (board.track, board.min_track), (board.via, board.min_via) = _sizes(pro)
     dru = path.with_suffix(".kicad_dru")
     if dru.exists():
@@ -388,14 +388,15 @@ def _sizes(pro: Path) -> tuple[tuple[float, float], tuple[float, float]]:
                  for k, usual, m in (("track_width", TRACK, "min_track_width"), ("via_diameter", VIA, "min_via_diameter")))
 
 
-def _class_clearances(pro: Path) -> dict[str, float]:
-    """Copper clearance of each net class in the .kicad_pro (classes that do not set one inherit Default's)."""
+def _by_class(pro: Path, what: str) -> dict[str, float]:
+    """`what` (copper clearance, track width; mm) of each net class in the .kicad_pro (classes that do not set it
+    inherit Default's)."""
     try:
         classes = json.loads(pro.read_text(encoding="utf-8")).get("net_settings", {}).get("classes") or []
     except (OSError, ValueError):
         return {}
-    out = {c["name"]: float(c["clearance"]) for c in classes
-           if isinstance(c, dict) and c.get("name") and isinstance(c.get("clearance"), (int, float))}
+    out = {c["name"]: float(c[what]) for c in classes
+           if isinstance(c, dict) and c.get("name") and isinstance(c.get(what), (int, float))}
     if "Default" in out:
         for c in classes:
             if isinstance(c, dict) and c.get("name") and c["name"] not in out:

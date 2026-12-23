@@ -2896,7 +2896,7 @@ def test_f70_the_tracks_of_a_part_that_moved_do_not_count():
     board = _f70_board(STRAIGHT)
     mark_own_routing(board)
     for ref in ("C1", "C2"):
-        moved = replace(board, footprints=[h.move_to(h.x, h.y - 0.05, h.angle) if h.ref == ref else h
+        moved = replace(board, footprints=[h.move_to(h.x, h.y - 0.04, h.angle) if h.ref == ref else h
                                            for h in board.footprints])
         assert [next(d for d in decoupling(b) if d["ref"] == "C1")["blocked"] for b in (board, moved)] == [False, True]
 
@@ -2920,3 +2920,179 @@ def test_f70_a_track_that_goes_round_the_pad_still_counts():
     """F70: the board is routed, and the track from C8 to its pin goes round its ground pad (3.3 mm for 2.5)."""
     rep = verify(read_board(BY), actions.read_rules(RULES_BY))
     assert [d["ref"] for d in rep.decoupling if d["blocked"]] == ["C8"]
+
+
+# ------------------------------------------------------------------ F71
+
+def _f71_board(room, classes=None, of=None):
+    """C1 with the edge of its ground pad at `room` mm from the line between its supply pad and pin 1 of U1 (round
+    pads: there is only one shortest line), 1.6 mm apart."""
+    def dot(n, x, kind):
+        return replace(_pin(n, "V1", x, 20, kind, 0.4, 0.4), shape="circle")
+    u1 = Footprint("U1", "IC", "QFN", 25, 20, 0.0, "F",
+                   [dot("1", 22, "power_in"), _pin("2", "GND", 28, 20, "power_in", 0.8, 0.4),
+                    *(_pin(n, n, x, 17, "input", 0.3, 0.8) for n, x in (("3", 24), ("4", 25), ("5", 26)))],
+                   box(21.4, 16.4, 28.6, 23.6))
+    c1 = Footprint("C1", "100n", "C_0201", 20, 20, 0.0, "F",
+                   [dot("1", 20, "passive"), _pin("2", "GND", 20.3, 20.2 + room, "passive", 1.2, 0.4)],
+                   box(19.6, 19.7, 21, 20.9))
+    classes = classes or {}
+    return Board("x", "", [u1, c1], box(0, 0, 40, 40), net_class=of or {},
+                 clearances={k: c for k, (c, _) in classes.items()}, widths={k: w for k, (_, w) in classes.items()})
+
+
+@pytest.mark.parametrize("room, classes, of, blocked", [
+    (0.28, None, None, True),                                                  # no project: KiCad's 0.2 and 0.2 mm
+    (0.30, None, None, False),
+    (0.28, {"Default": (0.15, 0.2)}, None, False),                             # 0.15 of clearance is enough
+    (0.24, {"Default": (0.15, 0.2)}, None, True),
+    (0.28, {"Default": (0.15, 0.2), "FAT": (0.15, 0.3)}, {"V1": "FAT"}, True),      # but not for a wider track
+    (0.28, {"Default": (0.15, 0.2), "HV": (0.3, 0.2)}, {"V1": "HV"}, True),         # nor with more clearance,
+    (0.28, {"Default": (0.15, 0.2), "HV": (0.3, 0.2)}, {"GND": "HV"}, True),        # whichever of the two asks for it
+    (0.36, {"Default": (0.15, 0.2), "FAT": (0.15, 2.0)}, {"V1": "FAT"}, False),     # a track is no wider than its pads
+    (0.34, {"Default": (0.15, 0.2), "FAT": (0.15, 2.0)}, {"V1": "FAT"}, True),
+])
+def test_f71_the_own_pad_blocks_by_the_rules_of_the_board(room, classes, of, blocked):
+    """F71 (private boards): the part's other pad was in the way if a track of 0.2 mm did not go past it with 0.2 mm of
+    clearance, whatever the board. With 0.15, seven straight tracks of a routed board were told as blocked; with a
+    supply class of 0.4 mm, two that go round were not."""
+    from kicad_placement.verify import decoupling
+    d, = decoupling(_f71_board(room, classes, of))
+    assert d["pin_route"] is not None and d["blocked"] == blocked, d["detail"]
+
+
+def test_f71_the_search_together_goes_by_the_same_rules():
+    """F71: the group search (F58) looks at it with boxes, before the exact check: it has to ask for the same room."""
+    from kicad_placement import together
+    from kicad_placement.verify import mark_not_decoupling
+
+    def costs(classes):
+        board = mark_not_decoupling(_f71_board(0.28, classes), {})
+        nets, (u1, c1) = board.nets(), board.footprints
+        c2 = replace(c1, ref="C2")                             # to its left: its ground pad, under the way to C1
+        here, left = np.array([[20.0, 20.0, 0.0, 0.0]]), np.array([[18.0, 20.0, 0.0, 0.0]])
+        fan = together.P._fan(board, c1, nets, {"C1": "U1:1"}, [("U1", "1")])
+        obst = together.P._Obstacles([u1], set())
+        alone = replace(board, footprints=[u1])
+        sites, _ = together._sites(alone, alone.nets(), c1, obst, together.P.Raster(alone), {"C1": "U1:1"}, set(), (),
+                                   here[:, :2], angles=[0.0])
+        assert fan and len(sites) == 1
+        return float(sites[0, 3]), float(together._pair_costs(board, c1, c2, here, left, [], [], {}, set(), nets)[0, 0])
+    (alone, pair), (alone15, pair15) = costs(None), costs({"Default": (0.15, 0.2)})
+    assert round(alone - alone15, 6) == together.BLOCKED and round(pair - pair15, 6) == 2 * together.BLOCKED  # (both ground pads)
+
+
+def test_f71_nothing_is_blocked_where_there_is_no_way():
+    """F71 (a private board with its parts still beside it): 42 of 43 capacitors were "blocked", 46 to 82 mm away from
+    their pins, and `orient` turned some of them. How far it is, or that it has no route, is another matter."""
+    from kicad_placement.orient import orient
+    from kicad_placement.verify import decoupling
+    board, rules = _f71_board(0.1), {"decoupling": {"C1": "U1:1"}}
+    assert [d["blocked"] for d in decoupling(board, rules["decoupling"])] == [True]
+    u1, c1 = board.footprints
+    away = replace(board, footprints=[u1, c1.move_to(8, 20)])                       # 14 mm
+    d, = decoupling(away, rules["decoupling"])
+    assert (d["blocked"], d["pin_route"]) == (False, 13.6) and orient(away, rules)[1] == []
+    wall = Footprint("J1", "", "Conn", 21, 20, 0.0, "F", [_pin(str(i), f"N{i}", 21.15, 16 + 0.5 * i, "passive", 0.1, 0.45)
+                                                          for i in range(17)], box(21.1, 15.7, 21.2, 24.3))
+    d, = decoupling(replace(board, footprints=[u1, c1, wall]), rules["decoupling"])
+    assert (d["blocked"], d["pin_route"]) == (False, None) and "no route" in d["detail"]
+
+
+def test_f71_the_track_width_of_each_class_is_read(tmp_path):
+    """F71: from the .kicad_pro; a class that does not set it takes Default's, and a net without a class too."""
+    import json
+    from kicad_placement.kicad_pcb import _by_class
+    pro = tmp_path / "x.kicad_pro"
+    assert _by_class(pro, "track_width") == {}
+    pro.write_text(json.dumps({"net_settings": {"classes": [
+        {"name": "Default", "track_width": 0.15, "clearance": 0.1}, {"name": "FAT", "track_width": 0.5},
+        {"name": "HV", "clearance": 0.6}]}}), encoding="utf-8")
+    widths, clearances = _by_class(pro, "track_width"), _by_class(pro, "clearance")
+    assert widths == {"Default": 0.15, "FAT": 0.5, "HV": 0.15} and clearances == {"Default": 0.1, "FAT": 0.1, "HV": 0.6}
+    board = Board("x", "", [], None, net_class={"A": "FAT", "B": "HV"}, widths=widths, track=0.15)
+    assert [board.width(n) for n in ("A", "B", "C", "")] == [0.5, 0.15, 0.15, 0.15]
+    assert Board("x", "", [], None).width("A") == 0.2
+
+
+@missing_by
+def test_f71_a_public_board_has_the_width_of_its_classes():
+    """F71: read with the board."""
+    b = read_board(BY)
+    assert b.widths == {"Default": 0.2, "ALIM": 0.4, "P12V": 0.5} and {b.width(n) for n in b.nets()} == {0.2, 0.4, 0.5}
+
+
+def _f72_board():
+    """F55's board, with C3 (100 nF, 0201) on the converter's input pin, VDD, too."""
+    from dataclasses import replace as rep
+    b = _f55_board()
+    return rep(b, footprints=b.footprints + [
+        _small("C3", "100n", ("VDD", "GND"), 0.32, (0.46, 0.4), (0.7, 0.35), (42, 44, 0))])
+
+
+def _f72_gaps(board):
+    """mm from C1 (10 µF) and from C3 (100 nF) to the input pin, U1:1."""
+    from kicad_placement.place import pin_gap
+    hs = board.by_ref()
+    return tuple(pin_gap(hs[c], hs["U1"], "1") for c in ("C1", "C3"))
+
+
+def test_f72_the_small_input_capacitor_goes_nearer_the_pin():
+    """F72 (a private board, the DC/DC of a radio SoC: the 10 µF took the site at the input pin and the 100 nF went
+    behind it, 1.95 mm from the pin). On finished boards the small one is nearer at 10 of 11 converter input pins. When
+    the bulk one ends up nearer, both are placed again as a pair, the small one nearer. Here: 0.44 and 1.08 mm before."""
+    from kicad_placement.place import place
+    done, placed, no_room = place(_f72_board(), {})
+    big, small = _f72_gaps(done)
+    assert not no_room and small <= 0.6 and small < big <= 1.3
+    why = {c.ref: c.reason for c in placed}
+    assert "nearer its pin than C1" in why["C3"] and "behind C3" in why["C1"]
+    at = {h.ref: (round(h.x, 3), round(h.y, 3), h.angle) for h in done.footprints}
+    assert all((c.x, c.y, c.angle) == at[c.ref] for c in placed)
+    rep = verify(done)
+    assert rep.summary()["overlaps"] == 0 and not [d for d in rep.decoupling if d["blocked"]]
+    hs = done.by_ref()
+    assert hs["L1"].pads[0].polygon().distance(hs["U1"].pads[1].polygon()) <= 1.5            # F55, as without C3
+
+
+@pytest.mark.parametrize("ref, most", [("C1", 0.6), ("C3", 2.0)])
+def test_f72_a_near_rule_says_which_goes_nearer(ref, most):
+    """F72: with a "near" rule on either of the two, they stay where the search for the rules left them."""
+    from kicad_placement.place import place
+    rules = {"constraints": [{"type": "near", "a": f"{ref}:1", "b": "U1:1", "max": most}]}
+    done, placed, _ = place(_f72_board(), rules)
+    big, small = _f72_gaps(done)
+    assert big < small and verify(done, rules).summary()["constraints_broken"] == 0
+    assert not [c for c in placed if "converter's input" in c.reason]
+
+
+def test_f72_only_the_input_pins_of_converters_and_the_parts_placed_now():
+    """F72: only where the bulk one is nearer by more than SAME_GAP, both were placed in this run, and the pin is the
+    input of a converter (at the others the small one is nearer too, but less often: 53 of 76 pins in all)."""
+    from dataclasses import replace as rep
+    from kicad_placement.place import _big_nearer
+    from kicad_placement.verify import mark_switch
+    b = mark_switch(_f72_board())
+    hs = b.by_ref()
+    near, far = hs["C1"].move_to(16.0, 18.5, 180.0), hs["C3"].move_to(16.25, 17.5, 180.0)
+    put = lambda *new: rep(b, footprints=[next((n for n in new if n.ref == h.ref), h) for h in b.footprints])
+    pins, both = {"C1": "U1:1", "C3": "U1:1"}, {"C1", "C3"}
+    assert _big_nearer(put(near, far), pins, both) == [("U1:1", "C1", "C3")]
+    assert _big_nearer(put(near, far), pins, {"C1"}) == [] == _big_nearer(put(near, far), {"C1": "U1:1"}, both)
+    assert _big_nearer(put(near, hs["C3"].move_to(16.25, 18.5, 180.0)), pins, both) == []       # as near
+    no = rep(b, footprints=[rep(h, returns=()) for h in put(near, far).footprints])
+    assert _big_nearer(no, pins, both) == []                                                  # not a converter's input
+
+
+@pytest.mark.parametrize("name, value", [("BEHIND", 0.5), ("MIN_GAIN", -1.0)])
+def test_f72_the_bulk_one_stays_right_behind_and_the_pair_costs_no_more(monkeypatch, name, value):
+    """F72: on two private boards the small capacitor got nearer a buck's pin and the bulk one, that closes its loop, went
+    3 mm away, or its ground 0.5 mm farther. The pair is taken only if the bulk one is at most BEHIND farther than the
+    small one (here 0.75 mm) and it costs no more than what was there (here 0.13 more, within MIN_GAIN)."""
+    from kicad_placement import place, together
+    monkeypatch.setattr(together if name == "BEHIND" else place, name, value)
+    calls, real = [], together.small_first
+    monkeypatch.setattr(together, "small_first", lambda *a: calls.append(real(*a)) or calls[-1])
+    done, _, _ = place.place(_f72_board(), {})
+    big, small = _f72_gaps(done)
+    assert calls == [None] and big < small

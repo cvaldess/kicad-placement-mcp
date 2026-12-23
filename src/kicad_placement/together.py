@@ -76,7 +76,7 @@ import shapely
 
 from . import place as P
 from .joint import GRID, Link, filtered, lay, links, shut_in, tied_pads
-from .local_routing import CLEARANCE, HALF_TRACK, MARGIN, STEP, distances, length, on_front
+from .local_routing import MARGIN, STEP, distances, length, on_front, track_room
 from .model import Board, Footprint, Pad, is_ground
 from .orient import NO_ROUTE, rotations
 from .passes import room, tight_passes
@@ -95,6 +95,8 @@ COARSE, FINE = 0.1, 0.025    # mm of the two grids
 SITES = 600            # cheapest sites of each part
 BEAM, POOL = 150, 600  # combinations kept at each step, and at the last one
 WIDER = 2              # ...times this, and as many finalists, for a group of more than GROUP_MAX (F61)
+BEHIND = 1.25          # mm: the bulk capacitor right behind the small one (F72): on finished boards, 0.2 to 1.2
+PAIR_TRIES = 16        # sites of the small capacitor of a converter's input, each with the best one left for the big (F72)
 FINALISTS, REFINED, SETTLED = 16, 8, 3    # measured on the coarse grid; searched again on the fine one; finished
 STAY_REACH = 1.0       # mm further than its rule allows that a part is looked for, if they cannot all meet theirs (F67)
 DETOUR = 1.5           # mm: a track to its pin this much longer than straight goes round something
@@ -135,14 +137,14 @@ def _hits(x0, y0, x1, y1, b) -> np.ndarray:
     return first < last
 
 
-def _barred(a, b, own) -> np.ndarray:
-    """`local_routing.blocks` with boxes: pad `own` stands in the shortest line between `a` and `b`."""
+def _barred(a, b, own, m: float) -> np.ndarray:
+    """`local_routing.blocks` with boxes: pad `own` stands less than `m` mm (`track_room`) from the shortest line between
+    `a` and `b`."""
     def ends(a0, a1, b0, b1):
         mid = (np.maximum(a0, b0) + np.minimum(a1, b1)) / 2
         return np.where(a1 < b0, a1, np.where(b1 < a0, a0, mid)), np.where(a1 < b0, b0, np.where(b1 < a0, b1, mid))
     x0, x1 = ends(a[0], a[2], b[0], b[2])
     y0, y1 = ends(a[1], a[3], b[1], b[3])
-    m = HALF_TRACK + CLEARANCE
     return _hits(x0, y0, x1, y1, (own[0] - m, own[1] - m, own[2] + m, own[3] + m)) & \
         ((np.abs(x1 - x0) > 1e-9) | (np.abs(y1 - y0) > 1e-9))
 
@@ -222,12 +224,13 @@ def _sites(board: Board, nets: dict, h: Footprint, obst, raster, assigned: dict,
             np.add.at(cost, i[foreign[j]], P.EXIT_PENALTY)
         for pad, key, m, _, _ in fan:                          # its other pad between this one and the pin
             q = next(p for p in hr.pads if p.number == pad)
-            pin = next(p for p in hs[key[0]].pads if p.number == key[1]).polygon().bounds
+            to = next(p for p in hs[key[0]].pads if p.number == key[1])
+            pin = to.polygon().bounds
             near = np.hypot(X + q.x - m.px, Y + q.y - m.py) <= FAN_RADIUS
             if not near.any():
                 continue
             x0, y0, x1, y1 = _shift(q.polygon().bounds, X, Y)   # its track, across the front of other pins of that IC
-            tx, ty = P._tip(next(p for p in hs[key[0]].pads if p.number == key[1]), hs[key[0]])
+            tx, ty = P._tip(to, hs[key[0]])
             ends = np.stack([np.full(len(X), tx), np.full(len(X), ty), np.clip(tx, x0, x1), np.clip(ty, y0, y1)], axis=1)
             here = np.flatnonzero(near)
             i, j = tree.query(shapely.linestrings(ends[here].reshape(-1, 2, 2)), predicate="intersects")
@@ -235,8 +238,10 @@ def _sites(board: Board, nets: dict, h: Footprint, obst, raster, assigned: dict,
             np.add.at(cost, here[i[others[j]]], IN_THE_WAY)
             for o in hr.pads:
                 if o.copper and o.net != q.net:
-                    cost += (BLOCKED if pins and q.net == power else IN_THE_WAY) * \
-                        (near & _barred(pin, _shift(q.polygon().bounds, X, Y), _shift(o.polygon().bounds, X, Y)))
+                    supply = bool(pins) and q.net == power
+                    cost += (BLOCKED if supply else IN_THE_WAY) * \
+                        (near & _barred(pin, _shift(q.polygon().bounds, X, Y), _shift(o.polygon().bounds, X, Y),
+                                        track_room(board, to, q, o, supply)))
         for number, dest, v, mm in ways:                       # F61: how much longer than straight, with what stays
             q = next(p for p in hr.pads if p.number == number)
             b = q.polygon().bounds
@@ -252,8 +257,8 @@ def _sites(board: Board, nets: dict, h: Footprint, obst, raster, assigned: dict,
     return s[np.argsort(np.round(s[:, 3], 9), kind="stable")], fan
 
 
-def _pair_costs(a: Footprint, b: Footprint, sa: np.ndarray, sb: np.ndarray, fan_a: list, fan_b: list, rules: dict,
-                exempt: set, nets: dict) -> np.ndarray:
+def _pair_costs(board: Board, a: Footprint, b: Footprint, sa: np.ndarray, sb: np.ndarray, fan_a: list, fan_b: list,
+                rules: dict, exempt: set, nets: dict) -> np.ndarray:
     """What each site of `a` with each site of `b` adds to their quick costs: inf if they overlap."""
     out = np.zeros((len(sa), len(sb)))
     nears = [r for r in P._constraints_of(a.ref, rules) if r[0] == "near" and r[2].split(":")[0] == b.ref]
@@ -286,10 +291,10 @@ def _pair_costs(a: Footprint, b: Footprint, sa: np.ndarray, sb: np.ndarray, fan_
                     if not nets.get(p.net):                    # a net of theirs only: nothing that stays pulls them
                         w += P.WEIGHT["signal"] * np.hypot(p.x + dx - q.x, p.y + dy - q.y)
                     pa, qb = _shift(p.polygon().bounds, dx, dy), q.polygon().bounds
-                    own = [_shift(o.polygon().bounds, dx, dy) for o in A.pads if o.copper and o.net != p.net] + \
-                        [o.polygon().bounds for o in B.pads if o.copper and o.net != p.net]
-                    for o in own:                              # the other pad of one of them, between the two
-                        w += (BLOCKED if caps else IN_THE_WAY) * _barred(pa, qb, o)
+                    own = [(o, _shift(o.polygon().bounds, dx, dy)) for o in A.pads if o.copper and o.net != p.net] + \
+                        [(o, o.polygon().bounds) for o in B.pads if o.copper and o.net != p.net]
+                    for o, at in own:                          # the other pad of one of them, between the two
+                        w += (BLOCKED if caps else IN_THE_WAY) * _barred(pa, qb, at, track_room(board, p, q, o, caps))
             ta, tb = _tracks(A, fan_a, sa[ia]), _tracks(B, fan_b, sb[ib])
             for key1, m1, x1, y1, t1, u1 in ta:                # tracks that cross leaving the same IC (F44)
                 for key2, m2, x2, y2, t2, u2 in tb:
@@ -371,6 +376,79 @@ def _search(sites: dict[str, np.ndarray], pairs: dict, order: list[str], beam: i
     if out is not None:
         nodes.sort(key=lambda t: (round(t[0], 6), t[1]))
     return [(cost, dict(zip(order, picks))) for cost, picks, _ in nodes]
+
+
+def small_first(board: Board, pin: str, big: str, small: str, assigned: dict, raster, interior, exempt, served,
+                restr_of) -> tuple[Footprint, Footprint] | None:
+    """F72: capacitors `small` and `big` of a converter's input `pin` placed again, the small one nearer: each of the
+    PAIR_TRIES best sites of the small one, no farther from the pin than the big one is now, with the best site left for
+    the big one; the cheapest pair, neither blocked, the big one at most BEHIND farther from the pin than the small one.
+    One after the other, the first took the site that left the second no good one. None if there is no such pair, or if
+    it costs more than what is there: on two private boards the small one got nearer a buck's pin and the bulk one, that
+    closes its loop, went 3 mm away, or its ground 0.5 mm farther. The raster is left up to date."""
+    ref, _, n = pin.partition(":")
+    hs = board.by_ref()
+    was, h, m = (hs[big], hs[small]), hs[big], hs[small]
+    # (in a SoC's DC/DC both go to the pin alone: its ground pin is the output capacitor's, beyond the switch pin: F55)
+    inside = {x.loop[0] for x in board.footprints if P._inside_ic(x, hs) == "own"}
+    rest = [replace(x, returns=()) if x.ref in inside else x for x in board.footprints if x.ref not in (big, small)]
+    stays, obst = replace(board, footprints=rest), P._Obstacles(rest, exempt)
+    q = next(q for q in hs[ref].pads if q.number == n)
+    reach = P.pin_gap(h, hs[ref], n) + max(math.dist((p.x, p.y), (m.x, m.y)) + max(p.width, p.height) / 2 for p in m.pads)
+
+    def serves(c: Footprint, b: Footprint) -> bool:
+        both = replace(board, footprints=rest + [c, b])
+        return 0 < P.pin_gap(b, hs[ref], n) - P.pin_gap(c, hs[ref], n) <= BEHIND and \
+            not any(d["blocked"] for d in decoupling(both, assigned, raster, only={big, small}))
+
+    def cost_of(c: Footprint, b: Footprint) -> float:          # (both on the raster)
+        cost = 0.0
+        for u, v in ((c, b), (b, c)):
+            raster.lift(u)
+            alone = replace(board, footprints=rest + [v])
+            cost += P._score(alone, alone.nets(), u, obst.plus([v]), (ref, n), restr_of(u.ref, u, alone.footprints),
+                             raster, assigned)
+            raster.put(u)
+        return cost
+
+    most = cost_of(m, h) + P.MIN_GAIN
+    for x in was:
+        raster.lift(x)
+    found, _ = _sites(stays, stays.nets(), m, obst, raster, assigned, served, restr_of(small, m, rest),
+                      P._fine_grid(q.polygon().bounds, reach, COARSE))
+    tried, best = [], None
+    for x, y, a, _ in found:
+        if len(tried) == PAIR_TRIES:
+            break
+        if any(math.dist((x, y), t[:2]) + 0.5 * (a != t[2]) < APART / 2 for t in tried):
+            continue
+        c = m.move_to(round(float(x), 6), round(float(y), 6), float(a))
+        if not P._valid(stays, c, obst, interior, restr_of(small, c, rest)):
+            continue
+        tried.append((x, y, a))
+        raster.put(c)
+        there = replace(board, footprints=rest + [c])
+        r = P._place_one(there, there.nets(), h, obst.plus([c]), interior, assigned, served,
+                         restr_of(big, h, there.footprints), raster, unblocked=True)
+        if r is not None:
+            raster.put(r[0])
+            for again in (False, True):        # the small one was placed without its rail: once more, with it there
+                if again:
+                    raster.lift(c)
+                    there = replace(board, footprints=rest + [r[0]])
+                    r2 = P._place_one(there, there.nets(), m, obst.plus([r[0]]), interior, assigned, served,
+                                      restr_of(small, m, there.footprints), raster, unblocked=True)
+                    c = r2[0] if r2 is not None else c
+                    raster.put(c)
+                    if r2 is None:
+                        break
+                if serves(c, r[0]) and (cost := cost_of(c, r[0])) < (best[0] - 1e-6 if best else most):
+                    best = cost, (c, r[0])
+            raster.lift(r[0])
+        raster.lift(c)
+    for x in best[1] if best else was:
+        raster.put(x)
+    return best[1] if best else None
 
 
 def _varied(sites: dict[str, np.ndarray], found: list[tuple], keep: int) -> list[dict]:
@@ -889,8 +967,8 @@ class _Group:
 
         def search(at, beam, keep, extra, step_by_step=False):
             rules = {**self.rules, "constraints": self.rules.get("constraints", []) + extra}
-            pairs = {(u, v): _pair_costs(self.was[u], self.was[v], at[u], at[v], fans[u], fans[v], rules, self.exempt,
-                                         nets) for i, u in enumerate(order) for v in order[i + 1:]}
+            pairs = {(u, v): _pair_costs(self.board, self.was[u], self.was[v], at[u], at[v], fans[u], fans[v], rules,
+                                         self.exempt, nets) for i, u in enumerate(order) for v in order[i + 1:]}
             pairs |= {(v, u): w.T for (u, v), w in pairs.items()}
             found = [f for o in (order, row) for f in
                      _search(at, pairs, o, beam, keep, (lambda pick: out(at, pick)) if step_by_step else None)]
