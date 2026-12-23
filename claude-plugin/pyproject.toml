@@ -1,7 +1,7 @@
 # The plugin's own environment: only the published package, at the version pinned in uv.lock.
 [project]
 name = "kicad-placement-plugin"
-version = "0.1.0a18"
+version = "0.1.0a19"
 description = "Runs the kicad-placement-mcp server for the Claude plugin."
 requires-python = ">=3.12"
-dependencies = ["kicad-placement-mcp==0.1.0a18"]
+dependencies = ["kicad-placement-mcp==0.1.0a19"]
