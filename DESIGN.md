@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F73 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F74 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -637,6 +637,17 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
 6. **Reserve** (F20): a decoupling capacitor with no room within 5 mm of its pin goes as close as possible (up to 16 mm),
    and says so. If that is more than 6 mm from the pin, it no longer decouples it: the capacitor first tries to share a
    pin of its kind that already has one, at a site where it is not blocked (F33). `no_room` always says why.
+
+   **Making room** (F74). Parts are placed in order of what they need to be near, not of size, so a large one may find
+   its room taken. It then lifts parts that are not larger, which are placed again after it. Several ways are tried:
+   lifting only the loosest parts, any but those of a converter's loops, or any at all; leaving it where it was; and
+   taking it back there with those that took its place, and those that took theirs, up to 12. The one that costs less
+   is kept, counting what it costs the parts lifted. One that ends up much worse off may look for room in turn, twice
+   at most. What still has no site stays where it was, if that is on the board, and the others go round it. All this is
+   kept only if it leaves fewer parts on top of others or, if none was, fewer without a site. Not in `conservative`,
+   where each part keeps its own site for itself. On 144 random boards, small and crowded, ten had a part without a
+   site and 23 overlaps; now one has a part without a site, and none has overlaps. On six private boards without their
+   tracks, every part already found a site: nothing changes there.
 7. **Repeated sheets** (M8): a sheet used several times (a channel) gives its parts the same symbol under each sheet
    instance, in the footprints' paths. The first copy is the one with the lowest reference. Another copy counts as a
    copy if its fixed parts (at least two) sit where the first copy's do, all moved alike: one translation and one
@@ -917,3 +928,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F71 | whether a capacitor's own ground pad is in the way was judged with KiCad's default track and clearance, 0.2 mm each, whatever the board. With 0.15 mm of clearance, `measure` told as blocked a capacitor whose track then went straight. With supply tracks of 0.4 mm, it missed two that had to go round. And on a board with its parts still beside it, it told 42 capacitors as blocked, over 40 mm away from their pins | the clearance and track width of each net's class are used; nothing is blocked where there is no way on the front, or beyond 8 mm |
 | F72 | on the input pin of a converter, the 10 µF took the site at the pin and the 100 nF went behind it, 1.95 mm away; on finished boards the small one is nearer | when the bulk one ends up nearer, the two are placed again as a pair, the small one nearer the pin; not if a "near" rule ties either of them |
 | F73 | on a board just created with its project, before the parts are brought from the schematic, `measure`, `orient` and `place` stopped with an error of a library's that said nothing ("Array should be of object dtype"); eight private boards were like that. A constraint naming a part that is not on the board stopped them too, with only its reference (`KeyError`) | they say that the board has no parts and which KiCad menu brings them. A constraint naming what is not there is told and not applied, as `decoupling` rules already were, and the others are |
+| F74 | on a board already routed, placed again from scratch, the small parts took the room left between the tracks, and an inductor, two diodes and four large capacitors found none. They were left where they were, no one counted on them, and the others went on top: 14 overlaps, on another board shorts too. `place` said not to apply it | a part without a site takes it from others not larger, that are placed again; if there is none, it stays where it was and the others go round it |

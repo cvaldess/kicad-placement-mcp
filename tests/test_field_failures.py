@@ -3180,3 +3180,53 @@ def test_f73_a_separate_goes_on_with_the_rest_and_patterns_and_barriers_are_kept
     names = [{"type": "near", "a": f"C1:C2/{n}", "b": "U1", "max": 9} for n in ("1", "")] + \
         [{"type": "separate", "a": [x], "b": ["U1"], "min": 0} for x in ("C1:1", "C2:1", "C2")]
     assert applicable(joined, {"constraints": names})[1] == []
+
+
+def _f74_board(c1=(40, 5, 0.0), r1=(40, 10, 0.0), pocket=True):
+    """U1 at (10, 10) with VDD and SIG on its right, before a gap where R1 (1206) just fits, and nothing else with it.
+    C1 (100 nF, 0402) is placed first, at VDD, in the middle of it. `pocket`: a second gap below, only for C1."""
+    def block(ref, x0, y0, x1, y1):
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        return Footprint(ref, "", "WALL", x, y, 0.0, "F", [_pin("1", "", x, y, "no_connect")], box(x0, y0, x1, y1))
+    u1 = Footprint("U1", "", "IC", 10, 10, 0.0, "F",
+                   [_pin("1", "VDD", 11.6, 9.75, "power_in"), _pin("2", "SIG", 11.6, 10.25, "bidirectional"),
+                    _pin("3", "GND", 8.4, 10, "power_in")], box(7.8, 8, 12.2, 12))
+    walls = [block("U2", 12.3, 1, 19, 8.95), block("U3", 16.9, 9, 19, 19), block("U4", 1, 1, 7.7, 19), block("U5", 7.8, 1, 12.2, 7.9),
+             block("U6", 12.3, 11.05, 16.8, 12.4 if pocket else 19), block("U7", 7.8, 12.1, 12.2, 19)]
+    if pocket:
+        walls += [block("U8", 12.3, 13.6, 16.8, 19), block("U9", 14.6, 12.45, 16.8, 13.55)]
+    return Board("x", "", [u1, *walls, _small("C1", "100n", ("VDD", "GND"), 0.48, (0.56, 0.62), (0.91, 0.46), c1),
+                           _small("R1", "10", ("SIG", "OUT"), 1.45, (1.0, 1.75), (2.2, 1.0), r1)], box(0, 0, 20, 20))
+
+
+@pytest.mark.parametrize("at", [{}, {"c1": (13.45, 13.0, 0.0), "r1": (14.55, 10.0, 0.0)}], ids=["beside_the_board", "finished"])
+def test_f74_a_large_part_without_a_site_lifts_the_small_one_in_it(at):
+    """F74 (two private boards, already routed, placed again from scratch): the small parts, placed first, took the room
+    of the large ones. These were left where they were, and since no one counted on them, the others went on top: 14
+    overlaps on one of the boards. Now the large part takes its site and the small one looks for another."""
+    from kicad_placement.place import place
+    board = _f74_board(**at)
+    done, placed, no_room = place(board, {})
+    why = {c.ref: c.reason for c in placed}
+    assert no_room == [] and verify(done).overlaps == [] and set(why) == {"C1", "R1"}
+    hs = done.by_ref()
+    assert hs["R1"].y < 11 < 12.4 < hs["C1"].y and "R1 needed the room" in why["C1"]
+
+
+def test_f74_what_does_not_fit_beside_the_board_changes_nothing():
+    """F74: with room for only one of the two, and R1 beside the board, the one placed is the same as before."""
+    from kicad_placement.place import place
+    done, placed, no_room = place(_f74_board(pocket=False), {})
+    assert (no_room, [c.ref for c in placed]) == (["R1"], ["C1"]) and verify(done).overlaps == []
+
+
+def test_f74_a_part_that_stays_for_lack_of_a_site_is_an_obstacle():
+    """F74: with room for only one, and C1 there without a site that meets its rules, C1 stays where it was and R1, that
+    went on top of it, does not: the report tells both."""
+    from kicad_placement.place import place
+    board, rep = _f74_board(c1=(14.5, 10.0, 0.0), pocket=False), {}
+    rules = {"constraints": [{"type": "zone", "refs": ["C1"], "rect": [1, 1, 5, 5]}]}
+    done, placed, no_room = place(board, rules, report=rep)
+    assert no_room == ["C1", "R1"] and not placed and verify(done).overlaps == []
+    assert "it stays where it was, and the others go round it" in rep["no_room"]["C1"]
+    assert done.by_ref()["C1"] == board.by_ref()["C1"] and "stays" not in rep["no_room"]["R1"]

@@ -112,6 +112,10 @@ FB_STRETCH = 0.05          # `conservative`: what complied does not move if it g
                            # short, F25)
 NUDGE_MAX = 0.5            # `conservative` (F26): a pad on foreign copper first tries to move the minimum, up to this,
 NUDGE_STEP = 0.05          # with this step and the same rotation (C34 of a private board, 0.155 from ETH_TXP: 0.05 was enough)
+NO_SITE = 50.0             # cost of a part lifted for a larger one that finds no other site at once (F74)
+BACK_MAX = 12              # parts taken back at once to where they were, for one without a site (F74)
+LIFTS = 2                  # times a part is lifted for others at most (F74)
+WORSE = 3.0                # cost a part lifted for another gains, for it to make room for itself in turn (F74)
 NEAR_STEP = 0.025          # mm: F54, the grid a broken "near" is looked for again on, round the site chosen
 NEAR_REACH = 0.25          # mm: how far from it
 
@@ -578,8 +582,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                 pending.remove(ref)
                 continue
         if r is None:
-            reasons[ref] = (f"decoupling of {where}: does not fit at ≤ {DECOUPLING_RADIUS - 1:g} mm, nor as a reserve "
-                            f"at ≤ {RADII[-1]:g} mm")
+            reasons[ref] = _no_site(pins)
             continue
         cand, _, detail, pin, _ = r
         d = min(math.dist((cand.x, cand.y), t) for _, t in pins)          # like the filter: the centre, to the tip
@@ -593,6 +596,199 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
         done[ref] = Placed(ref, round(cand.x, 3), round(cand.y, 3), cand.angle, reason, detail)
         pending.remove(ref)
     no_room = pending
+    # F74: a part without a site was left where it was, and no one counted on it: the others went on top (a private board,
+    #      from scratch: 14 overlaps on an inductor, two diodes and four large capacitors). The small ones, placed before,
+    #      had taken the room: they make way for it. What still has no site stays where it was, and the rest go round it
+    home: set[str] = set()
+    rank = {ref: k for k, ref in enumerate(pend)}
+
+    def area(h: Footprint) -> float:
+        return round(h.body(0).area, 6)
+
+    def lift(c: Footprint) -> None:
+        placed[:] = [x for x in placed if x is not c]
+        raster.lift(c)
+        done.pop(c.ref)
+        if c.ref not in tied and c.ref in assigned:              # it may go to another pin: the one it had is free
+            pin = assigned.pop(c.ref)
+            if pin not in assigned.values():
+                served.discard(tuple(pin.split(":", 1)))
+
+    def put(ref: str, r: tuple, note: str = "") -> None:
+        cand, reason, detail, pin, _ = r
+        if pin:
+            served.add(pin)
+            assigned.setdefault(ref, f"{pin[0]}:{pin[1]}")
+        placed.append(cand)
+        raster.put(cand)
+        done[ref] = Placed(ref, round(cand.x, 3), round(cand.y, 3), cand.angle, reason + note, detail)
+
+    def site(ref: str, among: list[Footprint]) -> tuple | None:
+        """The best site for `ref` among those placed: as always and, for a decoupling capacitor, as a reserve."""
+        if ref in waits and waits[ref] not in {h.ref for h in among}:
+            return None
+        current, h = replace(board, footprints=among), pend[ref]
+        args = (current, current.nets(), h, _Obstacles(among, exempt), interior, assigned, served, constraints(ref, h, among),
+                raster)
+        r = _place_one(*args, claimed=claimed)
+        if r is None and _decoupling_of(h, nets0, assigned):
+            r = _place_one(*args, reserve=True)
+        return r
+
+    def over(c: Footprint, some: list[Footprint]) -> list[Footprint]:
+        return [x for x in some if not _fits_exactly(c, _Obstacles([x], exempt))]
+
+    def state() -> tuple:
+        return list(placed), dict(done), dict(assigned), set(served)
+
+    def back_to(was: tuple) -> None:
+        there, now = {id(c) for c in was[0]}, {id(c) for c in placed}
+        for c in placed:
+            if id(c) not in there:
+                raster.lift(c)
+        for c in was[0]:
+            if id(c) not in now:
+                raster.put(c)
+        placed[:] = was[0]
+        for mine, its in zip((done, assigned, served), was[1:]):
+            mine.clear()
+            mine.update(its)
+
+    def cost_of(c: Footprint) -> float:
+        others = [x for x in placed if x is not c]
+        current = replace(board, footprints=others)
+        raster.lift(c)
+        v = _score(current, current.nets(), c, _Obstacles(others, exempt),
+                   tuple(assigned[c.ref].split(":", 1)) if c.ref in assigned else None,
+                   constraints(c.ref, c, others), raster, assigned)
+        raster.put(c)
+        return v
+
+    def as_it_was(ref: str, among: list[Footprint]) -> tuple | None:
+        """Where `ref` was, if it complies there, as one more site."""
+        h, current = pend[ref], replace(board, footprints=among)
+        ob, restr = _Obstacles(among, exempt), constraints(ref, h, among)
+        if ref in waits and waits[ref] not in {x.ref for x in among} or _failure(current, h, ob, interior, restr) is not None:
+            return None
+        nets = current.nets()
+        net = _decoupling_of(h, nets0, assigned)
+        pins = [k for k, _ in _target_pins(current, nets, h, net, assigned, served)] if net else []
+        pin = min(pins, key=lambda k: _pin_distance(current, [k], h)) if pins else None
+        objs, reason = _targets(current, h, nets, f"{pin[0]}:{pin[1]}" if pin else None)
+        detail = _evaluate(_window(current, h, objs, raster), h, objs)[1] if objs else ""
+        return h, f"{reason}, where it was", detail, pin, _score(current, nets, h, ob, pin, restr, raster, assigned)
+
+    def all_back(ref: str) -> list[str]:
+        """`ref` and those on the site it had, and on the sites these had, and so on: on a finished board there is room
+        for them all there. Empty if it takes a part that cannot be lifted, or more than BACK_MAX."""
+        refs = [ref]
+        for x in refs:
+            for c in over(pend[x], placed):
+                if c.ref not in done or c.ref in laid:
+                    return []
+                if c.ref not in refs:
+                    refs.append(c.ref)
+            if len(refs) > BACK_MAX:
+                return []
+        return refs
+
+    def make_room(todo: list[str]) -> list[str]:
+        """Places `todo` lifting parts not larger, that are placed again after it → those still without a site. Of the
+        ways found, the one that costs less, with what it costs those lifted."""
+        moved: dict[str, list[str]] = {}                         # part lifted → for which ones
+        todo, left = sorted(todo, key=lambda x: (-area(pend[x]), rank[x])), []
+        while todo:
+            ref = todo.pop(0)
+            note = f" (placed again: {moved[ref][-1]} needed the room)" if ref in moved else ""
+            smaller = [c for c in placed if c.ref in done and c.ref not in laid and area(c) <= area(pend[ref])
+                       and len(moved.get(c.ref, ())) < LIFTS]    # (so that it ends)
+            loose = [c for c in smaller if c.ref not in assigned and not _constraints_of(c.ref, rules)]
+            cold = [c for c in smaller if c.ref not in hot and c.ref not in outs]
+            ways, was, best = [], state(), None
+            for some in ([], loose, cold, smaller):              # first those that matter least where they are
+                refs = {c.ref for c in some}
+                if not some or refs != {c.ref for c in ways[-1][1]}:
+                    ways.append((site(ref, [c for c in placed if c.ref not in refs]), some))
+            ways.append((as_it_was(ref, _without(placed, over(pend[ref], smaller))), smaller))
+            tries, seen = [], set()
+            for r, some in ways:
+                if r is None or (at := (r[0].x, r[0].y, r[0].angle)) in seen:
+                    continue
+                seen.add(at)
+                out = over(r[0], some)
+                rest = _without(placed, out)
+                if _rules_failure(replace(board, footprints=rest), r[0], constraints(ref, pend[ref], rest)) is None:
+                    tries.append((r, out))
+            if len(back := all_back(ref)) > 1:
+                tries.append((None, [c for c in placed if c.ref in back]))
+            for r, out in tries:
+                cost0, without = {c.ref: cost_of(c) for c in out}, []
+                for c in out:
+                    lift(c)
+                if r is not None:
+                    put(ref, r, note)
+                for x in back if r is None else [c.ref for c in sorted(out, key=lambda x: (-area(x), rank[x.ref]))]:
+                    again = [y for y in (None if r is None else site(x, placed), as_it_was(x, placed)) if y is not None]
+                    if again:
+                        put(x, min(again, key=lambda y: round(y[4], 6)),
+                            note if x == ref else f" (placed again: {ref} needed the room)")
+                    else:
+                        without.append(x)
+                mine = {c.ref: (c, cost_of(c)) for c in list(placed) if c.ref == ref or c.ref in cost0}
+                cost = sum(v for _, v in mine.values()) - sum(cost0.values()) + NO_SITE * len(without)
+                if not (r is None and without) and (best is None or cost < best[0] - 1e-6):
+                    for x, (c, v) in mine.items() if r is not None else ():  # much worse off: they too look for room
+                        if x != ref and v > cost0[x] + WORSE:
+                            lift(c)
+                            without.append(x)
+                    best = cost, state(), without, out
+                back_to(was)
+            if best is None:
+                left.append(ref)
+                continue
+            back_to(best[1])
+            for c in best[3]:
+                moved.setdefault(c.ref, []).append(ref)
+            todo = sorted(todo + best[2], key=lambda x: (-area(pend[x]), rank[x]))
+        return left
+
+    def stay_home(todo: list[str]) -> list[str]:
+        """Leaves `todo` where they were and places again what is on them → those beside the board, in no one's way."""
+        todo, left = list(todo), []
+        while todo:
+            ref = todo.pop(0)
+            h = pend[ref]
+            if board.outline is not None and not board.outline.intersects(h.body(0)):
+                left.append(ref)
+                continue
+            out = over(h, [c for c in placed if c.ref in done])
+            for c in out:
+                lift(c)
+            placed.append(h)
+            raster.put(h)
+            home.add(ref)
+            for c in sorted(out, key=lambda x: (-area(x), rank[x.ref])):
+                if (r := site(c.ref, placed)) is not None:
+                    put(c.ref, r, f" (placed again: {ref}, without another site, stays there)")
+                else:
+                    todo.append(c.ref)
+        return left
+
+    if no_room and not conservative:
+        was, on = state(), sum(bool(over(pend[x], [c for c in placed if c.ref in done])) for x in no_room)
+        left = stay_home(make_room(no_room))
+        if (0, len(left) + len(home)) >= (on, len(no_room)):     # it only changed which ones are out: as they were
+            back_to(was)
+            home.clear()
+            left = stay_home(no_room)
+        no_room = sorted(set(left) | home, key=rank.get)
+        nets = replace(board, footprints=placed).nets()
+        for ref in no_room:
+            if ref not in reasons:
+                net = _decoupling_of(pend[ref], nets0, assigned)
+                pins = _target_pins(board, nets, pend[ref], net, assigned, served) if net else []
+                reasons[ref] = _no_site(pins) if pins else _why(board, nets, pend[ref], constraints(ref, pend[ref], placed))
+        obst = _Obstacles(placed, exempt)
     if conservative:                           # no site where it complies: it stays where it was and says why
         shorts = [r for r in no_room if r in shorted]          # F26: a short does not "stay": no room, and it says so
         reasons = {r: f"where it was: {why[r]}; {reasons.get(r) or 'no site where it complies'}" for r in shorts}
@@ -610,6 +806,18 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
     # 2) improvement: lift each part and re-place it with all the others already placed (fixes the greedy chains)
     for _ in range(improvements):
         changed = False
+        for ref in list(no_room) if not conservative else ():    # F74: what the others leave now, for those without a site
+            h = next((c for c in placed if c.ref == ref), None)
+            if h is not None:
+                raster.lift(h)
+            if (r := site(ref, [c for c in placed if c is not h])) is not None:
+                placed[:] = [c for c in placed if c is not h]
+                put(ref, r)
+                home.discard(ref)
+                no_room = [x for x in no_room if x != ref]
+                changed = True
+            elif h is not None:
+                raster.put(h)
         for ref in list(done):
             if ref in laid:                    # M9: the line is the criterion, not its cost
                 continue
@@ -652,7 +860,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
         if not changed:
             break
 
-    result = replace(board, footprints=placed + [pend[r] for r in no_room])
+    result = replace(board, footprints=placed + [pend[r] for r in no_room if r not in home])
     listing = list(done.values())
     rotate = set(done) - staying - set(nudged) - laid   # what stays (or is nudged) keeps its rotation; M9, its line
     if orient_at_end and rotate:
@@ -755,7 +963,8 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
         elif not any(r[0] == "near" for r in _constraints_of(ref, rules)) and (a := gate_warning(pend[ref], nets0)):
             warnings.append(a)
     if report is not None:
-        report["no_room"] = {r: reasons.get(r, "") for r in no_room}
+        report["no_room"] = {r: reasons.get(r, "") + ("; it stays where it was, and the others go round it" if r in home else "")
+                             for r in no_room}
         report["warnings"] = warnings
     if listing:
         refs = [c.ref for c in listing]
@@ -1211,11 +1420,22 @@ def _replicate(board: Board, result: Board, done: dict, pend: dict, rotate: set,
 _farads = farads
 
 
+def _without(some: list[Footprint], out: list[Footprint]) -> list[Footprint]:
+    refs = {c.ref for c in out}
+    return [c for c in some if c.ref not in refs]
+
+
 def _why(board: Board, nets: dict, h: Footprint, restr) -> str:
     """Why a part (not a decoupling capacitor) is left without a site (F20)."""
     if not _destinations(nets, h, None) and not any(r[0] == "near" for r in restr):
         return "nothing to get close to: its nets have nothing placed and no \"near\" ties it"
     return f"no free room within {RADII[-1]:g} mm of its connections that complies with the rules"
+
+
+def _no_site(pins) -> str:
+    """The same, for a decoupling capacitor of `pins`."""
+    return (f"decoupling of {', '.join(f'{k[0]}:{k[1]}' for k, _ in pins)}: does not fit at ≤ {DECOUPLING_RADIUS - 1:g} mm, "
+            f"nor as a reserve at ≤ {RADII[-1]:g} mm")
 
 
 def _decoupling_of(h: Footprint, all_nets: dict, assigned: dict | None = None) -> str | None:
