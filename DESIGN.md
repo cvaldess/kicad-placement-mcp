@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F74 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F75 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -235,7 +235,8 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
 - Feedback pins (F8: FB/VFB/ADJ/SENSE, or a net named *FB*), reset pins (F22: NRST, RESET, RST, MCLR, CHIP_PU, on the
   IC that receives it) and transistor control pins (F24: G/GATE/B/BASE, for a resistor to ground, supply or source)
   are targets with extra weight, like a decoupling pin. So is a converter's switch pin, for the switch pad of its
-  inductor (F47), and the pin a supply ferrite filters, for its pad on that side (F51).
+  inductor (F47), the pin a supply ferrite filters, for its pad on that side (F51), and the pin that each part of F75
+  belongs at (see Placement).
 - Vision (the assistant looking at the render) is only a second opinion for doubtful cases: it missed C8 too.
 - **The rotations follow the part served** (`orient.rotations`). An RF chip is sometimes turned 45° so that its RF pin
   faces the antenna, and its capacitors then go along its sides, at 45° too. Each passive tries the four quarter turns
@@ -355,6 +356,29 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    boards the 100 nF went from 1.9 to 0.9 mm (a radio SoC's DC/DC) and from 2.2 to 0.8 mm (a buck).
    In a SoC's DC/DC this step takes both to the pin alone, without the pull of the converter's ground pad (F55). Taking
    that pull away everywhere made the rest of the search find worse places on the same board, so the other steps keep it.
+   **Parts that belong at a pin** (F75, `verify.mark_homes`). For track length, any point of a line costs the same, so
+   a part between two others went anywhere along it. Placed again from scratch, on a private board the 33 Ω in series
+   with four clocks went 6, 11, 15 and 59 mm from the pins that drive them (the designer: 1.4 to 3.4), and on another
+   the capacitor that filters an ADC input 24 mm from its pin (1.0). Comparing the tool with the designers part by
+   part, in most kinds of part it was as near the IC as they were, or nearer. These were the exceptions, and now their
+   pad pulls to its pin like a feedback resistor's (weight 3):
+   - a resistor of 10 to 120 Ω in series with a line, at the only pin that drives it, by the types of the pins (output
+     or tri-state on one side, none on the other). It ends the line at its source. Between two bidirectional pins, or a
+     bidirectional pin and a connector, there is no telling which end drives, and it is placed as before;
+   - a resistor in series with the gate or base of a transistor, at that pin (F24 is the one from the gate to ground);
+   - a capacitor between two pins of one IC, at both: the bootstrap one of a buck, the filter of a differential input;
+   - a capacitor to ground on the net of a single IC pin that reads it or hangs from it: the RC filter of an ADC input,
+     a soft-start or a reference pin. Not if the net also has a connector, a transistor, a crystal, an inductor or a
+     capacitor in series, as it may be theirs.
+
+   Which part goes at which pin is decided once, on the whole board. The rules rule: with a `near` to something else, or a
+   `decoupling` rule, the part is placed as before. A differential pair (F64) goes, as one part, where its two resistors
+   would. On the 9 comparison boards no rule is broken nor any capacitor blocked that was not before, and no score
+   changes by more than 1 %. The four resistors go 1.7 to 2.8 mm from their pins, the ADC's capacitor 0.9, and the
+   100 nF across the thermocouple inputs of BY1515 go from 4.9 to 0.7 (the designer: 0.7). The price is on one buck: its
+   bootstrap capacitor went from 5.1 to 2.7 mm, and four more pairs of its tracks cross, three of which cross in the
+   designer's placement too. With half that weight for the capacitors it stayed at 5.1 mm, and a filter capacitor went
+   from 1 to 9 mm.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -690,6 +714,8 @@ For placements done by hand: it starts from the current one.
 - A pad on foreign copper first tries the smallest nudge (0.05 mm grid up to 0.5 mm, same rotation); a short circuit
   never stays (F26).
 - A feedback-pin resistor that complied does not move away from its pin (F8).
+- A part that belongs at a pin (F75) has to gain three times as much to move, as the cost counts that pin three times.
+  Without that, four capacitors 2.3 mm from their pins moved to 0.6 on a finished board.
 - The two series parts of a differential pair that are side by side (F64) stay so: they move together or not at all.
   Those that are not are told by `measure`, and are no reason to move them: on a routed board, two filter resistors
   1 mm off level were not worth it.
@@ -797,8 +823,9 @@ times including reading the board.)
 - The decoupling "rail" is calibrated on few cases; the weight of the "on the path" term on one (C8).
 - Test points move only by rule; they need their own criterion (pairs, "pad on the track").
 - Rules that depend on a track ("next to the RMII track") and routing notes are not modelled.
-- Input RC filters have no criterion of their own, only the `decoupling` rule. An automatic one ("to the only IC pin
-  that receives the net") would take crystal capacitors next to the microcontroller instead of the crystal.
+- Of an RC filter only the capacitor has a criterion of its own (F75); the resistor is placed by track length. Which pin
+  drives a line is known only by the types of the pins: without them (a KiCad 5 board, or symbols with all their pins
+  bidirectional) a series resistor is placed as before.
 - One side; anchors are not placed; flipping through IPC is untested.
 - The switch node (F47) is measured by its gap only, and a converter's loops (F49) by the gap from each capacitor's
   ground pad to the converter's ground pad: no loop area, one layer, and the ground through the pour.
@@ -929,3 +956,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F72 | on the input pin of a converter, the 10 µF took the site at the pin and the 100 nF went behind it, 1.95 mm away; on finished boards the small one is nearer | when the bulk one ends up nearer, the two are placed again as a pair, the small one nearer the pin; not if a "near" rule ties either of them |
 | F73 | on a board just created with its project, before the parts are brought from the schematic, `measure`, `orient` and `place` stopped with an error of a library's that said nothing ("Array should be of object dtype"); eight private boards were like that. A constraint naming a part that is not on the board stopped them too, with only its reference (`KeyError`) | they say that the board has no parts and which KiCad menu brings them. A constraint naming what is not there is told and not applied, as `decoupling` rules already were, and the others are |
 | F74 | on a board already routed, placed again from scratch, the small parts took the room left between the tracks, and an inductor, two diodes and four large capacitors found none. They were left where they were, no one counted on them, and the others went on top: 14 overlaps, on another board shorts too. `place` said not to apply it | a part without a site takes it from others not larger, that are placed again; if there is none, it stays where it was and the others go round it |
+| F75 | placed from scratch, the resistor in series with a clock went anywhere along its line, up to 59 mm from the pin that drives it (the designer: 2.2), and the capacitor that filters an ADC input 24 mm from its pin (1.0): for track length, any point of a line costs the same | series resistors at the pin that drives the line or at the gate, capacitors between two pins of an IC at both, and filter capacitors at the pin that reads them pull to that pin like a feedback resistor |

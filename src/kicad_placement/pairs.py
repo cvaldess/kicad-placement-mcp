@@ -268,9 +268,9 @@ def flipped(c: Footprint) -> Footprint:
     """The pair with each part where the other one was, the same way round: the P line on the other side."""
     h, m = split(c)
     (x, y), (z, w) = _middle(h), _middle(m)
-    return _weld(h.move_to(round(h.x + z - x, NM), round(h.y + w - y, NM)),
-                 m.move_to(round(m.x + x - z, NM), round(m.y + y - w, NM)), c.x, c.y, c.angle,
-                 twins=[t[0] for t in c.twins])
+    f = _weld(h.move_to(round(h.x + z - x, NM), round(h.y + w - y, NM)),
+              m.move_to(round(m.x + x - z, NM), round(m.y + y - w, NM)), c.x, c.y, c.angle, twins=[t[0] for t in c.twins])
+    return replace(f, homes=c.homes)                         # F75: at the same pins
 
 
 def like(c: Footprint, other: Footprint) -> Footprint:

@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from .model import Footprint, Pad, Board, frame, is_ground
 from .local_routing import MARGIN, Raster, Window, blocks, gap, length, track_room
 from .verify import (_constraint, separations, separation, EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
-                     mark_not_decoupling, mark_switch, decoupling_rules, loop_return, applicable,
+                     mark_not_decoupling, mark_switch, mark_homes, home_pin, decoupling_rules, loop_return, applicable,
                      is_connector, is_source, feeds, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
                      decoupling_net, rf_choke, rf_series_ends, tee_line, tee_margin, switch_pin, filter_feed)
 from .copper import AREA_MIN, BoardCopper, laid
@@ -33,6 +33,8 @@ WEIGHT = {"pin": 1.5, "rail": 1.0, "signal": 1.0, "power": 0.7, "on_path": 0.5,
           "return": 1.5,   # ground pad of a converter's input capacitor, to its ground pad: the other end of its pin (F49)
           "return_out": 2.0}   # …and of its output one, placed after its inductor (F49: with 1, last of the
                                # three, the nPM1300's ended 3.4 mm from PVSS1; with 2, 2.9, and the input ones stay)
+HOME = {"drives": "next to {}, which drives it", "joins": "between the pins it joins, {}",   # F75 (`home_pin`)
+        "serves": "next to the pin it serves, {}"}
 BLOCKING = 2.0             # mm of cost if the part itself gets in the way of a path
 AS_LAID = 0.2              # mm over the straight line: a track laid this short does not go round the part's other pad (F70)
 NO_ROUTE = 10.0            # mm of cost if there is no route inside the window
@@ -86,6 +88,9 @@ def served(nets: dict, h: Footprint, ics=()) -> list[Footprint]:
         if gp is not None:
             signal.append(gp[0])
             continue
+        if (at := home_pin(h, p, nets)) is not None:
+            signal.append(at[0])
+            continue
         others = [hh for hh, _ in nets.get(p.net, []) if hh.ref != h.ref]
         (power if _is_power_net(p.net, nets) else signal).extend(others)
     return signal or power
@@ -136,7 +141,7 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
            only: set[str] | None = None) -> tuple[Board, list[Change]]:
     """`only`: limit to these references (the rest is not rotated, but counts as surroundings)."""
     rules, _ = applicable(board, rules)                             # F73 (`verify` tells which are not)
-    board = mark_switch(mark_not_decoupling(board, rules))          # F34, F49
+    board = mark_homes(mark_switch(mark_not_decoupling(board, rules)), rules)      # F34, F49, F75
     fixed = set(rules.get("anchors", []))
     assigned = assign_decoupling(board, decoupling_rules(board, rules))   # the rules' ones rule (F48: and the "near"
                                                                           # ones); the rest, F13
@@ -321,7 +326,7 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
             hh, q = min(others, key=lambda t: math.dist((t[1].x, t[1].y), (h.x, h.y)))
             objs.append(Target(rail.number, q, WEIGHT["power"], f"{rail.net.rsplit('/', 1)[-1]} → {hh.ref}"))
         return objs, f"next to the power pin {ic.ref}:{pin.number} it filters"
-    objs, fbs, gates, sws = [], [], [], []
+    objs, fbs, gates, sws, homes = [], [], [], [], []
     for p in h.pads:
         if not p.net or is_ground(p.net):
             continue
@@ -340,6 +345,11 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
             objs.append(Target(p.number, gp[1], WEIGHT["fb"], f"gate {gp[0].ref}:{gp[1].number}"))
             gates.append(f"{gp[0].ref}:{gp[1].number}")
             continue
+        if (at := home_pin(h, p, nets)) is not None:         # F75: at the pin it belongs to
+            ic, q, kind = at
+            objs.append(Target(p.number, q, WEIGHT["fb"], f"{kind} {ic.ref}:{q.number}"))
+            (gates if kind == "gate" else homes).append(f"{ic.ref}:{q.number}")
+            continue
         others = [(hh, q) for hh, q in nets.get(p.net, []) if hh.ref != h.ref]
         if not others:
             continue
@@ -353,6 +363,8 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
         return objs, f"next to the FB pin {', '.join(fbs)}"
     if gates:
         return objs, f"next to the control pin {', '.join(gates)}"
+    if homes:
+        return objs, HOME[h.homes[0][3]].format(" and ".join(dict.fromkeys(homes)))
     if (ends := rf_series_ends(h, nets)) is not None:
         (ha, a), (hb, b) = ends
         return objs, f"on the RF line {ha.ref}:{a.number}–{hb.ref}:{b.number}"

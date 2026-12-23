@@ -47,8 +47,8 @@ from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _coun
                      fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone, applicable,
                      mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin,
                      rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
-                     Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing, switch_pin, mark_switch,
-                     decoupling_rules, loop_return, filter_feed, is_bridge, own_nets, separations,
+                     Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing, switch_pin, mark_switch, mark_homes,
+                     home_pin, decoupling_rules, loop_return, filter_feed, is_bridge, own_nets, separations,
                      separation, part_geom, _constraint)
 
 PREFIXES = PASSIVE_PREFIXES
@@ -223,7 +223,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
     """`place`, with the pairs already as one part. `beside` (F64): for each part whose pair does not move, the sites
     next to it."""
     beside = beside or {}
-    board = mark_switch(mark_not_decoupling(board, rules))   # F34, F47
+    board = mark_homes(mark_switch(mark_not_decoupling(board, rules)), rules)   # F34, F47, F75
     threshold = (CONSERVATIVE_THRESHOLD if conservative else MIN_GAIN) if threshold is None else threshold
     pend = {h.ref: h for h in board.footprints if h.ref in movable}
     placed = [h for h in board.footprints if h.ref not in movable]
@@ -835,6 +835,8 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
             required = threshold * max(1, len(h.twins))              # F64: a pair costs what its two parts do
             gain = now - r[4] if r else 0.0
             if ref in complied and r:                                # it complied where it was: moving it has a price
+                if h.homes:                                          # F75: the cost counts its pin three times, so it
+                    required *= WEIGHT["fb"]                         # has to gain three times as much
                 required += MOVE_PENALTY * max(1, len(h.twins)) * math.dist((r[0].x, r[0].y), (pend[ref].x, pend[ref].y))
                 # F44: and the crossings leaving an IC do not move it (the designer's finished boards keep 0 to 22)
                 gain -= CROSS_PENALTY * (_crossings_of(current, nets, h, pin, assigned)
@@ -2206,6 +2208,9 @@ def _destinations(nets, h, power_net) -> dict[str, list[tuple[float, tuple[float
         gp = gate_pin(h, p, nets)
         if gp is not None:                                            # F24: to its gate (or base), with the same weight
             out[p.number] = [(WEIGHT["fb"], (gp[1].x, gp[1].y))]
+            continue
+        if (at := home_pin(h, p, nets)) is not None:                  # F75: to the pin it belongs to, likewise
+            out[p.number] = [(WEIGHT["fb"], (at[1].x, at[1].y))]
             continue
         pts = [(q.x, q.y) for _, q in nets.get(p.net, [])]
         if pts:

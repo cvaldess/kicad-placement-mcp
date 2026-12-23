@@ -1430,6 +1430,130 @@ def gate_warning(h: Footprint, nets) -> str | None:
     return None
 
 
+# ------------------------------------------------------------------ the parts that go at one pin (F75)
+
+SERIES_OHMS = (10.0, 120.0)            # Ω: a resistor in series with a line that ends it at its driver
+DRIVES = ("output", "tri_state")       # pin types that say which end of a line drives it
+
+
+def _is_ic(h: Footprint) -> bool:
+    return len(h.pads) >= 5 and not is_connector(h) and not is_resistor_array(h)
+
+
+def _signal_pads(h: Footprint, nets) -> bool:
+    """Two pads on two nets, neither ground nor a supply."""
+    return (len(h.pads) == 2 and h.pads[0].net != h.pads[1].net
+            and all(p.net and not is_ground(p.net) and not _is_power_net(p.net, nets) for p in h.pads))
+
+
+def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
+    """F75: (pad of `h`, IC, its pin, why) of a part that goes at a pin, wherever the rest of its net is:
+    - "gate": a resistor in series with the only gate or base on its net;
+    - "drives": a resistor of SERIES_OHMS in series with a line, at the only pin that drives it. The types of the pins
+      say which: with two bidirectional ends (or without types) there is no telling, and none is chosen;
+    - "joins": a capacitor between two pins of one IC (a bootstrap one, the filter of a differential input);
+    - "serves": a capacitor to ground on the net of a single IC pin that reads it or hangs from it (the RC filter of an
+      ADC input, a soft-start pin). Not with a connector, a transistor, a crystal, an inductor or a capacitor in series
+      on that net: it may be theirs."""
+    if _signal_pads(h, nets) and h.ref[:1] == "R" and h.ref[1:2].isdigit():
+        gates, drivers = [], []
+        for p in h.pads:
+            members = nets.get(p.net, [])
+            out = [(x, q) for x, q in members if q.pin_type in DRIVES + OPEN_OUTPUTS + ("power_out",)]
+            ctl = [(x, q) for x, q in members if x.ref[:1] == "Q" and q.function and _CONTROL.match(q.function)]
+            if ctl and not out:
+                gates.append((p, ctl))
+            drivers.append((p, out))
+        if gates:
+            p, ctl = gates[0]
+            return ((p.number, ctl[0][0].ref, ctl[0][1].number, "gate"),) if len(gates) == len(ctl) == 1 else ()
+        value = ohms(h.value)
+        (p, out), (_, back) = sorted(drivers, key=lambda d: -len(d[1]))
+        if value is not None and SERIES_OHMS[0] <= value <= SERIES_OHMS[1] and len(out) == 1 and not back:
+            ic, q = out[0]
+            if q.pin_type in DRIVES and ic.size >= 3 and not is_connector(ic):
+                return ((p.number, ic.ref, q.number, "drives"),)
+        return ()
+    if not _is_capacitor(h):
+        return ()
+    if (ic := _joined(h, nets)) is not None:
+        a, b = h.pads
+        x, y = min(((x, y) for x in ic.pads if x.net == a.net for y in ic.pads if y.net == b.net),
+                   key=lambda t: math.dist((t[0].x, t[0].y), (t[1].x, t[1].y)))
+        return (a.number, ic.ref, x.number, "joins"), (b.number, ic.ref, y.number, "joins")
+    if is_ground(h.pads[0].net) == is_ground(h.pads[1].net):
+        return ()
+    p = next(q for q in h.pads if not is_ground(q.net))
+    if not p.net or _is_power_net(p.net, nets) or (not h.not_decoupling and decoupling_net(p.net, nets)):
+        return ()
+    pins = []
+    for x, q in nets.get(p.net, []):
+        if x.ref == h.ref:
+            continue
+        if _is_ic(x) and x.ref[:1] != "D":
+            pins.append((x, q))
+        elif x.ref[:2] == "TP" or x.ref[:1] == "D" or is_resistor_array(x):
+            continue
+        elif x.size >= 3 or is_connector(x) or _is_inductor(x) or x.ref[:1] in ("X", "Y"):
+            return ()
+        elif _is_capacitor(x) and not any(is_ground(y.net) for y in x.pads) and _joined(x, nets) is None:
+            return ()
+    if len(pins) != 1 or pins[0][1].pin_type in DRIVES + OPEN_OUTPUTS + ("power_out", "power_in"):
+        return ()
+    return ((p.number, pins[0][0].ref, pins[0][1].number, "serves"),)
+
+
+def _joined(h: Footprint, nets) -> Footprint | None:
+    """F75: the only IC with a pin on each of the two nets of capacitor `h`, neither ground nor a supply. Not one in
+    series with an RF line, that has its own criterion (M6)."""
+    if not _signal_pads(h, nets) or rf_series_ends(h, nets) is not None:
+        return None
+    a, b = ({x.ref: x for x, _ in nets.get(p.net, []) if _is_ic(x)} for p in h.pads)
+    both = [x for r, x in a.items() if r in b]
+    return both[0] if len(both) == 1 else None
+
+
+def mark_homes(board: Board, rules: dict | None = None) -> Board:
+    """F75: each part that goes at a pin learns which one from the whole board (`Footprint.homes`, `_homes`), as the
+    placer works with partial ones. Not a part of a matching network (M9), nor one that a "near" ties to something else
+    or a "decoupling" rule to a pin: the rules rule. A pair (F64) goes where its two parts would, if they agree."""
+    nets = board.nets()
+    network = {r for c in rf_chains(board, nets) for r in (x.ref for x in c.parts())}
+    tied: dict[str, set[str]] = {}
+    for r in (rules or {}).get("constraints", []):
+        if r.get("type") == "near":
+            a, b = (str(r.get(k, "")).split(":", 1)[0] for k in ("a", "b"))
+            tied.setdefault(a, set()).add(b)
+            tied.setdefault(b, set()).add(a)
+    fixed = (rules or {}).get("decoupling", {}) or {}
+
+    def found(h: Footprint, ref: str) -> tuple:
+        if ref in network or ref in fixed:
+            return ()
+        homes = _homes(h, nets)
+        return homes if tied.get(ref, set()) <= {ic for _, ic, _, _ in homes} else ()
+
+    out = []
+    for h in board.footprints:
+        if h.twins:
+            each = [[(f"{t[0].ref}/{n}", *rest) for n, *rest in found(t[0], h.ref)] for t in h.twins]
+            homes = tuple(x for e in each for x in e) if all(each) and len({e[0][1] for e in each}) == 1 else ()
+        else:
+            homes = found(h, h.ref) if h.size == 2 else ()
+        out.append(replace(h, homes=homes) if homes != h.homes else h)
+    return replace(board, footprints=out)
+
+
+def home_pin(h: Footprint, p: Pad, nets) -> tuple[Footprint, Pad, str] | None:
+    """F75: the pin that pad `p` of `h` goes at, and why (`mark_homes`), if its IC is on the board already."""
+    for n, ref, number, why in h.homes:
+        if n == p.number:
+            for x, q in nets.get(p.net, []):
+                if x.ref == ref and q.number == number:
+                    return x, q, why
+    return None
+
+
 def is_connector(h: Footprint) -> bool:
     return h.ref[:1] == "J" or h.ref[:2] in ("CN", "TP")
 
