@@ -166,6 +166,8 @@ def problems(rep: Report, maximum: int = 40) -> list[str]:
             other = next(e for e in x["track"].split(" → ") if e != k)
             out.append(f"{k} shut in: no room for a via, and its track to {other} does not fit on the front"
                        + (f" with {' and '.join(x['with'])} there" if x["with"] else ""))
+    out += [f"{x['pad']} ({x['net']}) shut in: no way out on the front, and no room for a via"
+            + (f", with {' and '.join(x['with'])} there" if x["with"] else "") for x in rep.shut_in]       # F68
     for r in rep.constraints:
         if r["excess"] > 0:
             line = f"{r['type']} {who(r)}: measured {r['measured']}, excess {r['excess']}"

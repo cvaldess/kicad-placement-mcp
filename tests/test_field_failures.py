@@ -2672,3 +2672,67 @@ def test_f67_a_part_with_no_other_site_stays_and_the_others_go_on(monkeypatch):
     assert worked and group == set(given_up[0][0]) - {"R5"}
     r5 = done.by_ref()["R5"]
     assert (r5.x, r5.y, r5.angle) == was["R5"]
+
+
+# ------------------------------------------------------------------ F68
+
+def _f68_board(x=15.2, more=(), pin4=("BUSY", "bidirectional"), **others):
+    """U1, a microcontroller at (20, 20) with a pitch of 0.4: on its left 1 DEC, 2 XL1, 3 XL2, 4 BUSY, 5 VDD. Y1, at `x`,
+    is its crystal, upright, on XL1 and XL2; C1 the capacitor of VDD, C2 that of DEC. Pin 4 goes to U2, 15 mm away."""
+    left = [("DEC", "passive"), ("XL1", "passive"), ("XL2", "passive"), pin4, ("VDD", "power_in")]
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin(str(i + 1), net, 17.04, 18.5 + 0.4 * i, kind, 0.77, 0.2) for i, (net, kind) in enumerate(left)]
+                   + [_pin("20", "GND", 22.96, 20.0, "power_in", 0.77, 0.2),
+                      _pin("21", "GND", 20, 20, "power_in", 4.6, 4.6)], box(16.4, 16.4, 23.6, 23.6))
+    u2 = Footprint("U2", "IC", "SOIC", 35, 20, 0.0, "F",
+                   [_pin("1", pin4[0], 34, 20, "passive", 0.8, 0.4), _pin("2", "GND", 36, 20, "passive", 0.8, 0.4)],
+                   box(33, 18, 37, 22))
+    y1 = Footprint("Y1", "32.768kHz", "", x, 20.1, 0.0, "F",
+                   [_pin("1", "XL2", x, 20.85, "passive", 1.5, 0.8), _pin("2", "XL1", x, 19.35, "passive", 1.5, 0.8)],
+                   box(x - 1.0, 18.7, x + 1.0, 21.5))
+    caps = [_small(ref, "100n", (net, "GND"), 0.24, (0.4, 0.46), (0.5, 0.3), at)
+            for ref, net, at in (("C1", "VDD", (15.6, 22.0, 180)), ("C2", "DEC", (15.6, 18.2, 180)))]
+    return Board("x", "", [u1, u2, y1, *caps, *more], box(0, 0, 40, 40),
+                 **{"clearances": {"Default": 0.15}, "via": 0.6, "min_via": 0.45} | others)
+
+
+def test_f68_a_pin_of_a_long_net_with_no_way_out():
+    """F68 (a private board, its placement finished and its routing begun): the track of a crystal went past the next pin,
+    0.7 mm from it, and left no room for a via there. The other end of that pin's net was far away, so none of the
+    checks looked at it. The crystal 0.05 mm further is enough."""
+    rep = verify(_f68_board())
+    s = rep.summary()
+    assert rep.left_out == [] and s["pads_shut_in"] == 1
+    assert (s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"], s["tight_passes"]) == (0,) * 4     # nothing else saw it
+    assert rep.shut_in == [{"pad": "U1:4", "net": "BUSY", "with": ["U1:3 → Y1:1"]}]
+    assert [x for x in actions.problems(rep) if "shut in" in x] == [
+        "U1:4 (BUSY) shut in: no way out on the front, and no room for a via, with U1:3 → Y1:1 there"]
+    assert verify(_f68_board(15.15)).summary()["pads_shut_in"] == 0
+
+
+def test_f68_the_ways_out_of_a_pad():
+    """F68: a via, a track that leaves on the front, or another pad of the net that has one of the two."""
+    no_vias = {"keepouts": [_keepout((0, 0, 40, 40), forbids=("vias",))]}
+    assert [x["pad"] for x in verify(_f68_board(**no_vias)).shut_in] == ["U1:4"]
+    assert verify(_f68_board(12.0, **no_vias)).shut_in == []                       # it leaves on the front
+    j9 = Footprint("J9", "", "", 15.6, 19.7, 0.0, "F",
+                   [Pad("1", "VDDA", 15.6, 19.7, 0.8, 0.8, 0.0, "circle", "thru_hole", ("*.Cu",))], box(15.1, 19.2, 16.1, 20.2))
+
+    def shut(*more):                                           # a board so narrow there that nothing leaves on the front
+        board = _f68_board(12.0, more, ("VDDA", "power_in"), **no_vias)
+        return {x["pad"] for x in verify(replace(board, outline=box(15, 18, 40, 22))).shut_in}
+    assert "U1:4" in shut() and "U1:4" not in shut(j9)         # a pad of its supply that goes through
+
+
+def test_f68_what_is_not_told():
+    """F68: a pad that its own part shuts in, since no placement would mend it; the parts still in a pile, on top of one
+    another or off the board; and the ground, that is left to the pour."""
+    grid = [_pin(f"{c}{r}", f"N{c}{r}", 10 + 0.4 * i, 30 + 0.4 * r, "bidirectional", 0.25, 0.25)
+            for i, c in enumerate("ABCDE") for r in range(5)]
+    ball = Footprint("U5", "IC", "BGA", 10.8, 30.8, 0.0, "F", grid, box(9.5, 29.5, 12.1, 32.1))
+    far = Footprint("J5", "", "", 30, 34, 0.0, "F", [_pin(str(k), p.net, 20 + 0.8 * k, 36, "passive", 0.4, 1.0)
+                                                      for k, p in enumerate(grid)], box(19, 35, 40, 37))
+    assert verify(_f68_board(12.0, more=[ball, far])).shut_in == []                # its inner balls have no way out
+    pile = [_small(f"R{k}", "1k", ("BUSY", f"A{k}"), 0.48, (0.56, 0.62), (0.91, 0.46), (30, 30 + 0.1 * k, 0)) for k in range(5)]
+    off = [_small(f"R{k + 5}", "1k", (f"A{k}", "IO"), 0.48, (0.56, 0.62), (0.91, 0.46), (50, 30 + 3 * k, 0)) for k in range(5)]
+    assert verify(_f68_board(12.0, more=pile + off)).shut_in == []

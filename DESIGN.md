@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F67 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F68 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -167,6 +167,15 @@ usually goes wrong: the orientation of the passives and the decoupling.
   fab makes at no extra cost, or the size in the board's setup if that is smaller. Through-hole pads need none. On 28
   boards already routed it finds no pad shut in. On copies of a private board with parts moved at random it found 79,
   and trying every place for the via, one by one, found room for only two of them.
+- The other pads that are shut in (F68, `shut_in`; `pads_shut_in` counts them too). The check above starts from the
+  short tracks. A pin whose net goes across the board has none, and nobody looked at it: on a private board with its
+  placement finished, the track of a crystal went past the next pin and left it no way out. Now, with the short tracks
+  laid, each pad that has to go farther needs one of three things: a place for a via, up to 3 mm of track away; a track
+  that gets 2.5 mm from it on the front; or another pad of its net that has one of the two. The short tracks may move
+  aside for it. Not told: the ground, left to the pour; pads that their own part shuts in, such as the inner balls of a
+  fine BGA; and parts still in a pile or off the board. On the same 28 routed boards it tells none. On copies of a
+  private board with parts moved at random it told 21, and trying every place for the via found room for one of them.
+  It takes one more second on a board of 200 parts.
 - The series parts of a differential pair that are not side by side (F64, `pairs`; `pairs_apart` counts them, not in
   the score): a resistor, a capacitor or a ferrite on each line, of the same value, footprint and side. The pairs are
   known by the names of their nets, as in KiCad (`_P` and `_N`, `+` and `-`), and by DP with DM. The nets on the other
@@ -758,9 +767,9 @@ times including reading the board.)
   crowded group that a slower router laid whole, it left one out. The parts at the ends of such a track may be all fixed,
   or their rules may leave them no other place: then the track stays told, and it is for the designer to choose which one
   takes the via.
-- The room for a via (F65) is looked for only at the ends of the short tracks that do not fit, not at every pad of the
-  board: a pin whose net goes far away may be shut in without a word. The placer does not free them all, even where
-  there is a way.
+- The placer frees the pads shut in at the ends of short tracks (F65), though not all of them, even where there is a way.
+  Those whose net goes farther (F68) are only told: it does not move parts for them yet. Each one is looked at on its
+  own, so two pads that need the same place for their vias are not seen.
 - Differential pairs (F64) are known by the names of their nets only: two lines called A and B are not seen. It places
   their series parts, two by two. It does not match lengths, nor keep the pair's gap or impedance, and other parts on
   the lines (ESD diodes, terminations) are placed as before.
@@ -851,3 +860,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F65 | the supply pin of a radio, between its inductor's track and a capacitor: its own track did not fit on the front, and there was no room for a via either, so with the placement finished it could not be routed; the tool said only that the track needed a via | `measure` looks for a place for the via of each track left out, and tells the pads that have none (`pads_shut_in`); the placer frees them, first by moving a part or two next to the pin aside by up to 0.3 mm, then by placing the group again |
 | F66 | a short track left out where one part 0.05 mm aside would let it through: the group search looks at the sites of a grid and found nothing better | when the group search frees nothing, one or two of the parts next to the track are moved aside by up to 0.3 mm, as F65 did only for the pads shut in |
 | F67 | two capacitors tied to neighbouring pins, with no room for both to meet their rules: the group search looked for each part only where it meets its own, found nothing and left them further from their pins than needed. The same when one part of the group had no site at all | when nothing is found, a second search lets each part go up to 1 mm further than its rule allows, or stay where it is; a part with no site stays, and the others go on without it |
+| F68 | a pin next to a crystal's, with the crystal's track going past it 0.7 mm away: no way out on the front and no room for a via. Its net went across the board, so no check looked at it, and it was found with the routing already begun | `measure` looks at every pad that has to go farther than the short tracks, and tells the ones with no way out (`shut_in`, counted in `pads_shut_in`) |

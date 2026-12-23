@@ -18,6 +18,11 @@ go another way to make room for it, but none is left out. First the nearest plac
 then others all around it, up to PLACES. An end where none fits is shut in: with the parts where they are, there is no way to
 route it. Of 79 ends shut in on boards shaken at random, trying every place for the via found one for 2.
 
+F68: the same for the pads whose net goes farther than these tracks, or that have none: the other end of a signal may be
+across the board, and nothing above looks at it. With the tracks laid, each one needs a place for a via, or a track that
+gets AWAY mm from it on the front, or to a pad of its net that has one (`shut_in`). Nearly all have a straight way there
+(`_straight_out`); the others are looked for on the grid, where the tracks laid may move aside too.
+
 It is not a router for the board: straight and 45° tracks on a grid of GRID mm, only between pads up to NEAR mm apart. But
 it keeps the real rules: the clearance of each net's class and a track of NECK mm, what a designer narrows one to next to
 a fine-pitch IC, or the board's if that is wider. Checked against eight boards already routed, seven of them private: the
@@ -28,7 +33,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import shapely
@@ -48,16 +53,21 @@ VIA = 0.45             # mm: the smallest via that any fab makes at no extra cos
 REACH = 3.0            # mm from a pad to its via
 PLACES = 28            # places tried for it, if the nearest one shuts another track
 SPREAD = 0.2           # mm between two of them
+AWAY = 2.5             # mm from a pad: a track that gets that far on the front has left, and needs no via there (F68)
+RAYS = 16              # the straight ways out of a pad that are tried first, and how long, in mm
+STEPS = 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.2, 1.5, 1.8, 2.2, 2.6, 3.0
 
 
-def left_out(board: Board, assigned: dict[str, str], rules: dict) -> list[dict]:
+def left_out(board: Board, assigned: dict[str, str], rules: dict) -> tuple[list[dict], list[dict]]:
     """The short tracks that need a via or another layer: {"track", "mm" (the way it would have alone, None if not even
     so), "with" (the tracks laid where it would go), "vias" (a place for the via of each end, [x, y]; None if there is
-    none, F65), "shut" (for each end without one, the tracks that shut it in)}."""
-    todo = lay(board, links(board, assigned, tied_pads(board, rules)), vias=True)
+    none, F65), "shut" (for each end without one, the tracks that shut it in)}; and the other pads without a way out
+    (`shut_in`, F68)."""
+    kept: dict = {}
+    todo = lay(board, links(board, assigned, tied_pads(board, rules)), kept=kept, vias=True)
     return [{"track": q.name, "mm": None if q.alone is None else round(q.alone, 2), "with": [o.name for o in q.over],
              "vias": {k: None if at is None else [round(c, 3) for c in at] for k, at in q.vias.items()}, "shut": q.shut}
-            for q in todo if q.mm is None]
+            for q in todo if q.mm is None], shut_in(board, todo, kept)
 
 
 @dataclass
@@ -73,6 +83,7 @@ class Link:
     over: list["Link"] = field(default_factory=list)      # left out: the tracks laid where it would go
     vias: dict[str, tuple | None] = field(default_factory=dict)      # ...where the via of each end fits, if it does (F65)
     shut: dict[str, list[str]] = field(default_factory=dict)         # ...and if not, the tracks in its way
+    goes: list[Pad] | None = None        # without `b`: it may also leave by the front, or get to one of these pads (F68)
 
     @property
     def name(self) -> str:
@@ -240,13 +251,15 @@ def _direct(a, b) -> list:
 
 
 def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | None = None,
-        grid: float = GRID, vias: bool = False) -> list[Link]:
+        grid: float = GRID, vias: bool = False, again: bool = False) -> list[Link]:
     """Lays the links together, in place (`alone`, `mm`, `line`), and returns them. `kept`: what was found with the same
     surroundings, from one call to another with the same board, `neck` and `grid`, and other sites. `vias` (F65): then,
-    without leaving out any other one, a via is looked for at each end of those left out (`Link.vias`)."""
+    without leaving out any other one, a via is looked for at each end of those left out (`Link.vias`). `again` (F68):
+    from the ways that the links already have, instead of anew."""
     if not todo:
         return todo
     kept = {} if kept is None else kept
+    given = {i: (q.mm, q.line) for i, q in enumerate(todo) if q.mm is not None} if again else {}
     half = (neck or max(min(NECK, board.track), board.min_track)) / 2
     hole = max(min(VIA, board.via), board.min_via, 2 * half) / 2
     pads = [p for h in board.footprints for p in _pads(h)]
@@ -261,12 +274,13 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
     keys, areas, near, alone, lines = [], [], [], [], {}
     beside: dict[int, list[tuple]] = {}              # of each via, the pads around it on any side
     of: dict[int, Pad] = {}                           # ...its pad
+    goes: dict[int, list] = {}                       # ...and where else it may go, if it may (F68)
 
     def line(way, i):
         """The line of a way of `i`, and a name for it."""
         g = shapely.LineString(way[1]) if len(way[1]) > 1 else ends[i][0].centroid
-        if i in beside:                              # as far from the others as a track would be, all round
-            g = g.union(shapely.Point(way[1][0]).buffer(hole - half)) if hole > half else g
+        if i in beside and hole > half and not (i in goes and ends[i][0].distance(shapely.Point(way[1][0])) >= AWAY - grid):
+            g = g.union(shapely.Point(way[1][0]).buffer(hole - half))      # as far from the others as a track, all round
         return g, kept.setdefault((nets[i], shapely.to_wkb(g)), len(kept))
 
     def around(i, pads, tree) -> list[tuple]:
@@ -297,8 +311,9 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
             kept[key] = path(areas[i], wall(i), *ends[i])
         return kept[key]
 
-    def rooms(i, there=()) -> np.ndarray:
-        """Where the via `i` fits, past the tracks `there`: not on a pad, on either side, nor in a keepout for vias."""
+    def rooms(i, there=(), walls=None) -> np.ndarray:
+        """Where the via `i` fits, past the tracks `there`: not on a pad, on either side, nor in a keepout for vias. And
+        where else it may go (F68), out of its `walls`."""
         v, key = areas[i], (keys[i], "rooms")
         if key not in kept:
             within = kept.get("inside via")
@@ -312,7 +327,12 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
         m = kept[key].copy()
         for name, g, r in there:
             v.add(m, _stamp(name, g, r + hole - half, grid, kept))
-        return ~m
+        m = ~m
+        if i in goes:                                # F68
+            m |= ~(v.mask(ends[i][0].buffer(AWAY)) | (wall(i) if walls is None else walls))
+            for g in goes[i]:
+                m |= v.mask(g)
+        return m
     for i, q in enumerate(todo):
         x0, y0, x1, y1 = shapely.union_all(ends[i]).bounds
         v = _Area((x0 - AROUND, y0 - AROUND, x1 + AROUND, y1 + AROUND), grid)
@@ -344,7 +364,7 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
             for w in there:
                 areas[i].add(m, _stamp(*w, grid, kept))
             a, b = ends[i]
-            kept[key] = path(areas[i], m, a, rooms(i, there), limit=REACH) if i in beside else \
+            kept[key] = path(areas[i], m, a, rooms(i, there, m), limit=REACH) if i in beside else \
                 path(areas[i], m, a, b, limit=(by_grid(i) or (todo[i].alone,))[0] + LONGER)
         return kept[key]
 
@@ -403,11 +423,13 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
                 areas.append(v)
                 near.append(around(k, pads, tree))
                 of[k] = p
+                if todo[i].goes is not None:
+                    goes[k] = [g for g in (q.polygon() for q in todo[i].goes) if g.distance(p.polygon()) <= REACH]
                 beside[k] = [(name, g, hole if net == nets[k] else max(clear[nets[k]], board.clearance(net)) + hole - CUT / 2)
                              for name, net, g in (every[t] for t in np.sort(tree_of_all.query(v.box.buffer(1.0))))]
                 ends.append((shapely.union_all([q.polygon() for q in group]), None))
                 keys.append(key := (nets[k], "via", v.kx, v.ky, shapely.to_wkb(ends[k][0]), *(w[0] for w in near[k]), None,
-                                    *(w[0] for w in beside[k])))
+                                    *(w[0] for w in beside[k]), k in goes, *map(shapely.to_wkb, goes.get(k, ()))))
                 if key not in kept:
                     kept[key] = path(v, wall(k), ends[k][0], rooms(k), limit=REACH)
                 alone.append(kept[key])
@@ -498,7 +520,10 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
         lines[i] = line(alone[i], i)
     crowd.sort(key=lambda i: (alone[i][0], i))
     ways = dict(enumerate(alone))
-    if best := settle(list(crowd), laid, ways, lambda laid: len(order) - len(laid)):
+    if again:
+        ways.update(given)
+        laid = {i: line(w, i) for i, w in given.items()}
+    elif best := settle(list(crowd), laid, ways, lambda laid: len(order) - len(laid)):
         ways, laid = best[1:]
     left = [i for i in range(len(todo)) if i not in laid]
     for i in left:
@@ -509,3 +534,115 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
         if i < len(todo):
             todo[i].mm, todo[i].line = ways[i]
     return todo
+
+
+def shut_in(board: Board, todo: list[Link], kept: dict | None = None) -> list[dict]:
+    """F68: the pads that have to go farther than the tracks `todo`, already laid, take them, and cannot: from none of
+    those joined there does a track get to a place for a via, to AWAY mm on the front, nor to another pad of the net that
+    has a way out, even if the tracks around go another way. {"pad", "net", "with" (the tracks laid in its way)}. Each one
+    is looked at on its own. Not told: those that their own part shuts in, as no placement would mend them."""
+    kept = {} if kept is None else kept
+    ends = {id(p) for q in todo if q.mm is None and q.b for _, p in q.ends}        # (F65 looks at those)
+    left = [g for g in _to_leave(board, todo) if not any(id(p) in ends for _, p in g)]
+    for every in (5, 1):                             # (a few straight ways are enough for most)
+        left = [g for g, ok in zip(left, _straight_out(board, todo, left, every)) if not ok]
+    nets, closed = board.nets(), {id(p) for g in left for _, p in g}
+    laid = [q for q in todo if q.mm is not None]
+    boxes = shapely.STRtree([shapely.union_all([p.polygon() for _, p in q.ends]).envelope for q in laid])
+
+    def blocked(g, board, links) -> list[Link]:
+        """The pads of `g`, looked at with the `links` there, if none of them has a way out."""
+        out = [Link(p.net, (h, p), None, goes=[q for _, q in nets[p.net]
+                                               if q.copper and on_front(q) and id(q) not in closed]) for h, p in g]
+        lay(board, [replace(q) for q in links] + out, kept=kept, vias=True, again=True)
+        return out if all(q.shut for q in out) else []
+
+    def around(g) -> list[Link]:
+        near = boxes.query([p.polygon() for _, p in g], predicate="dwithin", distance=REACH + 2 * AROUND)[1]
+        return [laid[k] for k in np.unique(near)]
+    more = True
+    while more:                                      # one that gets out may be the way of another of its net
+        out = [g for g in left if not blocked(g, board, around(g))]
+        closed -= {id(p) for g in out for _, p in g}
+        left = [g for g in left if g not in out]
+        more = {g[0][1].net for g in out} & {g[0][1].net for g in left}
+    told = []
+    for g in left:
+        own = {h.ref for h, _ in g}
+        if not blocked(g, replace(board, footprints=[h for h in board.footprints if h.ref in own], keepouts=[]), []):
+            told.append({"pad": f"{g[0][0].ref}:{g[0][1].number}", "net": g[0][1].net, "with": sorted(
+                {name for q in blocked(g, board, around(g)) for names in q.shut.values() for name in names})})
+    return told
+
+
+def _to_leave(board: Board, todo: list[Link]) -> list[list[tuple[Footprint, Pad]]]:
+    """The pads on the front that have to go farther than the tracks laid take them, those joined there together. Not
+    those that go through the board, nor the ones of a part still off it or on top of another."""
+    joined, out = _joined(q for q in todo if q.mm is not None), []
+    pads = [w for h in board.footprints for w in _pads(h)]
+    if not pads:
+        return []
+    shapes = np.array([g for *_, g, _ in pads])
+    names = np.array([net for _, net, *_ in pads])
+    a, b = shapely.STRtree(shapes).query(shapes, predicate="intersects")
+    piled = {pads[k][0][0] for k in a[names[a] != names[b]]}
+    for net, pads in board.nets().items():
+        pads = [(h, p) for h, p in pads if p.copper]
+        if len(pads) < 2 or is_ground(net):
+            continue
+        group = {id(p): {id(q) for q in joined.get(id(p), [p])} for _, p in pads}
+        shapes = np.array([p.polygon() for _, p in pads])
+        for i, j in zip(*shapely.STRtree(shapes).query(shapes, predicate="dwithin", distance=1e-3)):   # and those that touch
+            one, two = group[id(pads[i][1])], group[id(pads[j][1])]
+            if one is not two:
+                one |= two
+                group.update((k, one) for k in two)
+        for g in {id(g): g for g in group.values()}.values():
+            mine = [(h, p) for h, p in pads if id(p) in g]
+            if len(mine) < len(pads) and all(
+                    p.kind != "thru_hole" and on_front(p) and h.ref not in piled
+                    and (board.outline is None or board.outline.contains(shapely.Point(p.x, p.y))) for h, p in mine):
+                out.append(mine)
+    return out
+
+
+def _straight_out(board: Board, todo: list[Link], groups: list, every: int = 1) -> list[bool]:
+    """Of each group, whether a straight track from one of its pads gets to a place for a via past everything: nearly all
+    do, and this looks at them all at once. `every`: only one of so many ways."""
+    half = max(min(NECK, board.track), board.min_track) / 2
+    hole = max(min(VIA, board.via), board.min_via, 2 * half) / 2
+    turn = np.arange(RAYS) * 2 * np.pi / RAYS
+    rays = (np.array(STEPS)[:, None, None] * np.stack([np.cos(turn), np.sin(turn)], axis=1)).reshape(-1, 2)[::every]
+    at = [(k, p) for k, g in enumerate(groups) for _, p in g]
+    if not at:
+        return []
+    mid = np.repeat(np.array([(p.x, p.y) for _, p in at]), len(rays), axis=0)
+    xy, of = mid + np.tile(rays, (len(at), 1)), np.repeat([k for k, _ in at], len(rays))
+    nets = np.array([g[0][1].net for g in groups])[of]
+    ok = np.ones(len(xy), dtype=bool)
+    if board.outline is not None:
+        ok &= shapely.contains_xy(board.outline.buffer(-(EDGE + hole)), xy)
+    for k in board.keepouts:
+        if "vias" in k.forbids:
+            ok &= ~shapely.contains_xy(k.polygon.buffer(hole), xy)
+    clear = {n: board.clearance(n) for n in {*nets.tolist(), *(p.net for h in board.footprints for p in h.pads if p.net),
+                                             *(q.net for q in todo)}}
+    most, gaps = max(clear.values()), np.array([clear[n] for n in nets.tolist()])
+
+    def off(shapes, others, extra, same):
+        """Out with those of `shapes` too near one of `others`: (its net, its shape)."""
+        rows = np.nonzero(ok)[0]
+        if not len(others) or not len(rows):
+            return
+        g, (names, name) = np.array([w[1] for w in others]), np.unique([w[0] for w in others], return_inverse=True)
+        gap = np.array([clear.get(n, 0.0) for n in names.tolist()])[name]
+        a, b = shapely.STRtree(g).query(shapes[rows], predicate="dwithin", distance=most + extra)
+        d, own = shapely.distance(shapes[rows[a]], g[b]), names[name[b]] == nets[rows[a]]
+        ok[rows[a[np.where(own, same & (d < hole), d < np.maximum(gap[b], gaps[rows[a]]) + extra)]]] = False
+    vias, ways = shapely.points(xy), shapely.linestrings(np.stack([mid, xy], axis=1))
+    laid = [(q.net, shapely.LineString(q.line)) for q in todo if q.mm is not None and len(q.line) > 1]
+    off(vias, [w[1:] for h in board.footprints for w in _every_pad(h)], hole, True)
+    off(ways, [w[1:3] for h in board.footprints for w in _pads(h)], half, False)
+    off(vias, laid, hole + half, False)
+    off(ways, laid, 2 * half, False)
+    return np.isin(np.arange(len(groups)), of[ok]).tolist()
