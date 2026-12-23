@@ -49,7 +49,7 @@ from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _coun
                      rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
                      Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing, switch_pin, mark_switch, mark_homes,
                      home_pin, decoupling_rules, loop_return, filter_feed, is_bridge, own_nets, separations,
-                     separation, part_geom, _constraint)
+                     separation, part_geom, _constraint, _mst)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -841,7 +841,8 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                 # F44: and the crossings leaving an IC do not move it (the designer's finished boards keep 0 to 22)
                 gain -= CROSS_PENALTY * (_crossings_of(current, nets, h, pin, assigned)
                                          - _crossings_of(current, nets, r[0], pin, assigned))
-            if r is None or gain < required or (ref in complied and _stretches_fb(nets, pend[ref], r[0])) \
+            if r is None or gain < required or (ref in complied and (
+                    _stretches_fb(nets, pend[ref], r[0]) or WEIGHT["fb"] * _node_saves(nets, pend[ref], r[0]) < required)) \
                     or (ref in staying and _breaks_more(current, h, r[0], restr)):
                 raster.put(h)
                 continue
@@ -2181,6 +2182,18 @@ def _stretches_fb(nets, before: Footprint, after: Footprint) -> bool:
             if math.dist((pd.x, pd.y), q) > math.dist((pa.x, pa.y), q) + FB_STRETCH:
                 return True
     return False
+
+
+def _node_saves(nets, before: Footprint, after: Footprint) -> float:
+    """F77: mm of track that the weak node of a resistor saves with it at `after` (inf if it is on none). Each of its
+    resistors pulls to the pin on its own, but the track goes from one to the next: in `conservative`, one of two side
+    by side moved 4.6 mm nearer the pin on a private board, and the node was as long as before."""
+    for n, _, _, why in before.homes:
+        if why == "reads":
+            a, c = (next(p for p in h.pads if p.number == n) for h in (before, after))
+            rest = [(q.x, q.y) for x, q in nets.get(a.net, []) if x.ref != before.ref and x.ref[:2] != "TP"]
+            return _mst(rest + [(a.x, a.y)]) - _mst(rest + [(c.x, c.y)])
+    return math.inf
 
 
 def _destinations(nets, h, power_net) -> dict[str, list[tuple[float, tuple[float, float]]]]:

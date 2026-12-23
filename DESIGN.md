@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F76 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F77 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -86,10 +86,11 @@ usually goes wrong: the orientation of the passives and the decoupling.
   the 10.0 branch only, for 10.0.10
   ([3f27b39a](https://gitlab.com/kicad/code/kicad/-/commit/3f27b39a08961cb49d74d65c195e673248f00318)): the check pairs
   each graphic with the first library graphic within the tolerance, takes a segment's ends in either order, and turns a
-  4-point polygon within the tolerance of a rectangle back into one. Master's check (now in
-  `pcbnew/drc/drc_provider_library_parity.cpp`) still pairs by exact sort, so through the API KiCad 11 still flags them;
-  #26313 is still open. Pending: repeat the test on the 177 footprints with 10.0.10 and, if it comes out clean, stop
-  listing `library_mismatch_risk` from that version on.
+  4-point polygon within the tolerance of a rectangle back into one. The same change went into master, for KiCad 11, on
+  2026-12-23 ([e376f8b7](https://gitlab.com/kicad/code/kicad/-/commit/e376f8b710975bc38b946c093177049774da47d2)), which
+  closed #26313; API clients will also be able to send a footprint's items in its own coordinates. Pending: repeat the
+  test on the 177 footprints with 10.0.10 and with a KiCad 11 that has the change and, if it comes out clean, stop
+  listing `library_mismatch_risk` from those versions on.
 - **F17**: kipy's `orientation` setter (0.9.2 and 0.9.3) rebuilds the footprint items without the 3D models, even when
   the angle does not change. Fixed in kipy's main branch, not in the 0.9.3 release. `apply` only sets the rotation
   when it changes, puts the models back if they are missing, and counts them afterwards (`lost_models`, `ok: false`).
@@ -384,6 +385,26 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    bootstrap capacitor went from 5.1 to 2.7 mm, and four more pairs of its tracks cross, three of which cross in the
    designer's placement too. With half that weight for the capacitors it stayed at 5.1 mm, and a filter capacitor went
    from 1 to 9 mm.
+
+   **Weak nodes** (F77, `verify._reader`). A net held only by resistors of 1 kΩ or more, with one IC pin that reads it:
+   the divider of an ADC input, the pull-down and the series resistor of a boot pin, the inverting input of an op amp.
+   Noise gets into it easily, so it has to be short, and the long track goes on the other side of the resistors, that
+   is a supply or driven by something. By track length both sides cost the same, and on a private board the two
+   resistors of a boot pin went 32 and 34 mm from it, at the connector (the designer: 1.2 and 2.3). Now each of them
+   pulls to the pin that reads the node, with the same weight as the parts above. It needs two such resistors or more
+   and a single reading pin, not an output. Capacitors to ground, diodes and test points on the net do not count. With
+   anything else on it (a connector, a transistor, a switch, a smaller resistor, a capacitor in series) it is placed as
+   before. A regulator's feedback pin already had its criterion (F8).
+
+   That is 50 resistors on 6 of the 9 comparison boards. The track of the node goes from 32.9 to 6.8 mm on one boot pin,
+   from 22.1 to 9.5 and from 33.5 to 4.3 on two others, and from 20.8 to 8.8 on the input that detects the USB supply.
+   Of the 18 nodes on five of those boards, 13 are shorter, one is the same and four are longer, by 0.1 to 3.2 mm:
+   where several nodes go to neighbouring pins, there is not room for all of them next to the IC.
+   The price is on the sixth board, the most crowded one. Its seven nodes go from 59.6 to 47.4 mm in all, but two
+   resistors that a rule puts at 2.0 mm at most from their pins end at 2.24 and 2.88: 10 rules broken instead of 8. It is
+   not chance: with that weight from 2.8 to 3.2 it is always those two, and without this criterion, never. The search
+   for several parts at once (F61) finds ways that meet both rules, but each leaves one more capacitor whose track goes
+   round something, and it does not take those. In `conservative` that board stays as it was.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -719,8 +740,11 @@ For placements done by hand: it starts from the current one.
 - A pad on foreign copper first tries the smallest nudge (0.05 mm grid up to 0.5 mm, same rotation); a short circuit
   never stays (F26).
 - A feedback-pin resistor that complied does not move away from its pin (F8).
-- A part that belongs at a pin (F75) has to gain three times as much to move, as the cost counts that pin three times.
-  Without that, four capacitors 2.3 mm from their pins moved to 0.6 on a finished board.
+- A part that belongs at a pin (F75, F77) has to gain three times as much to move, as the cost counts that pin three
+  times. Without that, four capacitors 2.3 mm from their pins moved to 0.6 on a finished board. For a resistor of a
+  weak node (F77) that gain has to come from the track of the node, all of it: each one pulls to the pin on its own, but
+  the track goes from one to the next. On a private board one of two side by side moved 4.6 mm nearer the pin, and the
+  node was as long as before.
 - A part does not move to a site where it breaks more "near" and "separate" rules than where it was (F76), however much
   nearer it gets to one it cannot meet.
 - The two series parts of a differential pair that are side by side (F64) stay so: they move together or not at all.
@@ -830,9 +854,10 @@ times including reading the board.)
 - The decoupling "rail" is calibrated on few cases; the weight of the "on the path" term on one (C8).
 - Test points move only by rule; they need their own criterion (pairs, "pad on the track").
 - Rules that depend on a track ("next to the RMII track") and routing notes are not modelled.
-- Of an RC filter only the capacitor has a criterion of its own (F75); the resistor is placed by track length. Which pin
-  drives a line is known only by the types of the pins: without them (a KiCad 5 board, or symbols with all their pins
-  bidirectional) a series resistor is placed as before.
+- Of an RC filter only the capacitor has a criterion of its own (F75); the resistor is placed by track length. With a
+  thermistor (TH1) in a divider, its resistor is placed by track length too (F77). Which pin drives a line is known
+  only by the types of the pins: without them (a KiCad 5 board, or symbols with all their pins bidirectional) a series
+  resistor is placed as before.
 - The copper that joins the pads of a net tie is taken as the shape around them; one drawn wider than its pads is not
   read.
 - One side; anchors are not placed; flipping through IPC is untested.
@@ -967,3 +992,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F74 | on a board already routed, placed again from scratch, the small parts took the room left between the tracks, and an inductor, two diodes and four large capacitors found none. They were left where they were, no one counted on them, and the others went on top: 14 overlaps, on another board shorts too. `place` said not to apply it | a part without a site takes it from others not larger, that are placed again; if there is none, it stays where it was and the others go round it |
 | F75 | placed from scratch, the resistor in series with a clock went anywhere along its line, up to 59 mm from the pin that drives it (the designer: 2.2), and the capacitor that filters an ADC input 24 mm from its pin (1.0): for track length, any point of a line costs the same | series resistors at the pin that drives the line or at the gate, capacitors between two pins of an IC at both, and filter capacitors at the pin that reads them pull to that pin like a feedback resistor |
 | F76 | on a private board placed from scratch, two net ties went to the same site, pad on pad: a short between four nets, and `measure` said nothing. Neither of them looked at net ties, as they have no body: other parts could go on top of them too | they count as obstacles and are measured by their copper: under a part or touching their own net they are fine, on another net they are an overlap. `place` leaves them outside the courtyards, unless a "near" between pads asks for less. With them in the way, conservative also moved a shunt off the net tie a rule puts it at, to be a little less far from another: it no longer breaks more rules than it did |
+| F77 | placed from scratch, the pull-down and the series resistor of a boot pin went 32 and 34 mm from it (the designer: 1.2 and 2.3), and the divider of an ADC input 22 mm (5.2): the weak side of a resistor and the driven one cost the same in track length. Conservative also moved such resistors from where the designer had them | the resistors on a net that only resistors of 1 kΩ or more hold, read by a single pin, pull to that pin |

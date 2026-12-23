@@ -1454,10 +1454,11 @@ def gate_warning(h: Footprint, nets) -> str | None:
     return None
 
 
-# ------------------------------------------------------------------ the parts that go at one pin (F75)
+# ------------------------------------------------------------------ the parts that go at one pin (F75, F77)
 
 SERIES_OHMS = (10.0, 120.0)            # Ω: a resistor in series with a line that ends it at its driver
 DRIVES = ("output", "tri_state")       # pin types that say which end of a line drives it
+NODE_OHMS = 1000.0                     # Ω: from here up, the resistors on a node leave it weak: noise gets in (F77)
 
 
 def _is_ic(h: Footprint) -> bool:
@@ -1473,6 +1474,7 @@ def _signal_pads(h: Footprint, nets) -> bool:
 def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     """F75: (pad of `h`, IC, its pin, why) of a part that goes at a pin, wherever the rest of its net is:
     - "gate": a resistor in series with the only gate or base on its net;
+    - "reads": a resistor on a node that only resistors hold, at the pin that reads it (F77, `_reader`);
     - "drives": a resistor of SERIES_OHMS in series with a line, at the only pin that drives it. The types of the pins
       say which: with two bidirectional ends (or without types) there is no telling, and none is chosen;
     - "joins": a capacitor between two pins of one IC (a bootstrap one, the filter of a differential input);
@@ -1491,6 +1493,8 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
         if gates:
             p, ctl = gates[0]
             return ((p.number, ctl[0][0].ref, ctl[0][1].number, "gate"),) if len(gates) == len(ctl) == 1 else ()
+        if at := _reader(h, nets):
+            return at
         value = ohms(h.value)
         (p, out), (_, back) = sorted(drivers, key=lambda d: -len(d[1]))
         if value is not None and SERIES_OHMS[0] <= value <= SERIES_OHMS[1] and len(out) == 1 and not back:
@@ -1498,6 +1502,8 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
             if q.pin_type in DRIVES and ic.size >= 3 and not is_connector(ic):
                 return ((p.number, ic.ref, q.number, "drives"),)
         return ()
+    if h.ref[:1] == "R" and h.ref[1:2].isdigit() and len(h.pads) == 2:
+        return _reader(h, nets)
     if not _is_capacitor(h):
         return ()
     if (ic := _joined(h, nets)) is not None:
@@ -1525,6 +1531,34 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     if len(pins) != 1 or pins[0][1].pin_type in DRIVES + OPEN_OUTPUTS + ("power_out", "power_in"):
         return ()
     return ((p.number, pins[0][0].ref, pins[0][1].number, "serves"),)
+
+
+def _reader(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
+    """F77: the pin that reads the node of resistor `h`: a net held by two or more resistors of NODE_OHMS or more, and
+    by nothing else, with a single IC pin on it that does not drive it (a divider into an ADC input, the pull-down and
+    the series resistor of a boot pin, the inverting input of an op amp). The long track goes on the other side of the
+    resistors, that is a supply or driven. Test points, diodes, and capacitors to ground or between two pins of the IC
+    do not count; with anything else on the net it may be theirs. A feedback pin has its own criterion (F8), and a
+    resistor between two such nodes goes at neither."""
+    found = []
+    for p in h.pads:
+        if not p.net or is_ground(p.net) or _is_power_net(p.net, nets) or fb_pin(p.net, nets) is not None:
+            continue
+        pins, held = [], set()
+        for x, q in nets.get(p.net, []):
+            if x.ref[:2] == "TP" or x.ref[:1] == "D":
+                continue
+            if x.ref[:1] == "R" and len(x.pads) == 2 and (ohms(x.value) or 0.0) >= NODE_OHMS:
+                held.add(x.ref)
+            elif _is_ic(x) or (x.ref[:1] == "U" and x.size >= 3):       # a comparator or a supervisor may have three pins
+                pins.append((x, q))
+            elif not _is_capacitor(x) or not (any(is_ground(y.net) for y in x.pads) or _joined(x, nets)):
+                break
+        else:
+            if (len(held) >= 2 and len(pins) == 1
+                    and pins[0][1].pin_type not in DRIVES + OPEN_OUTPUTS + ("power_out", "power_in")):
+                found.append((p.number, pins[0][0].ref, pins[0][1].number, "reads"))
+    return tuple(found) if len(found) == 1 else ()
 
 
 def _joined(h: Footprint, nets) -> Footprint | None:

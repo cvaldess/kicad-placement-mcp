@@ -913,8 +913,8 @@ def test_f33_each_regulator_input_gets_its_capacitor():
     s = verify(new, {"decoupling": asg}).summary()
     # F44: 41.3 before, with 4 tracks crossing leaving the regulators and U7; now 1. F56: 41.6 → 41.7, R5 (10 Ω, the
     # RC filter of U6:8) at its pin, its filtered pad 1.6 mm from it (the designer: 3.4; 6.0 before). F75: 41.8, R19
-    # at the gate of Q2
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.8)
+    # at the gate of Q2. F77: 42.0, the two dividers at the pins that read them, their nodes 1.1 and 1.5 mm long
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 42.0)
 
 
 @missing_by
@@ -988,7 +988,7 @@ def test_f34_a_near_to_something_that_is_not_an_ic_rules():
     assert [c["excess"] for c in rep.constraints] == [0, 0]
     assert not {"C1", "C2"} & (set(asg) | {d["ref"] for d in rep.decoupling})
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.8)  # F44, F56, F75
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.0)  # F44, F56, F75, F77
 
 
 # ------------------------------------------------------------------ F35
@@ -1012,7 +1012,7 @@ def test_f35_a_decoupling_rule_to_a_passive_waits_for_it():
     reason = {c.ref: c.reason.split(";")[0] for c in placed}
     assert (reason["C1"], reason["C2"]) == ("decoupling of R37:2", "decoupling of R37:2")
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.8)  # F44, F56, F75
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.0)  # F44, F56, F75, F77
 
 
 def test_f35_its_pin_without_a_site():
@@ -3487,3 +3487,87 @@ def test_f76_conservative_does_not_break_a_rule_it_met_for_one_it_cannot():
     broken = lambda b: [c["b"] for c in verify(b, rules).constraints if c["excess"] > 0]
     done, _, _ = place(board, rules, conservative=True)
     assert broken(board) == ["U2"] == broken(done)
+
+
+# ------------------------------------------------------------------ F77
+
+@pytest.mark.parametrize("extra, types, homes", [
+    ((), "input", ["1 U1:4 reads"]),
+    ((), "bidirectional", ["1 U1:4 reads"]),
+    ((), "output", None),                                               # a load on an output
+    ((), "open_collector", None),                                       # its pull-up
+    ((), "power_in", None),
+    ((("C9", "S", "GND", "100n"),), "input", ["1 U1:4 reads"]),         # the filter of the node
+    ((("C9", "S", "A", "1n"),), "input", ["1 U1:4 reads"]),             # between two pins of U1
+    ((("C9", "S", "OUT", "100n"),), "input", None),                     # in series: a signal comes in
+    ((("TP1", "S", "", ""), ("D1", "S", "GND", "")), "input", ["1 U1:4 reads"]),
+    ((("R9", "S", "OUT", "33"),), "input", None),                       # something strong holds the net
+    ((("R9", "S", "OUT", "DNP"),), "input", None),
+    ((("J1", "S", "GND", ""),), "input", None),
+    ((("SW1", "S", "GND", ""),), "input", None),
+    ((("Q1", "S", "GND", ""),), "input", None),
+])
+def test_f77_a_node_that_only_resistors_hold(extra, types, homes):
+    b = _f75_board(_r("R1", "S", "VIN", 20, 30, "10k"), _r("R2", "S", "GND", 20, 34, "4k7"),
+                   *(_r(r, p, q, 26, 26 + 3 * i, v) for i, (r, p, q, v) in enumerate(extra)),
+                   types=("input", "input", "input", types))
+    got = _f75_homes(b)
+    assert (got.get("R1"), got.get("R2")) == (homes, homes)
+
+
+def test_f77_what_is_such_a_node():
+    """Not one resistor alone, nor with two pins that read the net, nor a supply or a feedback pin, and a resistor
+    between two such nodes goes at neither. The inverting input of an op amp is one, and so is a three-pin IC's."""
+    r1, r2 = _r("R1", "S", "VIN", 20, 30, "10k"), _r("R2", "S", "GND", 20, 34, "10k")
+    assert not _f75_homes(_f75_board(r1))
+    assert not _f75_homes(_f75_board(r1, _r("R2", "S", "GND", 20, 34, "470")))        # below NODE_OHMS
+    rename = lambda b, a, z: replace(b, footprints=[replace(h, pads=[replace(q, net=z) if q.net == a else q
+                                                                     for q in h.pads]) for h in b.footprints])
+    assert not _f75_homes(rename(_f75_board(r1, r2), "X", "S"))                       # U2 reads it too
+    assert not _f75_homes(rename(_f75_board(r1, r2), "S", "+3V3"))
+    assert not _f75_homes(rename(_f75_board(r1, r2), "S", "VFB"))                     # F8
+    b = _f75_board(r1, r2, _r("R3", "S", "X", 20, 26, "10k"), _r("R4", "X", "GND", 20, 22, "10k"))
+    assert _f75_homes(b) == {"R1": ["1 U1:4 reads"], "R2": ["1 U1:4 reads"], "R4": ["1 U2:2 reads"]}
+    amp = _f75_board(r1, _r("R2", "S", "A", 20, 34, "10k"), _r("C9", "S", "A", 20, 38, "100p"),
+                     types=("input", "output", "input", "input"))                     # an op amp and its feedback
+    assert _f75_homes(amp) == {"R1": ["1 U1:4 reads"], "R2": ["1 U1:4 reads"], "C9": ["1 U1:4 joins", "2 U1:2 joins"]}
+    small = _footprint("U3", 20, 10, [replace(_pad(n, 19 + i, 10, net), pin_type=k) for i, (n, net, k) in enumerate(
+        (("1", "GND", "power_in"), ("2", "OUT2", "output"), ("3", "S", "input")))])
+    b = rename(_f75_board(r1, r2), "S", "")
+    b = replace(b, footprints=[h for h in b.footprints if h.ref[0] == "U"] + [r1, r2, small])
+    assert _f75_homes(b) == {"R1": ["1 U3:3 reads"], "R2": ["1 U3:3 reads"]}          # a supervisor with three pins
+
+
+def test_f77_the_resistors_go_to_the_pin_that_reads_them():
+    """F77 (private boards): the pull-down and the series resistor of a boot pin went 32 and 34 mm from it, at the
+    connector its other end comes from, and the divider of an ADC input 22 mm (the designers: 1.2 and 2.3; 5.2). For
+    track length, a weak node and the line that feeds it are the same. Now 5.3 and 4.2, and 6.2."""
+    from kicad_placement.place import place
+    b = _f75_board(_r("R1", "S", "X", 28, 30, "10k"), _r("R2", "S", "GND", 28, 34, "10k"))
+    done, placed, no_room = place(b, {})
+    hs = done.by_ref()
+    assert not no_room and max(hs[r].pads[0].polygon().distance(hs["U1"].pads[3].polygon()) for r in ("R1", "R2")) < 1.5
+    assert {c.reason for c in placed} == {"next to the pin that reads its node, U1:4"}
+    near = {"constraints": [{"type": "near", "a": "R1", "b": "U2", "max": 2}]}                    # the rules rule
+    done, _, _ = place(b, near)
+    assert set(_f75_homes(b, near)) == {"R2"} and not [c for c in verify(done, near).constraints if c["excess"] > 0]
+
+
+@pytest.mark.parametrize("x2, moves", [(20.0, False), (10.8, True)])
+def test_f77_conservative_moves_one_only_if_the_node_gets_shorter(x2, moves):
+    """Two resistors side by side, 10 mm from the pin: with one of them at it, the track still has to go to the other.
+    With the other one at the pin already, it is worth it."""
+    from kicad_placement.place import place
+    b = _f75_board(_r("R1", "S", "OTHER", 20, 21, "10k"), _r("R2", "S", "GND", x2, 19.8, "10k"))
+    done, _, _ = place(b, {}, movable={"R1"}, conservative=True)
+    a, z = b.by_ref()["R1"], done.by_ref()["R1"]
+    assert ((a.x, a.y, a.angle) != (z.x, z.y, z.angle)) == moves
+
+
+@missing_ina
+def test_f77_prueba_ina():
+    """The two dividers of PRUEBA_INA: from scratch, the node of one went from 5.8 to 1.5 mm of track (3.9 in the
+    designer's placement), and that of the other from 2.7 to 1.1 (3.0)."""
+    homes = _f75_homes(read_board(INA))
+    assert {r: w for r, w in homes.items() if "reads" in w[0]} == {
+        "R21": ["2 U5:5 reads"], "R22": ["1 U5:5 reads"], "R30": ["2 U7:1 reads"], "R31": ["1 U7:1 reads"]}

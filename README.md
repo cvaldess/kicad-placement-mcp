@@ -283,9 +283,10 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
 - Silkscreen is not considered: after applying, move the reference texts that the DRC flags.
 - Parts turned to or from 45° (next to an IC turned 45°) may come out 1 nm off their library footprint when applied
   through KiCad's API, and the DRC may then say they differ from the library. `apply` lists them; if the DRC flags
-  them, run Update Footprints from Library on them, without ticking any "Reset". KiCad 10.0.10 should no longer flag
-  them ([#26312](https://gitlab.com/kicad/code/kicad/-/work_items/26312), fixed); through the API, KiCad 11 still
-  does ([#26313](https://gitlab.com/kicad/code/kicad/-/work_items/26313)).
+  them, run Update Footprints from Library on them, without ticking any "Reset". KiCad 10.0.10 and the final
+  KiCad 11 should no longer flag them (fixed in KiCad:
+  [#26312](https://gitlab.com/kicad/code/kicad/-/work_items/26312) and
+  [#26313](https://gitlab.com/kicad/code/kicad/-/work_items/26313)).
 - Notes that depend on routing (keep away from a trace, Kelvin connections) are not modelled.
 - Of a differential pair, it only knows the parts in series: the two resistors (or capacitors) go side by side. It finds
   the pair by the names of its nets (`USB_P` and `USB_N`, `D+` and `D-`). It does not check lengths or impedance.
@@ -311,12 +312,12 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F76 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F77 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 300 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 319 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
-- 51 more on private boards, which I run on my machine and cannot publish.
+- 55 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
   nightly) without a window, inside Docker. It moves and rotates parts through KiCad's API, saves the board and reads
   it back pad by pad. GitHub runs them apart, every Monday and on demand, with that week's nightly (the image takes

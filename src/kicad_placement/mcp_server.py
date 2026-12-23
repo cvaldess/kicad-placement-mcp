@@ -164,7 +164,7 @@ def apply(board: str, proposal: str, force_routed: bool = False, force_mismatche
     the same shape.
     library_mismatch_risk: parts turned to or from an angle that is not a multiple of 90° (ok is not affected). KiCad's
     API rounds their points to the nm and the DRC may then flag them as different from the library
-    (lib_footprint_mismatch; KiCad 10.0.10 should no longer do so, KiCad 11 still may); tell the user to run the DRC
+    (lib_footprint_mismatch; KiCad 10.0.10 and the final KiCad 11 should no longer do so); tell the user to run the DRC
     and, if it flags them, Update Footprints from Library on those parts without ticking any "Reset".
     lost_models: parts left without their 3D models (ok: false; fix in KiCad: Update Footprints from Library, only
     "Reset 3D models"). changed_footprints: parts whose footprint, seen from the part itself, did not stay identical
