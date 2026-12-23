@@ -35,7 +35,7 @@ import fnmatch
 
 import numpy as np
 import shapely
-from shapely.geometry import box
+from shapely.geometry import Point, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
@@ -60,7 +60,7 @@ class Barrier:
         self.net_class = board.net_class
         self.zones = board.zones
         b = board.outline.bounds if board.outline is not None else unary_union(
-            [h.body(0) for h in board.footprints]).bounds
+            [h.body(0) for h in board.footprints] or [Point(0, 0)]).bounds         # F73: nothing on the board
         self.frame = box(*b).buffer(self.min + 1.0, join_style="mitre")
         self._inside: dict[str, bool] = {}
         self._region: dict[str, BaseGeometry | None] = {}

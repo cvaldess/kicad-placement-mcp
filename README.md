@@ -220,7 +220,8 @@ On Windows, if the console shows mangled characters, run Python with `-X utf8`.
 What the board needs and the schematic does not say goes in a rules file, `placement/<board>.rules.json`, next to the
 board (or anywhere else, with `--rules`). Everything in it is optional. Distances are in mm, edge to edge, counting the
 courtyard and the pads. In constraints and exemptions, references accept `*` and `?` wildcards. `"U2:31"` means pad 31
-of U2.
+of U2. If a `near`, `separate`, `outside`, `edge` or `side` names a part or a pad that is not on the board, the tool
+warns, skips it and applies the others.
 
 ```json
 {
@@ -307,10 +308,10 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F72 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F73 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 243 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 259 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
 - 45 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11

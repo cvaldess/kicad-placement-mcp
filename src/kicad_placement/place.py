@@ -44,7 +44,7 @@ from .pairs import (beside as beside_each_other, find as find_pairs, flipped, jo
                     separated, sites as pair_sites, split, tied_by_rules, unjoined)
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
                      gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
-                     fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone,
+                     fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone, applicable,
                      mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin,
                      rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
                      Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing, switch_pin, mark_switch,
@@ -127,7 +127,7 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
     F64: the two series parts of a differential pair (`pairs.find`) are placed as one, side by side; if one of them does
     not move, the other goes beside it. A pair that so has no room, or breaks a rule it meets one at a time, is placed
     as before."""
-    rules = rules or {}
+    rules, _ = applicable(board, rules)    # F73 (`verify` tells which are not)
     if movable is None:                    # by default the 2-pad passives, plus those the rules ask for
         movable = {h.ref for h in board.footprints if is_movable(h, rules)} | set(rules.get("movable", []))
     options = dict(improvements=improvements, orient_at_end=orient_at_end, conservative=conservative, threshold=threshold)

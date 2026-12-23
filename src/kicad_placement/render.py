@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+from shapely.geometry import Point
 
 from .model import Board, is_ground
 from .verify import Report, _is_power_net
@@ -21,7 +22,7 @@ HIGHLIGHT = (60, 255, 120)     # parts the tool proposes to rotate or move
 
 def draw(board: Board, out: str | Path, report: Report | None = None, width: int = 1800,
          highlight: set[str] | None = None) -> Path:
-    geoms = [board.outline] if board.outline is not None else [h.body() for h in board.footprints]
+    geoms = [board.outline] if board.outline is not None else [h.body() for h in board.footprints] or [Point(0, 0)]   # F73
     x0 = min(g.bounds[0] for g in geoms) - 3
     y0 = min(g.bounds[1] for g in geoms) - 3
     x1 = max(g.bounds[2] for g in geoms) + 3

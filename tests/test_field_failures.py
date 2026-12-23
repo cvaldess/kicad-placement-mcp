@@ -3096,3 +3096,87 @@ def test_f72_the_bulk_one_stays_right_behind_and_the_pair_costs_no_more(monkeypa
     done, _, _ = place.place(_f72_board(), {})
     big, small = _f72_gaps(done)
     assert calls == [None] and big < small
+
+
+F73_RULES = {
+    "anchors": ["C9"], "movable": ["TP3"], "overlap_exempt": ["J7", "J2–J3"], "edge_exempt": ["J1"],
+    "decoupling": {"C1": "U1:1"},
+    "constraints": [
+        {"type": "near", "a": "C1", "b": "U1:1", "max": 1}, {"type": "separate", "a": ["J7:1"], "b": ["*"], "min": 2},
+        {"type": "outside", "footprint": "J7", "margin": 0.5, "refs": ["C*"]},
+        {"type": "outside", "rect": [0, 0, 5, 5], "refs": ["C*"]}, {"type": "zone", "refs": ["R1?"], "rect": [0, 0, 5, 5]},
+        {"type": "edge", "ref": "J1", "edge": "left", "max": 1}, {"type": "side", "ref": "U4", "side": "F"},
+        {"type": "barrier", "min": 3.6, "nets": ["/GND_ISO"], "footprints": ["U2"]}]}
+F73_OUTLINE = '(gr_rect (start 0 0) (end 30 20) (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts"))'
+F73_LOGO = ('(footprint "x:logo" (layer "F.Cu") (at 10 10) (property "Reference" "G1" (at 0 0) (layer "F.SilkS")) '
+            '(fp_rect (start -1 -0.5) (end 1 0.5) (stroke (width 0.05) (type default)) (fill no) (layer "F.CrtYd")))')
+
+
+@pytest.mark.parametrize("rules", [None, F73_RULES], ids=["no_rules", "rules"])
+@pytest.mark.parametrize("what", ["", F73_OUTLINE, F73_LOGO, F73_OUTLINE + F73_LOGO],
+                         ids=["empty", "outline", "logo", "outline_logo"])
+def test_f73_a_board_without_parts_says_so(tmp_path, what, rules):
+    """F73 (8 boards as KiCad creates them with the project, before Update PCB from Schematic): `measure`, `orient` and
+    `place` stopped with an error of shapely's ("Array should be of object dtype") or of Python's ("min() iterable
+    argument is empty"). Now they say that there are no parts and what to do, and nothing else, whatever the rules."""
+    from kicad_placement import actions
+    pcb, png, out = (tmp_path / n for n in ("x.kicad_pcb", "x.png", "x.json"))
+    pcb.write_text(f'(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") {what})', encoding="utf-8")
+    for run in (lambda: actions.measure(pcb, rules, out, png), lambda: actions.orient(pcb, rules, None, out, png)[1],
+                lambda: actions.place(pcb, rules, None, out, png)[1],
+                lambda: actions.place(pcb, rules, None, out, png, conservative=True)[1]):
+        rep = run()
+        assert len(rep.warnings) == 1 and "no parts" in rep.warnings[0] and "(F8)" in rep.warnings[0]
+        assert png.is_file() and out.is_file()
+        png.unlink(), out.unlink()
+
+
+def test_f73_all_the_parts_exempt_from_overlaps():
+    """F73: the same error with parts on the board, if the rules exempt them all from the overlaps."""
+    b = _f55_board()
+    rep = verify(b, {"overlap_exempt": [h.ref for h in b.footprints]})
+    assert rep.overlaps == [] and not [w for w in rep.warnings if "no parts" in w]
+
+
+@pytest.mark.parametrize("rule, told", [
+    ({"type": "near", "a": "C9", "b": "U1", "max": 1}, '"near" rule C9–U1: C9 is not on the board; not applied'),
+    ({"type": "near", "a": "C1", "b": "U1:99", "max": 1}, '"near" rule C1–U1:99: U1:99 is not a pad on the board; not applied'),
+    ({"type": "outside", "footprint": "J7", "refs": ["C*"]}, '"outside" rule J7: J7 is not on the board; not applied'),
+    ({"type": "edge", "ref": "J1", "edge": "left"}, '"edge" rule J1: J1 is not on the board; not applied'),
+    ({"type": "side", "ref": "U4", "side": "F"}, '"side" rule U4: U4 is not on the board; not applied'),
+    ({"type": "separate", "a": "J7:1", "b": ["*"], "min": 1}, '"separate" rule: J7 is not on the board; not applied')])
+def test_f73_a_rule_naming_what_is_not_there_is_told_and_the_others_go_on(rule, told):
+    """F73: a constraint naming a part (or a pad) that is not on the board stopped everything with a KeyError that gave
+    only the reference. As with "decoupling", it is told and not applied, and the other rules are."""
+    from kicad_placement.orient import orient
+    from kicad_placement.place import place
+    good = {"type": "near", "a": "C1:1", "b": "U1:1", "max": 2.0}
+    rules = {"constraints": [rule, good]}
+    done, placed, no_room = place(_f55_board(), rules)
+    rep = verify(orient(done, rules)[0], rules)
+    assert not no_room and [w for w in rep.warnings if "rule" in w] == [told]
+    assert [(c["type"], c["excess"]) for c in rep.constraints] == [("near", 0.0)]
+
+
+def test_f73_a_separate_goes_on_with_the_rest_and_patterns_and_barriers_are_kept():
+    """F73: a "separate" is applied to the names that are there; a pattern that matches nothing is not told; a barrier is
+    never left out; an "edge" on a board without outline is told too; and the rules of a pair joined as one part (F64)
+    name parts that are there."""
+    from dataclasses import replace as rep
+    from kicad_placement.verify import applicable
+    b = _f55_board()
+    sep = {"type": "separate", "a": ["C1", "J7"], "b": ["L1:1", "R*"], "min": 0.5}
+    rules, told = applicable(b, {"constraints": [sep]})
+    assert rules["constraints"] == [{**sep, "a": ["C1"]}]
+    assert told == ['"separate" rule: J7 is not on the board; applied to the others it names']
+    keep = {"constraints": [{"type": "barrier", "min": 3, "footprints": ["U9"]}, {"type": "zone", "refs": ["R*"], "rect": [0, 0, 1, 1]},
+                            {"type": "separate", "a": ["J*"], "b": ["*"], "min": 1}]}
+    assert applicable(b, keep) == (keep, []) and applicable(b, None) == ({}, [])
+    edge = {"constraints": [{"type": "edge", "ref": "U1", "edge": "left"}]}
+    assert applicable(b, edge)[1] == [] and "no outline" in applicable(rep(b, outline=None), edge)[1][0]
+    c1, c2 = (h for h in b.footprints if h.ref in ("C1", "C2"))
+    pair = rep(c1, twins=((c1,), (c2,)), pads=[rep(p, number=f"{h.ref}/{p.number}") for h in (c1, c2) for p in h.pads])
+    joined = rep(b, footprints=[pair if h.ref == "C1" else h for h in b.footprints if h.ref != "C2"])
+    names = [{"type": "near", "a": f"C1:C2/{n}", "b": "U1", "max": 9} for n in ("1", "")] + \
+        [{"type": "separate", "a": [x], "b": ["U1"], "min": 0} for x in ("C1:1", "C2:1", "C2")]
+    assert applicable(joined, {"constraints": names})[1] == []

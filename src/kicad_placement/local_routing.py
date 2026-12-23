@@ -75,6 +75,7 @@ class Raster:
         boxes = [h.body(0).bounds for h in board.footprints if h.pads]
         if board.outline is not None:
             boxes.append(board.outline.bounds)
+        boxes = boxes or [(0.0, 0.0, 0.0, 0.0)]                  # F73: nothing on the board
         self.kx = _cell(min(b[0] for b in boxes) - 2.0)          # global index of the first column and row
         self.ky = _cell(min(b[1] for b in boxes) - 2.0)
         self.nx = _cell(max(b[2] for b in boxes) + 2.0) - self.kx + 1

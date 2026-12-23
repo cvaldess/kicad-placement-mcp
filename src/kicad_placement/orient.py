@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from .model import Footprint, Pad, Board, frame, is_ground
 from .local_routing import MARGIN, Raster, Window, blocks, gap, length, track_room
 from .verify import (_constraint, separations, separation, EDGE_MM, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, _is_capacitor, assign_decoupling,
-                     mark_not_decoupling, mark_switch, decoupling_rules, loop_return,
+                     mark_not_decoupling, mark_switch, decoupling_rules, loop_return, applicable,
                      is_connector, is_source, feeds, overlap_exempt, fb_pin, gate_pin, decoupling_pins,
                      decoupling_net, rf_choke, rf_series_ends, tee_line, tee_margin, switch_pin, filter_feed)
 from .copper import AREA_MIN, BoardCopper, laid
@@ -135,7 +135,7 @@ def rotations(board: Board, h: Footprint, nets: dict, ics=(), also=(), own: floa
 def orient(board: Board, rules: dict | None = None, passes: int = 3,
            only: set[str] | None = None) -> tuple[Board, list[Change]]:
     """`only`: limit to these references (the rest is not rotated, but counts as surroundings)."""
-    rules = rules or {}
+    rules, _ = applicable(board, rules)                             # F73 (`verify` tells which are not)
     board = mark_switch(mark_not_decoupling(board, rules))          # F34, F49
     fixed = set(rules.get("anchors", []))
     assigned = assign_decoupling(board, decoupling_rules(board, rules))   # the rules' ones rule (F48: and the "near"

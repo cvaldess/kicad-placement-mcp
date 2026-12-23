@@ -80,7 +80,7 @@ class Report:
 
 
 def verify(board: Board, rules: dict | None = None) -> Report:
-    rules = rules or {}
+    rules, not_applied = applicable(board, rules)                # F73
     board = mark_switch(mark_not_decoupling(board, rules))      # F34, F47, F49
     fixed = decoupling_rules(board, rules)                       # F48
     exempt = _expand(board, rules.get("edge_exempt", []))
@@ -107,8 +107,9 @@ def verify(board: Board, rules: dict | None = None) -> Report:
     rep.switch = switch_nodes(board)
     rep.loops = converter_loops(board)
     from .kicad_pcb import OUTLINE_WARNINGS, outline_warning    # the reader's speak of the board as read: measure the current one
-    rep.warnings = [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \
-        + dru_warnings(board, rules) + routed_warning(board) + decoupling_warnings(board, rules)
+    rep.warnings = empty_warning(board) or \
+        [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \
+        + dru_warnings(board, rules) + routed_warning(board) + decoupling_warnings(board, rules) + not_applied
     return rep
 
 
@@ -120,6 +121,14 @@ def in_keepouts(board: Board) -> list[dict]:
             if _counts(h) and (d := a.inside(h)) is not None:
                 out.append({"ref": h.ref, "keepout": a.name or "(unnamed)", "by": d[0], "mm2": round(d[1], 3)})
     return out
+
+
+def empty_warning(board: Board) -> list[str]:
+    """F73: a board without parts, as KiCad creates it with the project: its score, 0, is not that of a good placement."""
+    if any(h.pads for h in board.footprints):
+        return []
+    return ["the board has no parts: there is nothing to measure or place yet. In KiCad's PCB editor, run Tools > Update "
+            "PCB from Schematic (F8) and save the board"]
 
 
 def routed_warning(board: Board) -> list[str]:
@@ -188,6 +197,8 @@ def overlaps(board: Board, min_mm2: float = 0.001, exempt: set[str] = frozenset(
     (`Footprint.occupancy`, like KiCad's DRC). `exempt`: parts that sit above the rest (modules); `pairs`: accepted
     crossings (staggered pin headers)."""
     hs = [h for h in board.footprints if _counts(h) and h.ref not in exempt]
+    if not hs:                                      # F73: shapely takes no empty list
+        return []
     boxes = [h.body() for h in hs]                  # contains what it takes up on both sides
     occ = [dict(h.occupancy()) for h in hs]
     tree = STRtree(boxes)
@@ -1503,6 +1514,50 @@ def _expand(board: Board, pats) -> set[str]:
     pats = [pats] if isinstance(pats, str) else pats
     refs = [h.ref for h in board.footprints]
     return {r for p in pats for r in refs if fnmatch.fnmatchcase(r, p)}
+
+
+def applicable(board: Board, rules: dict | None) -> tuple[dict, list[str]]:
+    """F73: the rules without the constraints that name a part or a pad that is not on the board (a rules file written
+    before the parts are there, or a part taken out of the schematic), and what to say of each. As with the "decoupling"
+    ones: they stopped everything, with an error that gave only the reference. A "separate" goes on with the rest of
+    its names. Patterns that match nothing are not told."""
+    rules = rules or {}
+    there = {f.ref: f for h in board.footprints for f, *_ in h.twins or ()} | board.by_ref()     # F64: also those joined
+
+    def missing(name: str) -> str | None:
+        ref, _, n = name.partition(":")
+        if ref not in there:
+            return f"{ref} is not on the board"
+        h = there[ref]                                           # (a joined pair: "R3:R4/" is one of the two, whole)
+        if not n or h.twins and n.endswith("/") or any(p.number in (n, f"{ref}/{n}") for p in h.pads):
+            return None
+        return f"{name} is not a pad on the board"
+
+    kept, said = [], []
+    for r in rules.get("constraints", []):
+        t = r["type"]
+        if t == "separate":
+            sides = {k: [r[k]] if isinstance(r[k], str) else r[k] for k in "ab"}
+            lost = {x: m for k in "ab" for x in sides[k] if (":" in x or not set("*?[") & set(x)) and (m := missing(x))}
+            sides = {k: [x for x in v if x not in lost] for k, v in sides.items()}
+            if lost:
+                on = all(sides.values())
+                said.append(f'"separate" rule: {", ".join(dict.fromkeys(lost.values()))}; '
+                            + ("applied to the others it names" if on else "not applied"))
+                if not on:
+                    continue
+                r = {**r, **sides}
+        else:
+            names = [r[k] for k in {"near": ("a", "b"), "outside": ("footprint",), "edge": ("ref",),
+                                    "side": ("ref",)}.get(t, ()) if k in r]
+            why = [m for x in names if (m := missing(x))]
+            if t == "edge" and board.outline is None:
+                why.append("the board has no outline")
+            if why:
+                said.append(f'"{t}" rule {"–".join(names)}: {", ".join(dict.fromkeys(why))}; not applied')
+                continue
+        kept.append(r)
+    return ({**rules, "constraints": kept} if said else rules), said
 
 
 def _geom(board: Board, ref: str):

@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F72 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F73 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -736,6 +736,10 @@ BY1515 in one commit, undone by one Ctrl+Z).
   that only has the MCP server has no README (F29).
 - The rules file is checked when read: an unknown key or constraint type, a missing key or a value of the wrong kind is
   an error that names it and shows the expected form. Before F29, unknown keys were ignored without a word.
+- A constraint that names a part or a pad that is not on the board is not an error: `verify.applicable` leaves it out,
+  with a warning that says which one and what is missing, and the rest are applied (F73). A `separate` goes on with the
+  names that are there. An `edge` on a board with no outline is left out too. A `barrier` never is: it is about safety.
+  A pattern that matches nothing gets no warning.
 - Expected errors (file, format, rules, KiCad not connected or without the PCB editor) become `ToolError` so their
   message reaches the assistant (the SDK hides any other exception's message).
 - Claude Code does not time out MCP tools for ~27 h by default, so a placement of a few minutes fits.
@@ -912,3 +916,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F70 | on a routed board, `measure` said that two decoupling capacitors were blocked by their own ground pad, and there was nothing wrong with them. The track of one was already laid, straight; the other was measured towards the capacitor of another pin, because the module they decouple has a power output and counted as the source of the net it only consumes | a way whose track is laid straight is not blocked, nor is the way to a capacitor that the power does not come from |
 | F71 | whether a capacitor's own ground pad is in the way was judged with KiCad's default track and clearance, 0.2 mm each, whatever the board. With 0.15 mm of clearance, `measure` told as blocked a capacitor whose track then went straight. With supply tracks of 0.4 mm, it missed two that had to go round. And on a board with its parts still beside it, it told 42 capacitors as blocked, over 40 mm away from their pins | the clearance and track width of each net's class are used; nothing is blocked where there is no way on the front, or beyond 8 mm |
 | F72 | on the input pin of a converter, the 10 µF took the site at the pin and the 100 nF went behind it, 1.95 mm away; on finished boards the small one is nearer | when the bulk one ends up nearer, the two are placed again as a pair, the small one nearer the pin; not if a "near" rule ties either of them |
+| F73 | on a board just created with its project, before the parts are brought from the schematic, `measure`, `orient` and `place` stopped with an error of a library's that said nothing ("Array should be of object dtype"); eight private boards were like that. A constraint naming a part that is not on the board stopped them too, with only its reference (`KeyError`) | they say that the board has no parts and which KiCad menu brings them. A constraint naming what is not there is told and not applied, as `decoupling` rules already were, and the others are |
