@@ -161,6 +161,8 @@ def problems(rep: Report, maximum: int = 40) -> list[str]:
     out += [f"IC without decoupling: {d['ic']}:{d['pin']} ({d['net']})" for d in rep.no_decoupling]
     out += [f"{x['a']} and {x['b']}, on the two lines of a differential pair, not side by side: {x['mm']} mm apart"
             + (f", {x['along']} further along" if x["along"] else "") for x in rep.pairs]
+    out += [f"protection {x['ref']} ({x['net']}) {x['mm']} mm from {x['at']}, where its line comes in"
+            for x in rep.protections if x["far"]]               # F79
     for x in rep.left_out:                                      # F65
         for k in x["shut"]:
             other = next(e for e in x["track"].split(" → ") if e != k)

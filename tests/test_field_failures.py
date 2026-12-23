@@ -3638,3 +3638,75 @@ def test_f78_the_capacitors_of_the_pins_between():
     assert _among(hs, {"U1:2", "U1:4"}, of) == ["C3", "C7"]
     assert _among(hs, {"U1:2", "U1:5"}, of) == ["C3", "C4", "C7"]
     assert _among(hs, {"U1:3"}, of) == [] == _among(hs, {"U1:2", "U9:4"}, of)
+
+
+# ------------------------------------------------------------------ F79
+
+def _f79_board(*parts, line="LINE", receiver="U1"):
+    """J1 on the left edge, with the line on two of its pads (as a USB-C one), and its receiver 26 mm away."""
+    def pads(x, *nets):
+        return [_pin(str(i), n, x, 18.0 + 1.0 * i, "passive", 0.8, 0.4) for i, n in enumerate(nets, 1)]
+    j1 = Footprint("J1", "", "", 4, 20, 0, "F", pads(6.0, line, "GND", line), box(1, 18, 6.6, 22))
+    u1 = Footprint(receiver, "", "", 34, 20, 0, "F", pads(32.0, "LINE", "GND", "OUT"), box(31.4, 18, 37, 22))
+    return Board("f79", "0", [j1, u1, *parts], box(0, 0, 40, 40))
+
+
+def _esd(ref="D1", net="LINE", value="ESD5Z6.0T1G", at=(24, 30, 0), other="GND"):
+    return _small(ref, value, (net, other), 0.7, (0.6, 0.6), (1.1, 0.6), at)
+
+
+@pytest.mark.parametrize("value, library, it_is", [
+    ("ESD5Z6.0T1G", "", True), ("LESD5D5.0CT1G", "", True), ("PESD3V3S1UB", "", True), ("D_TVS", "", True),
+    ("SMBJ18CA", "", True), ("SMAJ440A", "", True), ("P6KE18CA", "", True), ("RClamp2271ZC", "", True),
+    ("5V", "mine:TVS_SOD-523", True),
+    ("SS14", "Diode_SMD:D_SMA", False), ("1N4148W", "", False), ("BZT52C5V1", "", False), ("SMBT3904", "", False)])
+def test_f79_what_is_a_protection(value, library, it_is):
+    from kicad_placement.verify import is_protection
+    d = replace(_esd(value=value), library=library)
+    assert is_protection(d) == it_is
+    assert is_protection(replace(d, ref="CR1")) == it_is                              # a diode too, on some boards
+    assert not is_protection(replace(d, ref="R1")) and not is_protection(replace(d, ref="J1"))
+    assert not is_protection(replace(_esd(value=value, other="+5V"), library=library))        # not to ground
+
+
+def test_f79_where_the_line_comes_in():
+    """At its only connector (never a test point), whatever pad; behind a fuse, at the fuse; with a button on the line, at
+    the button, that is what someone touches. With two connectors there is no telling. The rules rule."""
+    tp = Footprint("TP1", "", "", 20, 10, 0, "F", [_pad("1", 20, 10, "LINE")], box(19, 9, 21, 11))
+    assert _f75_homes(_f79_board(_esd(), tp)) == {"D1": ["1 J1:1 protects"]}
+    assert _f75_homes(_f79_board(_esd(value="SS14"))) == {}
+    assert _f75_homes(_f79_board(_esd(), receiver="J2")) == {}
+    f1 = _r("F1", "IN", "LINE", 12, 20, "1A")
+    assert _f75_homes(_f79_board(_esd(), f1, line="IN")) == {"D1": ["1 F1:2 protects"]}
+    assert _f75_homes(_f79_board(_esd(), line="IN")) == {}
+    sw = Footprint("SW1", "", "", 20, 10, 0, "F", [_pad("1", 18, 10, "LINE"), _pad("2", 22, 10, "GND")], box(17, 8, 23, 12))
+    assert _f75_homes(_f79_board(_esd(), sw)) == {"D1": ["1 SW1:1 protects"]}
+    near = lambda b: {"constraints": [{"type": "near", "a": "D1", "b": b, "max": 2}]}
+    assert _f75_homes(_f79_board(_esd()), near("U1")) == {}
+    assert _f75_homes(_f79_board(_esd()), near("J1")) == {"D1": ["1 J1:1 protects"]}
+
+
+def test_f79_the_protection_goes_to_the_connector():
+    """F79 (private boards): for track length, any point of the line costs the same, and the ESD diodes of two USB
+    connectors went 50 to 76 mm from them, where they protect nothing, unless a rule tied each one. The designers put
+    them at 0 to 5 mm on nearly all the finished boards looked at."""
+    from kicad_placement.place import place
+    b = _f79_board(_esd(), _r("R1", "LINE", "OUT", 26, 26, "1k"))
+    far, = verify(b).protections
+    assert (far["ref"], far["at"], far["far"]) == ("D1", "J1:3", True) and far["mm"] > 15
+    assert verify(b).summary()["protections_far"] == 1
+    assert [p for p in actions.problems(verify(b)) if p.startswith("protection D1 (LINE)")]
+    done, placed, no_room = place(b, {})
+    now, = verify(done).protections
+    assert not no_room and now["mm"] < 1.5 and not now["far"] and verify(done).summary()["protections_far"] == 0
+    assert next(c.reason for c in placed if c.ref == "D1").startswith("where the line it protects comes in, J1:")
+
+
+def test_f79_one_with_several_lines_is_measured_too():
+    """An array (USBLC6, RClamp…) is an anchor, with more than two pads: `measure` tells how far the nearest of its lines
+    is."""
+    u9 = Footprint("U9", "USBLC6-2SC6", "", 20, 30, 0, "F", [_pad("1", 18, 30, "LINE"), _pad("2", 20, 30, "GND"),
+                                                             _pad("3", 22, 30, "OUT")], box(17, 28, 23, 32))
+    x, = verify(_f79_board(u9)).protections
+    assert (x["ref"], x["net"], x["at"], x["far"]) == ("U9", "LINE", "J1:3", True)
+    assert not verify(_f79_board(u9.move_to(9.5, 23, 0))).protections[0]["far"]

@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F78 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F79 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -200,6 +200,9 @@ usually goes wrong: the orientation of the passives and the decoupling.
   to the IC's ground pad nearest its switch pin (PVSS, PGND). The input loop carries the switched current; the
   datasheets put that capacitor's ground right at the converter's ground pad. Two converters on one input pin get one
   capacitor each.
+- The protections against discharges and surges (F79, `protections`; `protections_far` counts those told, not in the
+  score): the gap from each one to where its line comes in, a connector, a button or the fuse behind the connector. One
+  farther than 10 mm is told. One with several lines (USBLC6, RClamp…) counts by the nearest of them.
 - HPWL by net class (signal, power), and a weighted score.
 
 ## Orientation (`orient`)
@@ -403,6 +406,25 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    On the sixth board, the most crowded one, its seven nodes go from 59.6 to 47.4 mm in all. Two resistors that a rule
    puts at 2.0 mm at most from their pins ended at 2.24 and 2.88 because of it, until F78. In `conservative` that board
    stays as it was.
+   **Protections at the connector** (F79, `verify._entry`). An ESD or TVS diode works only if it is the first thing the
+   line finds when it comes in to the board. By track length any point of the line costs the same, and nothing looked at
+   it: on a private board, without the five rules that tied them, the diodes of two USB connectors went 54 to 76 mm from
+   them, and one of an SMA input, without a rule, 50 mm (the designer: 0.9 to 3.7). `measure` said nothing either. Now
+   the pad of the line pulls to the nearest pad of its connector, with the weight of F75.
+   - Only the name tells such a diode from a clamp or a freewheeling one, that go elsewhere: ESD, TVS, SMBJ, SMAJ, P6KE,
+     RClamp, USBLC… in the value or in the name of the footprint.
+   - Behind a fuse, it goes at the fuse. With a button on the line, at the button: that is what someone touches.
+   - With several connectors on the line there is no telling which one it protects, and it is placed as before. The same
+     for one in a matching network (M9), that is placed with it. The rules rule, as in F75.
+
+   Of 64 boards looked at (private ones and KiCad's demos), 19 have such a part on a line with a single entry. On 12 of
+   them all are within 5 mm of it: on one demo board, 14 of 16 at 0.4 mm. Those farther than 10 mm are nearly all on
+   boards that were never finished, or at a connector between two boards.
+
+   Without its rules, the seven diodes of that board end 0.3 to 3.5 mm from their connectors, and the surge one of
+   another, 0.5 mm instead of 6.7. Everything else `measure` counts stays the same on both, and the boards without such
+   parts do not change. `conservative` moves two parts, both closer: one from 8.5 to 4.4 mm of its fuse, turned to face
+   it, and another from 2.3 to 0.6.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -873,6 +895,9 @@ times including reading the board.)
   thermistor (TH1) in a divider, its resistor is placed by track length too (F77). Which pin drives a line is known
   only by the types of the pins: without them (a KiCad 5 board, or symbols with all their pins bidirectional) a series
   resistor is placed as before.
+- A protection (F79) is known by its name only: one called by a part number of its own ("D5V0L1B2") is placed by track
+  length, and a Zener used as one too. The connector is known by its reference (J, CN, USB, CON, P) or by the library of
+  its footprint. A connector between two boards counts as any other, although no one touches it.
 - The copper that joins the pads of a net tie is taken as the shape around them; one drawn wider than its pads is not
   read.
 - One side; anchors are not placed; flipping through IPC is untested.
@@ -911,7 +936,7 @@ times including reading the board.)
   each pad whose net goes farther (F68) on its own, so two that need the same place for their vias are not seen.
 - Differential pairs (F64) are known by the names of their nets only: two lines called A and B are not seen. It places
   their series parts, two by two. It does not match lengths, nor keep the pair's gap or impedance, and other parts on
-  the lines (ESD diodes, terminations) are placed as before.
+  the lines (terminations, or ESD diodes other than at the connector, F79) are placed as before.
 - A pass (F59) is measured between two pads, for tracks of 0.15 mm with 0.15 mm on each side, whatever the net class: a
   wide supply needs more. Only the tracks from an IC to a part at most 6 mm away count, each along its shortest way; two
   that share a pass in different places are not added up, and the ways through a via are not looked for.
@@ -1010,3 +1035,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F76 | on a private board placed from scratch, two net ties went to the same site, pad on pad: a short between four nets, and `measure` said nothing. Neither of them looked at net ties, as they have no body: other parts could go on top of them too | they count as obstacles and are measured by their copper: under a part or touching their own net they are fine, on another net they are an overlap. `place` leaves them outside the courtyards, unless a "near" between pads asks for less. With them in the way, conservative also moved a shunt off the net tie a rule puts it at, to be a little less far from another: it no longer breaks more rules than it did |
 | F77 | placed from scratch, the pull-down and the series resistor of a boot pin went 32 and 34 mm from it (the designer: 1.2 and 2.3), and the divider of an ADC input 22 mm (5.2): the weak side of a resistor and the driven one cost the same in track length. Conservative also moved such resistors from where the designer had them | the resistors on a net that only resistors of 1 kΩ or more hold, read by a single pin, pull to that pin |
 | F78 | on a crowded private board placed from scratch, two resistors stayed at 2.24 and 2.88 mm from pins where a rule asks for 2.0 at most: each way that met both rules left one more track going round something, and the group search took none of those | a way that meets a rule may leave one more detour, but not a track without a route nor a capacitor blocked. If none serves, the search is made again with the capacitors of the pins between those of the rules in the group too, and with loose parts from farther away |
+| F79 | the ESD diodes of two USB connectors of a private board, without the rules that tied them, went 54 to 76 mm from them, and one of an SMA input 50 mm (the designer: 0.9 to 3.7): for track length any point of the line is the same, and `measure` said nothing | a protection diode, known by its name, pulls to the connector its line comes in by (or to the fuse behind it, or to the button), and `measure` tells the ones farther than 10 mm |

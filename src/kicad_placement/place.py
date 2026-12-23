@@ -2224,7 +2224,8 @@ def _destinations(nets, h, power_net) -> dict[str, list[tuple[float, tuple[float
             out[p.number] = [(WEIGHT["fb"], (gp[1].x, gp[1].y))]
             continue
         if (at := home_pin(h, p, nets)) is not None:                  # F75: to the pin it belongs to, likewise
-            out[p.number] = [(WEIGHT["fb"], (at[1].x, at[1].y))]
+            to = [q for x, q in nets[p.net] if x.ref == at[0].ref] if at[2] == "protects" else [at[1]]      # F79
+            out[p.number] = [(WEIGHT["fb"], (q.x, q.y)) for q in to]
             continue
         pts = [(q.x, q.y) for _, q in nets.get(p.net, [])]
         if pts:

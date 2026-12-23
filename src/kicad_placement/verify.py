@@ -16,6 +16,7 @@ from .model import Footprint, Pad, Board, is_power, is_ground
 
 EDGE_MM = 0.5
 PASSIVE_PREFIXES = ("R", "C", "L", "D", "LED", "F", "FB")    # what the placer may move
+PROTECTION_FAR = 10.0       # mm from the connector: a protection farther than this is told (F79)
 DECOUPLING_RADIUS = 6.0    # farther from its pin = reserve capacitor: its orientation is not judged
 WEIGHTS = {"overlap": 100, "overlap_mm2": 10, "edge": 20, "blocked": 50, "excess_mm": 10, "hpwl_signal": 0.1, "via": 100,
            "no_decoupling": 50, "keepout": 100}
@@ -39,6 +40,7 @@ class Report:
     pairs: list[dict] = field(default_factory=list)         # series parts of differential pairs not side by side (F64)
     switch: list[dict] = field(default_factory=list)        # converters' switch nodes, pin → inductor (F47)
     loops: list[dict] = field(default_factory=list)         # converters' input and output loops, to their ground (F49)
+    protections: list[dict] = field(default_factory=list)   # ESD and surge ones, to where their line comes in (F79)
     warnings: list[str] = field(default_factory=list)
 
     def summary(self) -> dict:
@@ -65,6 +67,7 @@ class Report:
             "tracks_left_out": len(self.left_out),
             "pads_shut_in": len({k for x in self.left_out for k in x["shut"]}) + len(self.shut_in),
             "pairs_apart": len(self.pairs),
+            "protections_far": sum(1 for d in self.protections if d["far"]),
             "switch_node_mm": max((d["mm"] for d in self.switch), default=0.0),
             "loop_mm": max((d["input_mm"] for d in self.loops if d["input_mm"] is not None), default=0.0),
         }
@@ -106,6 +109,7 @@ def verify(board: Board, rules: dict | None = None) -> Report:
     rep.pairs = apart(board)
     rep.switch = switch_nodes(board)
     rep.loops = converter_loops(board)
+    rep.protections = protections(board)
     from .kicad_pcb import OUTLINE_WARNINGS, outline_warning    # the reader's speak of the board as read: measure the current one
     rep.warnings = empty_warning(board) or \
         [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \
@@ -1480,7 +1484,8 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     - "joins": a capacitor between two pins of one IC (a bootstrap one, the filter of a differential input);
     - "serves": a capacitor to ground on the net of a single IC pin that reads it or hangs from it (the RC filter of an
       ADC input, a soft-start pin). Not with a connector, a transistor, a crystal, an inductor or a capacitor in series
-      on that net: it may be theirs."""
+      on that net: it may be theirs;
+    - "protects": a protection diode from a line to ground, at the connector or button that the line comes in by (F79)."""
     if _signal_pads(h, nets) and h.ref[:1] == "R" and h.ref[1:2].isdigit():
         gates, drivers = [], []
         for p in h.pads:
@@ -1504,6 +1509,9 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
         return ()
     if h.ref[:1] == "R" and h.ref[1:2].isdigit() and len(h.pads) == 2:
         return _reader(h, nets)
+    if len(h.pads) == 2 and is_protection(h):
+        lines = [(p, _entry(p.net, nets)) for p in h.pads if not is_ground(p.net)]
+        return tuple((p.number, at[0][0].ref, at[0][1].number, "protects") for p, at in lines if at) if len(lines) == 1 else ()
     if not _is_capacitor(h):
         return ()
     if (ic := _joined(h, nets)) is not None:
@@ -1531,6 +1539,52 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     if len(pins) != 1 or pins[0][1].pin_type in DRIVES + OPEN_OUTPUTS + ("power_out", "power_in"):
         return ()
     return ((p.number, pins[0][0].ref, pins[0][1].number, "serves"),)
+
+
+_PROTECTION = re.compile(r"ESD|TVS|(^|[^A-Z])(SM[ABCF]J\d|SMF\d|P[46]?KE\d|P4SMA|P6SMB|RCLAMP|USBLC|SRV0|TPD\d|PRTR|"
+                         r"SP0\d|SM712|PGB\d|NUP\d)", re.I)
+_BUTTON = re.compile(r"(SW|S|BTN|PB|KEY)\d", re.I)
+
+
+def is_protection(h: Footprint) -> bool:
+    """F79: a protection against discharges and surges (ESD, TVS), by the name of the part or of its footprint: nothing
+    else on the board tells it from a clamp or a freewheeling diode, that go elsewhere."""
+    return (not re.match(r"[RCL]\d", h.ref) and not _comes_in(h) and h.size >= 2 and any(is_ground(p.net) for p in h.pads)
+            and any(_PROTECTION.search(x) for x in (h.value, h.library.rsplit(":", 1)[-1])))
+
+
+def _entry(net: str, nets) -> list[tuple[Footprint, Pad]]:
+    """F79: the pads by which a discharge on line `net` comes in to the board: those of its only button, where someone
+    touches it, whatever connector it goes on to; or those of its only connector; or, behind a fuse, those of the fuse.
+    None with several: a protection is there for one of them, and there is no telling which."""
+    members = nets.get(net, []) if net else []
+    for ends in ([(x, q) for x, q in members if _BUTTON.match(x.ref) and not _is_power_net(net, nets)],
+                 [(x, q) for x, q in members if _comes_in(x)],
+                 [(x, q) for x, q in members if x.ref[:1] == "F" and x.ref[1:2].isdigit() and len(x.pads) == 2
+                  and any(_comes_in(y) for p in x.pads if p.net and p.net != net and not is_ground(p.net)
+                          for y, _ in nets.get(p.net, []))]):
+        if ends:
+            return ends if len({x.ref for x, _ in ends}) == 1 else []
+    return []
+
+
+def _comes_in(h: Footprint) -> bool:
+    return h.ref[:2] not in ("TP", "JP") and (is_connector(h) or bool(re.match(r"(USB|CON|P)\d", h.ref))
+                                  or "connector" in h.library.lower())
+
+
+def protections(board: Board) -> list[dict]:
+    """F79: each protection (also those with several lines), and how far it is from where the nearest of its lines comes in."""
+    nets, out = board.nets(), []
+    for h in board.footprints:
+        if is_protection(h):
+            at = [(p.polygon().distance(q.polygon()), p, x, q) for p in h.pads if p.net and not is_ground(p.net)
+                  for x, q in _entry(p.net, nets)]
+            if at:
+                mm, p, x, q = min(at, key=lambda t: t[0])
+                out.append({"ref": h.ref, "net": p.net, "at": f"{x.ref}:{q.number}", "mm": round(mm, 2),
+                            "far": mm > PROTECTION_FAR})
+    return out
 
 
 def _reader(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
@@ -1603,8 +1657,12 @@ def mark_homes(board: Board, rules: dict | None = None) -> Board:
 
 
 def home_pin(h: Footprint, p: Pad, nets) -> tuple[Footprint, Pad, str] | None:
-    """F75: the pin that pad `p` of `h` goes at, and why (`mark_homes`), if its IC is on the board already."""
+    """F75: the pin that pad `p` of `h` goes at, and why (`mark_homes`), if its IC is on the board already. A line may
+    come in by several pads of a connector (both sides of a USB-C one): the nearest (F79)."""
     for n, ref, number, why in h.homes:
+        if n == p.number and why == "protects":
+            at = [(x, q) for x, q in nets.get(p.net, []) if x.ref == ref]
+            return (*min(at, key=lambda t: math.dist((t[1].x, t[1].y), (p.x, p.y))), why) if at else None
         if n == p.number:
             for x, q in nets.get(p.net, []):
                 if x.ref == ref and q.number == number:
