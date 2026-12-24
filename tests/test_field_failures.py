@@ -3262,7 +3262,9 @@ def _f75_homes(board, rules=None):
     ("33", "output", "output", None),
     ("33", "open_collector", "input", None),
     ("1k", "output", "input", None),                          # it does not end the line
-    ("0R", "output", "input", None),
+    ("0R", "output", "input", ["1 U1:1 drives"]),             # the place left for one (F80)
+    ("R0402_4R7_1%_0.0625W", "output", "input", ["1 U1:1 drives"]),
+    ("0R", "bidirectional", "input", None),
 ])
 def test_f75_a_series_resistor_belongs_at_the_pin_that_drives_the_line(value, types, far, homes):
     b = _f75_board(_r("R1", "LINE", "OUT", 20, 30, value), types=(types, "input", "input", "input"), far=(far, "input"))
@@ -3313,9 +3315,9 @@ def test_f75_the_capacitors_go_to_their_pins():
 
 def test_f75_the_rules_rule():
     """A "near" to something else, or a "decoupling" rule, says where the part goes; one to the same IC changes
-    nothing."""
+    nothing, unless it puts the part at a pin already (F80)."""
     b = _f75_board(_r("R1", "LINE", "OUT", 20, 30, "33"), _r("C2", "S", "GND", 20, 34, "1n"))
-    near = lambda a, o: {"constraints": [{"type": "near", "a": a, "b": o, "max": 2}]}
+    near = lambda a, o: {"constraints": [{"type": "near", "a": a, "b": o, "max": 3}]}
     assert set(_f75_homes(b)) == {"R1", "C2"} == set(_f75_homes(b, near("R1", "U1:1")))
     assert set(_f75_homes(b, near("R1", "U2"))) == {"C2"} == set(_f75_homes(b, near("U2:1", "R1:2")))
     assert set(_f75_homes(b, {"decoupling": {"C2": "U1:4"}})) == {"R1"}
@@ -3516,7 +3518,7 @@ def test_f77_a_node_that_only_resistors_hold(extra, types, homes):
 
 
 def test_f77_what_is_such_a_node():
-    """Not one resistor alone, nor with two pins that read the net, nor a supply or a feedback pin, and a resistor
+    """Not one resistor alone (to a supply: F80), nor with two pins that read the net, nor a supply or a feedback pin, and a resistor
     between two such nodes goes at neither. The inverting input of an op amp is one, and so is a three-pin IC's."""
     r1, r2 = _r("R1", "S", "VIN", 20, 30, "10k"), _r("R2", "S", "GND", 20, 34, "10k")
     assert not _f75_homes(_f75_board(r1))
@@ -3710,3 +3712,56 @@ def test_f79_one_with_several_lines_is_measured_too():
     x, = verify(_f79_board(u9)).protections
     assert (x["ref"], x["net"], x["at"], x["far"]) == ("U9", "LINE", "J1:3", True)
     assert not verify(_f79_board(u9.move_to(9.5, 23, 0))).protections[0]["far"]
+
+
+# ------------------------------------------------------------------ F80
+
+@pytest.mark.parametrize("value, is_", [
+    ("R0402_10K_1%_0.0625W_100PPM", 10e3), ("R0402_4R7_1%_0.0625W_200PPM", 4.7), ("R1206_91R_1%_0.25W_100PPM", 91),
+    ("R0402_2K87_1%", 2870), ("R_0R_0402", 0), ("R_49R9_0402", 49.9), ("R_100k_0402", 100e3), ("R_0R001_0805", 0.001),
+    ("RES_10k", 10e3), ("R100", 0.1), ("4k7", 4700), ("200R 1%", 200), ("47", 47), ("0R", 0),
+    ("DNP", None), ("R0402_DNP", None), ("NCP15XH103F0SRC", None)])
+def test_f80_a_value_with_the_name_of_a_library(value, is_):
+    """F80: two libraries put the size before the value. "R0402_10K_1%" was read as 0.0402 Ω (R as the decimal point) and
+    "R_10k_0402" as nothing: on one of KiCad's demos all its 591 resistors passed for filters of a supply (F56)."""
+    from kicad_placement.verify import ohms
+    assert ohms(value) == (is_ if is_ is None else pytest.approx(is_))
+
+
+@pytest.mark.parametrize("value, other, extra, kind, homes", [
+    ("909", "GND", (), "output", ["1 U1:4 sets"]),                       # a current limit, typed as an output
+    ("44.2k", "GND", (), "passive", ["1 U1:4 sets"]),
+    ("6k19", "GND", (("C9", "S", "GND", "1n"),), "passive", ["1 U1:4 sets"]),
+    ("6k19", "GND", (("TP1", "S", "", ""),), "passive", ["1 U1:4 sets"]),
+    ("10k", "VIN", (), "input", None),                                   # a pull-up
+    ("NCP15XH103", "GND", (), "passive", None),                          # a thermistor goes where it measures
+    ("6k19", "GND", (("R9", "S", "OUT", "33"),), "passive", None),
+    ("6k19", "GND", (("J1", "S", "GND", ""),), "passive", None),
+    ("6k19", "GND", (("Q1", "S", "GND", ""),), "passive", None),
+    ("6k19", "GND", (), "power_out", None),
+])
+def test_f80_the_resistor_that_sets_a_pin(value, other, extra, kind, homes):
+    b = _f75_board(_r("R1", "S", other, 20, 30, value), *(_r(r, p, q, 26, 26, v) for r, p, q, v in extra),
+                   types=("input", "input", "input", kind))
+    assert _f75_homes(b).get("R1") == homes
+
+
+def test_f80_it_goes_to_its_pin():
+    """F80 (a private board): the resistor of a current limit went 10 mm from its pin (the designer: 2.5; the other three
+    like it, 0.9 to 1.1), as its ground pad finds ground anywhere. On 13 boards, 35 of 36 such resistors are within 3 mm."""
+    from kicad_placement.place import place
+    done, placed, no_room = place(_f75_board(_r("R1", "S", "GND", 28, 8, "909"), types=("input",) * 3 + ("passive",)), {})
+    hs = done.by_ref()
+    assert not no_room and hs["R1"].pads[0].polygon().distance(hs["U1"].pads[3].polygon()) < 1.2
+    assert [c.reason for c in placed] == ["next to the pin it sets, U1:4"]
+
+
+def test_f80_a_near_that_leaves_it_at_the_pin():
+    """A "near" to a pin, of 2 mm or less, leaves the part at it already. Pulling harder than that took the room of its
+    neighbours, and on a private board a capacitor five pins away was left without a route. Not one that
+    names only the IC, nor a loose one: by itself, it would leave the part farther than with no rule."""
+    b = _f75_board(_r("R1", "LINE", "OUT", 20, 30, "0R"), types=("output", "input", "input", "input"))
+    near = lambda a, z, mm=1.5: {"constraints": [{"type": "near", "a": a, "b": z, "max": mm}]}
+    for rules in (near("R1", "U1"), near("R1:1", "U1"), near("R1", "U1:1", 5)):
+        assert _f75_homes(b, rules) == {"R1": ["1 U1:1 drives"]}
+    assert not _f75_homes(b, near("R1", "U1:1")) and not _f75_homes(b, near("U1:1", "R1"))

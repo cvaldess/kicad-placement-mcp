@@ -988,9 +988,10 @@ FILTER_R_MAX = 100.0       # Ω: up to this, a resistor in series with a supply,
 
 
 def ohms(v: str) -> float | None:
-    """A resistor's value in ohms: "2R2", "10R", "200R 1%", "4k7", "1M", "47", "2.2Ω", "10 ohm". None if it is not a
-    value (a part number, "DNP")."""
+    """A resistor's value in ohms: "2R2", "10R", "200R 1%", "4k7", "1M", "47", "2.2Ω", "10 ohm", or with the name of a
+    library before it (F80): "R0402_4K7_1%", "R_10k_0402". None if it is not a value (a part number, "DNP")."""
     s = v.strip().replace(",", ".").replace("Ω", "R").replace("ohms", "R").replace("ohm", "R")
+    s = re.sub(r"^R(ES)?(0?\d{4}[_ -]+|[_ -]+(?=[R\d]))", "", s, flags=re.I)
     if m := re.match(r"(\d*\.?\d*)\s*([RkKM])(\d*)", s):
         if not (m.group(1) or m.group(3)):
             return None
@@ -1458,10 +1459,11 @@ def gate_warning(h: Footprint, nets) -> str | None:
     return None
 
 
-# ------------------------------------------------------------------ the parts that go at one pin (F75, F77)
+# ------------------------------------------------------------------ the parts that go at one pin (F75, F77, F80)
 
-SERIES_OHMS = (10.0, 120.0)            # Ω: a resistor in series with a line that ends it at its driver
+SERIES_OHMS = 120.0                    # Ω, at most: a resistor in series with a line that ends it at its driver
 DRIVES = ("output", "tri_state")       # pin types that say which end of a line drives it
+AT_PIN = 2.0                           # mm: a "near" to a pin that asks for this or less leaves the part at it (F80)
 NODE_OHMS = 1000.0                     # Ω: from here up, the resistors on a node leave it weak: noise gets in (F77)
 
 
@@ -1479,8 +1481,10 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     """F75: (pad of `h`, IC, its pin, why) of a part that goes at a pin, wherever the rest of its net is:
     - "gate": a resistor in series with the only gate or base on its net;
     - "reads": a resistor on a node that only resistors hold, at the pin that reads it (F77, `_reader`);
-    - "drives": a resistor of SERIES_OHMS in series with a line, at the only pin that drives it. The types of the pins
-      say which: with two bidirectional ends (or without types) there is no telling, and none is chosen;
+    - "drives": a resistor of up to SERIES_OHMS in series with a line, at the only pin that drives it, also a 0 Ω one,
+      the place left for it (F80). The types of the pins say which: with two bidirectional ends (or without types) there
+      is no telling, and none is chosen;
+    - "sets": the resistor that sets a pin from ground, alone on its net (F80, `_setter`);
     - "joins": a capacitor between two pins of one IC (a bootstrap one, the filter of a differential input);
     - "serves": a capacitor to ground on the net of a single IC pin that reads it or hangs from it (the RC filter of an
       ADC input, a soft-start pin). Not with a connector, a transistor, a crystal, an inductor or a capacitor in series
@@ -1502,13 +1506,13 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
             return at
         value = ohms(h.value)
         (p, out), (_, back) = sorted(drivers, key=lambda d: -len(d[1]))
-        if value is not None and SERIES_OHMS[0] <= value <= SERIES_OHMS[1] and len(out) == 1 and not back:
+        if value is not None and value <= SERIES_OHMS and len(out) == 1 and not back:
             ic, q = out[0]
             if q.pin_type in DRIVES and ic.size >= 3 and not is_connector(ic):
                 return ((p.number, ic.ref, q.number, "drives"),)
         return ()
     if h.ref[:1] == "R" and h.ref[1:2].isdigit() and len(h.pads) == 2:
-        return _reader(h, nets)
+        return _reader(h, nets) or _setter(h, nets)
     if len(h.pads) == 2 and is_protection(h):
         lines = [(p, _entry(p.net, nets)) for p in h.pads if not is_ground(p.net)]
         return tuple((p.number, at[0][0].ref, at[0][1].number, "protects") for p, at in lines if at) if len(lines) == 1 else ()
@@ -1596,23 +1600,42 @@ def _reader(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     resistor between two such nodes goes at neither."""
     found = []
     for p in h.pads:
-        if not p.net or is_ground(p.net) or _is_power_net(p.net, nets) or fb_pin(p.net, nets) is not None:
-            continue
-        pins, held = [], set()
-        for x, q in nets.get(p.net, []):
-            if x.ref[:2] == "TP" or x.ref[:1] == "D":
-                continue
-            if x.ref[:1] == "R" and len(x.pads) == 2 and (ohms(x.value) or 0.0) >= NODE_OHMS:
-                held.add(x.ref)
-            elif _is_ic(x) or (x.ref[:1] == "U" and x.size >= 3):       # a comparator or a supervisor may have three pins
-                pins.append((x, q))
-            elif not _is_capacitor(x) or not (any(is_ground(y.net) for y in x.pads) or _joined(x, nets)):
-                break
-        else:
-            if (len(held) >= 2 and len(pins) == 1
-                    and pins[0][1].pin_type not in DRIVES + OPEN_OUTPUTS + ("power_out", "power_in")):
-                found.append((p.number, pins[0][0].ref, pins[0][1].number, "reads"))
+        held, pins = _node(p.net, nets)
+        if (len(held) >= 2 and all((ohms(x.value) or 0.0) >= NODE_OHMS for x in held.values()) and len(pins) == 1
+                and pins[0][1].pin_type not in DRIVES + OPEN_OUTPUTS + ("power_out", "power_in")):
+            found.append((p.number, pins[0][0].ref, pins[0][1].number, "reads"))
     return tuple(found) if len(found) == 1 else ()
+
+
+def _node(net: str, nets) -> tuple[dict[str, Footprint], list[tuple[Footprint, Pad]]]:
+    """The resistors and the IC pins on `net`, if it holds nothing else but test points, diodes, and capacitors to ground
+    or between two pins of the IC; if it does, or if it is ground, a supply or a feedback node (F8), none."""
+    held, pins = {}, []
+    if not net or is_ground(net) or _is_power_net(net, nets) or fb_pin(net, nets) is not None:
+        return held, pins
+    for x, q in nets.get(net, []):
+        if x.ref[:2] == "TP" or x.ref[:1] == "D":
+            continue
+        if x.ref[:1] == "R" and len(x.pads) == 2:
+            held[x.ref] = x
+        elif _is_ic(x) or (x.ref[:1] == "U" and x.size >= 3):           # a comparator or a supervisor may have three pins
+            pins.append((x, q))
+        elif not _is_capacitor(x) or not (any(is_ground(y.net) for y in x.pads) or _joined(x, nets)):
+            return {}, []
+    return held, pins
+
+
+def _setter(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
+    """F80: the pin that resistor `h` sets from ground: a current limit, a bias current, a frequency. It is alone on the
+    net of a single IC pin; a capacitor to ground may go with it. Its value has to be one: a thermistor goes where it
+    measures. Not the one to a supply, a pull-up: near the pin or not, it does the same."""
+    if not any(is_ground(p.net) for p in h.pads) or ohms(h.value) is None:
+        return ()
+    for p in h.pads:
+        held, pins = _node(p.net, nets)
+        if len(held) == len(pins) == 1 and pins[0][1].pin_type not in ("power_in", "power_out"):
+            return ((p.number, pins[0][0].ref, pins[0][1].number, "sets"),)
+    return ()
 
 
 def _joined(h: Footprint, nets) -> Footprint | None:
@@ -1628,19 +1651,23 @@ def _joined(h: Footprint, nets) -> Footprint | None:
 def mark_homes(board: Board, rules: dict | None = None) -> Board:
     """F75: each part that goes at a pin learns which one from the whole board (`Footprint.homes`, `_homes`), as the
     placer works with partial ones. Not a part of a matching network (M9), nor one that a "near" ties to something else
-    or a "decoupling" rule to a pin: the rules rule. A pair (F64) goes where its two parts would, if they agree."""
+    or a "decoupling" rule to a pin: the rules rule. Nor one that a "near" already puts at a pin, by its number and
+    within AT_PIN (F80): pulling harder than that took the room of its neighbours. A pair (F64) goes where its two parts
+    would, if they agree."""
     nets = board.nets()
     network = {r for c in rf_chains(board, nets) for r in (x.ref for x in c.parts())}
     tied: dict[str, set[str]] = {}
+    pinned = set()
     for r in (rules or {}).get("constraints", []):
         if r.get("type") == "near":
-            a, b = (str(r.get(k, "")).split(":", 1)[0] for k in ("a", "b"))
+            (a, pa), (b, pb) = (str(r.get(k, "")).partition(":")[::2] for k in ("a", "b"))
             tied.setdefault(a, set()).add(b)
             tied.setdefault(b, set()).add(a)
+            pinned |= {x for x, pin in ((a, pb), (b, pa)) if pin and r.get("max", math.inf) <= AT_PIN}
     fixed = (rules or {}).get("decoupling", {}) or {}
 
     def found(h: Footprint, ref: str) -> tuple:
-        if ref in network or ref in fixed:
+        if ref in network or ref in fixed or ref in pinned:
             return ()
         homes = _homes(h, nets)
         return homes if tied.get(ref, set()) <= {ic for _, ic, _, _ in homes} else ()

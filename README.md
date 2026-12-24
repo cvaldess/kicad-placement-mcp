@@ -277,7 +277,7 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
 - One side only: parts stay on the side they are on, and nothing is flipped.
 - Anchors are not placed: connectors, ICs, crystals and anything that is not a two-pad part stay where you put them.
 - Test points move only if a rule says so.
-- A resistor in series with a line (10 to 120 Ω) goes to the pin that drives it only if the schematic says which one
+- A resistor in series with a line (up to 120 Ω) goes to the pin that drives it only if the schematic says which one
   does: a pin of type output or tri-state. Between two bidirectional pins, or a bidirectional pin and a connector, tie
   it with a `near`.
 - An ESD or TVS diode goes to its connector only if its value or its footprint says what it is (`ESD5Z6.0T1G`, `D_TVS`,
@@ -314,12 +314,12 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F79 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F80 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 338 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 369 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
-- 56 more on private boards, which I run on my machine and cannot publish.
+- 58 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
   nightly) without a window, inside Docker. It moves and rotates parts through KiCad's API, saves the board and reads
   it back pad by pad. GitHub runs them apart, every Monday and on demand, with that week's nightly (the image takes

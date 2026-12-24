@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F79 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F80 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py)) or
@@ -371,8 +371,9 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    the capacitor that filters an ADC input 24 mm from its pin (1.0). Comparing the tool with the designers part by
    part, in most kinds of part it was as near the IC as they were, or nearer. These were the exceptions, and now their
    pad pulls to its pin like a feedback resistor's (weight 3):
-   - a resistor of 10 to 120 Ω in series with a line, at the only pin that drives it, by the types of the pins (output
-     or tri-state on one side, none on the other). It ends the line at its source. Between two bidirectional pins, or a
+   - a resistor of up to 120 Ω in series with a line, at the only pin that drives it, by the types of the pins (output
+     or tri-state on one side, none on the other). It ends the line at its source; a 0 Ω one is the place left for it
+     (F80: at first, only from 10 Ω up). Between two bidirectional pins, or a
      bidirectional pin and a connector, there is no telling which end drives, and it is placed as before;
    - a resistor in series with the gate or base of a transistor, at that pin (F24 is the one from the gate to ground);
    - a capacitor between two pins of one IC, at both: the bootstrap one of a buck, the filter of a differential input;
@@ -380,14 +381,14 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
      a soft-start or a reference pin. Not if the net also has a connector, a transistor, a crystal, an inductor or a
      capacitor in series, as it may be theirs.
 
-   Which part goes at which pin is decided once, on the whole board. The rules rule: with a `near` to something else, or a
-   `decoupling` rule, the part is placed as before. A differential pair (F64) goes, as one part, where its two resistors
-   would. On the 9 comparison boards no rule is broken nor any capacitor blocked that was not before, and no score
-   changes by more than 1 %. The four resistors go 1.7 to 2.8 mm from their pins, the ADC's capacitor 0.9, and the
-   100 nF across the thermocouple inputs of BY1515 go from 4.9 to 0.7 (the designer: 0.7). The price is on one buck: its
-   bootstrap capacitor went from 5.1 to 2.7 mm, and four more pairs of its tracks cross, three of which cross in the
-   designer's placement too. With half that weight for the capacitors it stayed at 5.1 mm, and a filter capacitor went
-   from 1 to 9 mm.
+   Which part goes at which pin is decided once, on the whole board. The rules rule: with a `near` to something else, or
+   a `decoupling` rule, the part is placed as before; and with one that puts it at a pin already (F80, below). A
+   differential pair (F64) goes, as one part, where its two resistors would. On the 9 comparison boards no rule is
+   broken nor any capacitor blocked that was not before, and no score changes by more than 1 %. The four resistors go
+   1.7 to 2.8 mm from their pins, the ADC's capacitor 0.9, and the 100 nF across the thermocouple inputs of BY1515 go
+   from 4.9 to 0.7 (the designer: 0.7). The price is on one buck: its bootstrap capacitor went from 5.1 to 2.7 mm, and
+   four more pairs of its tracks cross, three of which cross in the designer's placement too. With half that weight for
+   the capacitors it stayed at 5.1 mm, and a filter capacitor went from 1 to 9 mm.
 
    **Weak nodes** (F77, `verify._reader`). A net held only by resistors of 1 kΩ or more, with one IC pin that reads it:
    the divider of an ADC input, the pull-down and the series resistor of a boot pin, the inverting input of an op amp.
@@ -425,6 +426,32 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    another, 0.5 mm instead of 6.7. Everything else `measure` counts stays the same on both, and the boards without such
    parts do not change. `conservative` moves two parts, both closer: one from 8.5 to 4.4 mm of its fuse, turned to face
    it, and another from 2.3 to 0.6.
+   **The resistor that sets a pin** (F80, `verify._setter`). A current limit, a bias current or a frequency is set by one
+   resistor from a pin to ground, and the datasheets ask for it at the pin. Its ground pad finds ground anywhere, so it
+   went where there was room: 10 mm from the pin on a private board (the designer: 2.5). Alone on the net of a single IC
+   pin, with or without a capacitor to ground, it now goes at that pin like the parts of F75. Of 36 such resistors on 13
+   boards, told by the name of the pin (ILIM, ISET, IREF, RT…), 35 are within 3 mm.
+   - Not a pull-up, that does the same anywhere. With them in too, on one of the six boards tried the input loop of a
+     converter went from 2.9 to 4.6 mm, and on another one more track was left out.
+   - Not one without a value: a thermistor goes where it measures.
+
+   With it came two corrections to F75:
+   - A series resistor below 10 Ω was left out, as if it were a jumper. On the boards looked at they are at the pin that
+     drives the line too: 10 of 11 of 0 Ω within 5 mm, and 130 of 130 of 4.7 Ω, all on one board, within 3. On a private
+     board, the two of 0 Ω on the receive lines of an Ethernet PHY go from 17.5 and 11.6 mm to 5.2 and 2.5 (the designer:
+     2.8 and 4.7).
+   - Values with the name of a library were misread: "R0402_10K_1%" as 0.04 Ω and "R_10k_0402" as nothing. It happened to
+     1,088 resistors on four of KiCad's demos. On one of them all 591 passed for filters of a supply (F56), and none of
+     the 135 in series with their driver was seen.
+
+   A `near` of 2 mm or less to a pin, by its number, leaves the part at it already, and then nothing else pulls. With the
+   pull on top of the rule, a 0 Ω in a crowded row took the room of its neighbours, and a capacitor five pins away was
+   left without a route again (F61).
+
+   Placed from scratch, six of the nine comparison boards come out identical, and two change little: that resistor goes
+   from 10.0 to 0.7 mm, and the signal tracks of the other board are 0.2 % longer. The most crowded one gains: 7 tracks
+   left out instead of 10, 1 narrow pass instead of 2, and 2 more crossings. In `conservative` only one resistor
+   changes, on two boards that share it: its rule asks for 1 mm, it stays at 1.5 as before, and it is turned.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -895,6 +922,8 @@ times including reading the board.)
   thermistor (TH1) in a divider, its resistor is placed by track length too (F77). Which pin drives a line is known
   only by the types of the pins: without them (a KiCad 5 board, or symbols with all their pins bidirectional) a series
   resistor is placed as before.
+- The resistor that sets a pin (F80) is known by being alone on it: one in series with a capacitor, or two in series or
+  in parallel, are placed by track length.
 - A protection (F79) is known by its name only: one called by a part number of its own ("D5V0L1B2") is placed by track
   length, and a Zener used as one too. The connector is known by its reference (J, CN, USB, CON, P) or by the library of
   its footprint. A connector between two boards counts as any other, although no one touches it.
@@ -1036,3 +1065,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F77 | placed from scratch, the pull-down and the series resistor of a boot pin went 32 and 34 mm from it (the designer: 1.2 and 2.3), and the divider of an ADC input 22 mm (5.2): the weak side of a resistor and the driven one cost the same in track length. Conservative also moved such resistors from where the designer had them | the resistors on a net that only resistors of 1 kΩ or more hold, read by a single pin, pull to that pin |
 | F78 | on a crowded private board placed from scratch, two resistors stayed at 2.24 and 2.88 mm from pins where a rule asks for 2.0 at most: each way that met both rules left one more track going round something, and the group search took none of those | a way that meets a rule may leave one more detour, but not a track without a route nor a capacitor blocked. If none serves, the search is made again with the capacitors of the pins between those of the rules in the group too, and with loose parts from farther away |
 | F79 | the ESD diodes of two USB connectors of a private board, without the rules that tied them, went 54 to 76 mm from them, and one of an SMA input 50 mm (the designer: 0.9 to 3.7): for track length any point of the line is the same, and `measure` said nothing | a protection diode, known by its name, pulls to the connector its line comes in by (or to the fuse behind it, or to the button), and `measure` tells the ones farther than 10 mm |
+| F80 | the resistor that sets the current limit of a pin went 10 mm from it (the designer: 2.5), as its other pad finds ground anywhere; two 0 Ω in series with the outputs of a PHY went 11.6 and 17.5 mm from them (4.7 and 2.8); and values with the name of a library ("R0402_10K_1%") were read as 0.04 Ω | a resistor to ground alone on the net of an IC pin goes at that pin; the series ones go to their driver from 0 Ω up; those values are read. A part that a "near" of 2 mm or less already puts at a pin is not pulled any harder |
