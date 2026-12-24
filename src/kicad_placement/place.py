@@ -1473,7 +1473,7 @@ def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, ru
     Before them, the RF chokes (M5), and the inductors of converters' switch nodes after `first`, the capacitors of
     their converters' inputs (F47), and then `then`, the capacitors of their outputs (F49).
     3) The rest: each time the one tied to something already placed and, if none, the one with the most connections to
-    what is already placed.
+    what is already placed. F82: when it is the turn of the resistor of an RC, first its capacitor.
     F35: a capacitor that a "decoupling" rule ties to a pin of a part placed in this run waits for that part, with the
     rest (PRUEBA_INA: C2, tied to R37:2, went before R37 without its pin, as the decoupling of U3:8, and R37 came after
     it and broke the "near" of C1 to R37:2)."""
@@ -1512,6 +1512,8 @@ def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, ru
             con = sum(1 for p in pend[r].pads if p.net and not is_ground(p.net) and p.net in placed_nets)
             return (is_tied, con, -len(r), r)
         r = max([r for r in rest if waits.get(r) not in rest] or rest, key=key)
+        r = next((c for _, c, _, why in pend[r].homes                    # F82: the capacitor of its RC first
+                  if why == "filters" and c in rest and waits.get(c) not in rest), r)
         order.append(r)
         rest.remove(r)
         placed_refs.add(r)
@@ -2214,9 +2216,10 @@ def _stretches_fb(nets, before: Footprint, after: Footprint) -> bool:
 def _node_saves(nets, before: Footprint, after: Footprint) -> float:
     """F77: mm of track that the weak node of a resistor saves with it at `after` (inf if it is on none). Each of its
     resistors pulls to the pin on its own, but the track goes from one to the next: in `conservative`, one of two side
-    by side moved 4.6 mm nearer the pin on a private board, and the node was as long as before."""
+    by side moved 4.6 mm nearer the pin on a private board, and the node was as long as before. F82: the resistor of an
+    RC, likewise."""
     for n, _, _, why in before.homes:
-        if why == "reads":
+        if why in ("reads", "filters"):
             a, c = (next(p for p in h.pads if p.number == n) for h in (before, after))
             rest = [(q.x, q.y) for x, q in nets.get(a.net, []) if x.ref != before.ref and x.ref[:2] != "TP"]
             return _mst(rest + [(a.x, a.y)]) - _mst(rest + [(c.x, c.y)])

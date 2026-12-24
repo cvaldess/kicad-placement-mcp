@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F81 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F82 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
@@ -447,6 +447,28 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    A `near` of 2 mm or less to a pin, by its number, leaves the part at it already, and then nothing else pulls. With the
    pull on top of the rule, a 0 Ω in a crowded row took the room of its neighbours, and a capacitor five pins away was
    left without a route again (F61).
+   **The resistor of an RC filter** (F82, `verify._filter_of`). F75 puts the capacitor of a filter at the pin that reads
+   it, but its resistor was still placed by track length, anywhere along the line. On a private board, the resistors of
+   three of the four filters of an ADC went 5, 19 and 20 mm from their capacitors (the designer: 1.9, 1.1 and 4.9). On
+   PRUEBA_INA, one of its three went 14 mm away (1.6). The two work as one part, so now the resistor's pad pulls to its
+   capacitor, with the weight of F75. It counts for a resistor of 10 Ω or more that is the only one on a net with a
+   capacitor to ground. On its other side it may have a line, or a supply (the delay of a reset pin).
+   - Not if a pin drives or feeds that net, nor with an inductor, a transistor, a crystal, a fuse or a capacitor in
+     series on it, as the capacitor may be theirs.
+   - Not from ground. The 1 MΩ of a connector's shield is in parallel with its capacitor, and can be anywhere. With such
+     resistors in too, on the largest board a capacitor that a rule puts within 2 mm of a supply pin of the Ethernet
+     chip ended at 7.7 instead of 2.8.
+   - Not an LED's. On a supply that is not known as one, it would go to one of the supply's capacitors.
+
+   In 56 such filters on 17 boards, the median distance from the resistor to the capacitor is 1.1 mm, and 42 are within
+   3 mm.
+   - When it is the turn of the resistor, its capacitor is placed first, and then the resistor. If the resistor waited
+     for the turn of the capacitor, a supply pin of a crowded microcontroller was left without its capacitor.
+   - The four resistors of that ADC now go 0.7 to 3.4 mm from their capacitors, and those of PRUEBA_INA 0.6 to 0.8. The
+     scores of these two boards change by less than 1 %. The price is on PRUEBA_INA: its tracks are 10 mm longer in
+     all. The other seven boards do not change.
+   - In `conservative` the gain has to come from the track of the net, as for a weak node (F77). On the same nine boards
+     it moves nothing new, and leaves one resistor where the designer had it, that moved before.
 
    Placed from scratch, six of the nine comparison boards come out identical, and two change little: that resistor goes
    from 10.0 to 0.7 mm, and the signal tracks of the other board are 0.2 % longer. The most crowded one gains: 7 tracks
@@ -806,9 +828,9 @@ For placements done by hand: it starts from the current one.
 - A feedback-pin resistor that complied does not move away from its pin (F8).
 - A part that belongs at a pin (F75, F77) has to gain three times as much to move, as the cost counts that pin three
   times. Without that, four capacitors 2.3 mm from their pins moved to 0.6 on a finished board. For a resistor of a
-  weak node (F77) that gain has to come from the track of the node, all of it: each one pulls to the pin on its own, but
-  the track goes from one to the next. On a private board one of two side by side moved 4.6 mm nearer the pin, and the
-  node was as long as before.
+  weak node (F77) or of an RC filter (F82) that gain has to come from the track of the node, all of it: each one pulls
+  to the pin on its own, but the track goes from one to the next. On a private board one of two side by side moved 4.6
+  mm nearer the pin, and the node was as long as before.
 - A part does not move to a site where it breaks more "near" and "separate" rules than where it was (F76), however much
   nearer it gets to one it cannot meet.
 - The two series parts of a differential pair that are side by side (F64) stay so: they move together or not at all.
@@ -938,10 +960,11 @@ times including reading the board.)
 - The decoupling "rail" is calibrated on few cases; the weight of the "on the path" term on one (C8).
 - Test points move only by rule; they need their own criterion (pairs, "pad on the track").
 - Rules that depend on a track ("next to the RMII track") and routing notes are not modelled.
-- Of an RC filter only the capacitor has a criterion of its own (F75); the resistor is placed by track length. With a
-  thermistor (TH1) in a divider, its resistor is placed by track length too (F77). Which pin drives a line is known
+- With a thermistor (TH1) in a divider, its resistor is placed by track length (F77). Which pin drives a line is known
   only by the types of the pins: without them (a KiCad 5 board, or symbols with all their pins bidirectional) a series
   resistor is placed as before.
+- The resistor of an RC filter (F82) is known by being the only one on the net of its capacitor. With two there, or with
+  a second capacitor in series, they are placed by track length.
 - The resistor that sets a pin (F80) is known by being alone on it: one in series with a capacitor, or two in series or
   in parallel, are placed by track length.
 - A protection (F79) is known by its name only: one called by a part number of its own ("D5V0L1B2") is placed by track
@@ -1087,3 +1110,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F79 | the ESD diodes of two USB connectors of a private board, without the rules that tied them, went 54 to 76 mm from them, and one of an SMA input 50 mm (the designer: 0.9 to 3.7): for track length any point of the line is the same, and `measure` said nothing | a protection diode, known by its name, pulls to the connector its line comes in by (or to the fuse behind it, or to the button), and `measure` tells the ones farther than 10 mm |
 | F80 | the resistor that sets the current limit of a pin went 10 mm from it (the designer: 2.5), as its other pad finds ground anywhere; two 0 Ω in series with the outputs of a PHY went 11.6 and 17.5 mm from them (4.7 and 2.8); and values with the name of a library ("R0402_10K_1%") were read as 0.04 Ω | a resistor to ground alone on the net of an IC pin goes at that pin; the series ones go to their driver from 0 Ω up; those values are read. A part that a "near" of 2 mm or less already puts at a pin is not pulled any harder |
 | F81 | placing the largest private board (279 parts) from scratch took over 20 minutes. More than a quarter of it (up to half, on smaller boards) went into checking in full every site where a part might go, to use the cheapest few, and into computing again what had not changed | only the cheapest sites are checked in full, and what does not change is kept (see [Performance](#performance)); the result is the same, bit by bit |
+| F82 | placed from scratch, the resistors of three of the four RC filters of an ADC went 5, 19 and 20 mm from their capacitors on a private board (the designer: 1.9, 1.1 and 4.9), and one of PRUEBA_INA 14 mm (1.6): only the capacitor had a criterion (F75), and for track length any point of the line is the same for the resistor | the resistor pulls to its capacitor, like the parts that belong at a pin, and the capacitor is placed just before it. Not one to ground, in parallel with the capacitor, nor an LED's |

@@ -913,8 +913,12 @@ def test_f33_each_regulator_input_gets_its_capacitor():
     s = verify(new, {"decoupling": asg}).summary()
     # F44: 41.3 before, with 4 tracks crossing leaving the regulators and U7; now 1. F56: 41.6 → 41.7, R5 (10 Ω, the
     # RC filter of U6:8) at its pin, its filtered pad 1.6 mm from it (the designer: 3.4; 6.0 before). F75: 41.8, R19
-    # at the gate of Q2. F77: 42.0, the two dividers at the pins that read them, their nodes 1.1 and 1.5 mm long
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 42.0)
+    # at the gate of Q2. F77: 42.0, the two dividers at the pins that read them, their nodes 1.1 and 1.5 mm long. F82:
+    # 42.7, the resistors of the three RC filters at their capacitors, 0.6 to 0.8 mm (one was at 14)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 42.7)
+    hs = new.by_ref()
+    assert max(hs[r].pads[1].polygon().distance(hs[c].pads[0].polygon())
+               for r, c in (("R27", "C16"), ("R32", "C17"), ("R36", "C18"))) < 1.0
 
 
 @missing_by
@@ -988,7 +992,8 @@ def test_f34_a_near_to_something_that_is_not_an_ic_rules():
     assert [c["excess"] for c in rep.constraints] == [0, 0]
     assert not {"C1", "C2"} & (set(asg) | {d["ref"] for d in rep.decoupling})
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.0)  # F44, F56, F75, F77
+    # the score: F44, F56, F75, F77, F82
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.7)
 
 
 # ------------------------------------------------------------------ F35
@@ -1012,7 +1017,8 @@ def test_f35_a_decoupling_rule_to_a_passive_waits_for_it():
     reason = {c.ref: c.reason.split(";")[0] for c in placed}
     assert (reason["C1"], reason["C2"]) == ("decoupling of R37:2", "decoupling of R37:2")
     s = rep.summary()
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.0)  # F44, F56, F75, F77
+    # the score: F44, F56, F75, F77, F82
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.7)
 
 
 def test_f35_its_pin_without_a_site():
@@ -3287,7 +3293,7 @@ def test_f75_what_a_capacitor_joins_or_serves():
     between, filt = _r("C1", "A", "B", 20, 30, "100n"), _r("C2", "S", "GND", 20, 34, "1n")
     r2 = _r("R2", "S", "OUT", 24, 34, "1k")
     assert _f75_homes(_f75_board(between, filt, r2)) == {
-        "C1": ["1 U1:2 joins", "2 U1:3 joins"], "C2": ["1 U1:4 serves"]}
+        "C1": ["1 U1:2 joins", "2 U1:3 joins"], "C2": ["1 U1:4 serves"], "R2": ["1 C2:1 filters"]}       # R2: F82
     for other in (_r("Y1", "S", "OUT", 24, 38, "32.768k"), _r("L1", "S", "OUT", 24, 38, "10u"),
                   _r("C3", "S", "OUT", 24, 38, "100n"), _r("J1", "S", "OUT", 24, 38, "")):
         assert "C2" not in _f75_homes(_f75_board(filt, r2, other)), other.ref
@@ -3369,7 +3375,7 @@ def test_f75_by1515():
     thermocouple's input 4.9 mm from its pins (the designer: 1.4, 0.7); now 0.6 and 0.7 on the whole board."""
     homes = _f75_homes(read_board(BY), actions.read_rules(RULES_BY))
     assert homes["R9"] == ["2 Q3:1 gate"] and homes["C13"] == ["1 U4:4 joins", "2 U4:3 joins"]
-    assert set(homes) == {"R3", "R6", "R9", "R11", "C13", "C14", "C16", "C17"}
+    assert set(homes) == {"R3", "R6", "R9", "R11", "C13", "C14", "C16", "C17", "R17", "R18", "R19", "R20"}      # R1x: F82
 
 
 # ------------------------------------------------------------------ F76
@@ -3765,3 +3771,131 @@ def test_f80_a_near_that_leaves_it_at_the_pin():
     for rules in (near("R1", "U1"), near("R1:1", "U1"), near("R1", "U1:1", 5)):
         assert _f75_homes(b, rules) == {"R1": ["1 U1:1 drives"]}
     assert not _f75_homes(b, near("R1", "U1:1")) and not _f75_homes(b, near("U1:1", "R1"))
+
+
+# ------------------------------------------------------------------ F82
+
+RC = ["1 C2:1 filters"]
+
+
+@pytest.mark.parametrize("value, other, extra, kind, homes", [
+    ("1k", "OUT", (), "input", RC),
+    ("10k", "+3V3", (("C9", "+3V3", "GND", "100n"),), "bidirectional", RC), # the delay of a reset pin
+    ("R_10R_0402", "OUT", (), "passive", RC),
+    ("4R7", "OUT", (), "input", None),
+    ("0R", "OUT", (), "input", None),
+    ("DNP", "OUT", (), "input", None),
+    ("1k", "OUT", (), "output", None),                                      # a load on an output
+    ("1k", "OUT", (), "open_collector", None),
+    ("1k", "OUT", (), "power_in", None),                                    # the decoupling of a filtered supply
+    ("1k", "OUT", (("C9", "S", "GND", "100p"),), "input", ["1 C9:1 filters"]),              # the smallest
+    ("1k", "OUT", (("C9", "S", "A", "1n"),), "input", RC),                  # between two pins of U1
+    ("1k", "OUT", (("C9", "S", "X", "1n"),), "input", None),                # in series: a signal comes in
+    ("1k", "OUT", (("TP1", "S", "", ""), ("D1", "S", "GND", ""), ("J1", "S", "GND", "")), "input", RC),
+    ("1k", "OUT", (("R9", "S", "X", "33"),), "input", None),
+    ("1k", "OUT", (("L1", "S", "X", "10u"),), "input", None),
+    ("1k", "OUT", (("Q1", "S", "GND", ""),), "input", None),
+    ("1k", "OUT", (("Y1", "S", "GND", ""),), "input", None),
+    ("1k", "OUT", (("X1", "S", "GND", ""),), "input", None),
+    ("1k", "OUT", (("F1", "S", "X", ""),), "input", None),
+    ("1k", "LIT", (("LD1", "LIT", "GND", ""),), "input", None),             # an LED's resistor
+    ("1k", "OUT", (("LD1", "OUT", "GND", ""),), "input", RC),               # an LED on a line does not make it one
+])
+def test_f82_the_resistor_of_an_rc(value, other, extra, kind, homes):
+    b = _f75_board(_r("R1", "S", other, 20, 30, value), _r("C2", "S", "GND", 20, 34, "10n"),
+                   *(_r(r, p, q, 26, 26 + 3 * i, v) for i, (r, p, q, v) in enumerate(extra)),
+                   types=("input", "input", "input", kind))
+    assert _f75_homes(b).get("R1") == homes
+
+
+def test_f82_what_else_it_is_not():
+    """In parallel with the capacitor of a shield, the resistor can be anywhere: 20 mm apart on a private
+    board. The criteria of the pins go first. Between two capacitors, it goes at both. The rules rule."""
+    c2 = _r("C2", "S", "GND", 20, 34, "10n")
+    shield = _f75_board(_r("R1", "SH", "GND", 20, 30, "1M"), _r("C2", "SH", "GND", 20, 34, "1n"),
+                        _r("J1", "SH", "GND", 26, 26, ""))
+    assert "R1" not in _f75_homes(shield)
+    line = _f75_board(_r("R1", "LINE", "S", 20, 30, "33"), c2)                                  # LINE is an output
+    assert _f75_homes(line)["R1"] == ["1 U1:1 drives"]
+    assert _f75_homes(_f75_board(_r("R1", "S", "GND", 20, 30, "10k"), c2))["R1"] == ["1 U1:4 sets"]
+    b = _f75_board(_r("R1", "S", "X", 20, 30, "1k"), c2, _r("C3", "X", "GND", 20, 38, "1n"))
+    assert _f75_homes(b)["R1"] == ["1 C2:1 filters", "2 C3:1 filters"]
+    weak = replace(b, footprints=b.footprints + [_r("R2", "S", "GND", 26, 30, "10k")])          # F77: S is read by U1:4
+    assert _f75_homes(weak)["R1"] == ["1 U1:4 reads"]
+    near = lambda z: {"constraints": [{"type": "near", "a": "R1", "b": z, "max": 3}]}
+    assert "R1" not in _f75_homes(b, near("U2")) and "R1" in _f75_homes(b, near("C2"))
+    assert "R1" not in _f75_homes(replace(b, footprints=[replace(h, pads=[replace(q, net="VFB") if q.net == "S" else q
+                                                                          for q in h.pads]) for h in b.footprints
+                                                         if h.ref != "C3"]))                    # F8
+
+
+def test_f82_it_goes_to_its_capacitor():
+    """F82 (a private board): the resistors of three of the four RC filters of an ADC went 5, 19 and 20 mm from their
+    capacitors, at the other end of the line (the designer: 1.9, 1.1 and 4.9). Now 2.8, 1.2 and 0.7."""
+    from kicad_placement.place import place
+    b = _f75_board(_r("R1", "S", "X", 28, 8, "1k"), _r("C2", "S", "GND", 28, 34, "1n"))
+    done, placed, no_room = place(b, {})
+    hs, why = done.by_ref(), {c.ref: c.reason for c in placed}
+    assert not no_room and hs["R1"].pads[0].polygon().distance(hs["C2"].pads[0].polygon()) < 1.2
+    assert why == {"C2": "next to the pin it serves, U1:4", "R1": "next to the capacitor it makes an RC with, C2:1"}
+
+
+def test_f82_its_capacitor_goes_first():
+    """The resistor, with its two nets on the board already, went before its capacitor, that then had to go where it
+    could. Now the capacitor goes when it is the turn of the resistor, and the resistor next: with the resistor waiting
+    for the turn of the capacitor, on a private board a decoupling capacitor lost its site."""
+    from kicad_placement.place import _order
+    from kicad_placement.verify import mark_homes
+    b = mark_homes(_f75_board(_r("R1", "S", "X", 28, 8, "1k"), _r("C2", "S", "GND", 28, 34, "1n"),
+                              _r("R5", "A", "OUT", 28, 12, "1k"), _r("R0", "A", "FAR", 28, 16, "1k")))
+    hs = b.by_ref()
+    order = lambda *refs, **asg: _order(b, {r: hs[r] for r in refs}, [hs["U1"], hs["U2"]], asg, {})
+    assert order("R1", "C2", "R5", "R0") == ["R5", "C2", "R1", "R0"]
+    assert order("R1", "R5", "R0") == ["R5", "R1", "R0"]                     # C2 is not placed in this run
+    assert order("R1", "C2", "R5", "R0", C2="R0:1") == ["R5", "R1", "R0", "C2"]     # F35: C2 waits for R0
+
+
+def test_f82_away_from_its_capacitor():
+    """With a rule that keeps it 17 mm away from its capacitor, it is placed all the same, by its other end."""
+    from kicad_placement.place import place
+    b = _f75_board(_r("R1", "S", "X", 20, 38, "1k"), _r("C2", "S", "GND", 11.5, 19.8, "1n"))
+    rules = {"constraints": [{"type": "zone", "refs": ["R1"], "rect": [28.5, 5, 39, 39]}]}
+    done, _, no_room = place(b, rules, movable={"R1"})
+    r1 = done.by_ref()["R1"]
+    assert not no_room and not [c for c in verify(done, rules).constraints if c["excess"] > 0]
+    assert r1.pads[1].polygon().distance(done.by_ref()["U2"].pads[1].polygon()) < 3
+
+
+@pytest.mark.parametrize("at, moves", [((13.0, 21.8), False), ((22.0, 30.0), True), ((11.5, 21.5), False)])
+def test_f82_conservative(at, moves):
+    from kicad_placement.place import place
+    b = _f75_board(_r("R1", "S", "FAR", *at, "1k"), _r("C2", "S", "GND", 12, 19.8, "1n"))
+    done, _, _ = place(b, {}, movable={"R1"}, conservative=True)
+    a, z = b.by_ref()["R1"], done.by_ref()["R1"]
+    assert ((a.x, a.y, a.angle) != (z.x, z.y, z.angle)) == moves
+
+
+def test_f82_conservative_counts_the_track_of_the_node():
+    """At the pin of the node, with the capacitor 12 mm away: next to the capacitor its own track would be shorter, but
+    not the node."""
+    from kicad_placement.place import place
+    b = _f75_board(_r("R1", "S", "FAR", 11.5, 21.0, "1k"), _r("C2", "S", "GND", 24, 19.8, "1n"))
+    done, _, _ = place(b, {}, movable={"R1"}, conservative=True)
+    a, z = b.by_ref()["R1"], done.by_ref()["R1"]
+    assert (a.x, a.y, a.angle) == (z.x, z.y, z.angle)
+
+
+@missing_ina
+def test_f82_prueba_ina():
+    """The three RC filters of PRUEBA_INA go to a connector, not to a pin. Placed with the whole board, one resistor
+    went 14 mm from its capacitor (the designer: 1.6)."""
+    from kicad_placement.place import place
+    b = read_board(INA)
+    rc = {"R27": "C16", "R32": "C17", "R36": "C18"}
+    homes = _f75_homes(b)
+    assert {r: homes[r] for r in homes if "filters" in homes[r][0]} == {r: [f"2 {c}:1 filters"] for r, c in rc.items()}
+    away = replace(b, footprints=[h.move_to(h.x + 200, h.y, h.angle) if h.ref in rc else h for h in b.footprints])
+    done, _, no_room = place(away, {}, movable=set(rc))
+    hs = done.by_ref()
+    mm = {r: hs[r].pads[1].polygon().distance(hs[c].pads[0].polygon()) for r, c in rc.items()}
+    assert not no_room and max(mm.values()) < 2.0, mm

@@ -1464,6 +1464,7 @@ def gate_warning(h: Footprint, nets) -> str | None:
 SERIES_OHMS = 120.0                    # Ω, at most: a resistor in series with a line that ends it at its driver
 DRIVES = ("output", "tri_state")       # pin types that say which end of a line drives it
 AT_PIN = 2.0                           # mm: a "near" to a pin that asks for this or less leaves the part at it (F80)
+FILTER_OHMS = 10.0                     # Ω: from here up, a resistor into a capacitor to ground is an RC (F82)
 NODE_OHMS = 1000.0                     # Ω: from here up, the resistors on a node leave it weak: noise gets in (F77)
 
 
@@ -1485,6 +1486,7 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
       the place left for it (F80). The types of the pins say which: with two bidirectional ends (or without types) there
       is no telling, and none is chosen;
     - "sets": the resistor that sets a pin from ground, alone on its net (F80, `_setter`);
+    - "filters": the resistor of an RC, at its capacitor, not at a pin (F82, `_filter_of`);
     - "joins": a capacitor between two pins of one IC (a bootstrap one, the filter of a differential input);
     - "serves": a capacitor to ground on the net of a single IC pin that reads it or hangs from it (the RC filter of an
       ADC input, a soft-start pin). Not with a connector, a transistor, a crystal, an inductor or a capacitor in series
@@ -1510,9 +1512,9 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
             ic, q = out[0]
             if q.pin_type in DRIVES and ic.size >= 3 and not is_connector(ic):
                 return ((p.number, ic.ref, q.number, "drives"),)
-        return ()
+        return _filter_of(h, nets)
     if h.ref[:1] == "R" and h.ref[1:2].isdigit() and len(h.pads) == 2:
-        return _reader(h, nets) or _setter(h, nets)
+        return _reader(h, nets) or _setter(h, nets) or _filter_of(h, nets)
     if len(h.pads) == 2 and is_protection(h):
         lines = [(p, _entry(p.net, nets)) for p in h.pads if not is_ground(p.net)]
         return tuple((p.number, at[0][0].ref, at[0][1].number, "protects") for p, at in lines if at) if len(lines) == 1 else ()
@@ -1547,6 +1549,7 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
 
 _PROTECTION = re.compile(r"ESD|TVS|(^|[^A-Z])(SM[ABCF]J\d|SMF\d|P[46]?KE\d|P4SMA|P6SMB|RCLAMP|USBLC|SRV0|TPD\d|PRTR|"
                          r"SP0\d|SM712|PGB\d|NUP\d)", re.I)
+_DIODE = re.compile(r"(D|LED|LD)\d")
 _BUTTON = re.compile(r"(SW|S|BTN|PB|KEY)\d", re.I)
 
 
@@ -1636,6 +1639,37 @@ def _setter(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
         if len(held) == len(pins) == 1 and pins[0][1].pin_type not in ("power_in", "power_out"):
             return ((p.number, pins[0][0].ref, pins[0][1].number, "sets"),)
     return ()
+
+
+def _filter_of(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
+    """F82: the capacitor to ground that resistor `h`, of FILTER_OHMS or more, makes an RC with: the filter of a line,
+    or the delay of a reset pin from a supply. `h` is the only resistor on that node, and no pin drives or feeds it.
+    With an inductor, a transistor, a crystal, a fuse or a capacitor in series on the node, it may be theirs. Not one
+    from ground: in parallel with the capacitor (the 1 MΩ of a shield), anywhere does. Nor an LED's: it would be at the
+    capacitor of a supply not known as one. With several capacitors, the smallest."""
+    if (ohms(h.value) or 0.0) < FILTER_OHMS or any(is_ground(p.net) for p in h.pads):
+        return ()
+    found = []
+    for p, other in (h.pads, h.pads[::-1]):
+        far = [x for x, _ in nets.get(other.net, []) if x.ref != h.ref]
+        if not p.net or _is_power_net(p.net, nets) or fb_pin(p.net, nets) is not None or \
+                (far and all(_DIODE.match(x.ref) for x in far)):
+            continue
+        caps, alone = [], True
+        for x, q in nets.get(p.net, []):
+            if x.ref == h.ref:
+                continue
+            if _is_capacitor(x):
+                if any(is_ground(y.net) for y in x.pads):
+                    caps.append((farads(x.value), x.ref, q.number))
+                elif _joined(x, nets) is None:
+                    alone = False
+            elif x.ref[:1] in ("R", "L", "Q", "X", "Y", "F") or q.pin_type in DRIVES + OPEN_OUTPUTS:
+                alone = False
+        if caps and alone:
+            _, ref, number = min(caps)
+            found.append((p.number, ref, number, "filters"))
+    return tuple(found)
 
 
 def _joined(h: Footprint, nets) -> Footprint | None:
