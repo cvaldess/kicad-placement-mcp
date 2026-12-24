@@ -1,9 +1,9 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F80 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F81 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
-in [tests/test_sheets.py](tests/test_sheets.py)) or
+in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
 in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
 cases come from private boards and are described without them, except F37–F40 and M5–M8, found placing the
@@ -879,14 +879,15 @@ BY1515 in one commit, undone by one Ctrl+Z).
 
 ## Performance
 
-Measured with cProfile before each change, and results checked identical afterwards.
+Measured with cProfile before each change, and results checked identical afterwards. For F81, by looking at the stack
+a hundred times a second instead: cProfile charges small functions called millions of times far more than they take.
 
 - Geometry cache: each pad's polygon and each footprint's box are computed once (moving a part creates new objects, so
   the cache never goes stale).
 - `Raster`: the copper of the whole side (inflated by clearance + half a track, round corners like the DRC) painted
   once on a label grid (free, net N, several nets). Lifting or placing a part repaints only its area; each routing
   window is a slice of it.
-- Wavefront limited to its box; the fast filter uses `argpartition` and integer keys on a global grid.
+- Wavefront limited to its box; the candidates of the fast filter are on a global grid, with integer keys.
 - The wavefront's cells are the bits of one integer, and a step is a few shifts and an "or" of the whole window (F62): 5
   times faster than with numpy arrays; in 1500 random windows it only differs where the other one gave up too soon
   (F62). With the exits of each part kept from one site to the next, and the keepouts looked at only where their boxes
@@ -909,6 +910,25 @@ Measured with cProfile before each change, and results checked identical afterwa
   and its "cross" (the box without corners), with vias and straight tracks as segments; shapely only between the two
   bounds and for arcs. A pad turned off the 90° steps is measured in its own axes: along the board's, its box was twice
   its size and it had no cross, and on PRUEBA_INA turned 45° shapely measured 1.1 million pairs instead of 74,000.
+- What does not change the result is not computed (F81):
+  - Sites: the quick filter was run in full on every site where a part might go (thousands, for each part and turn), and
+    only the cheapest few dozen were used. Now the fast checks and the quick cost come first (`_first_filter`), and the
+    slow ones (bodies that do not fill their box, barriers, keepouts, foreign copper, tracks crossed) are made on the
+    cheapest 1024, then on 4 times as many, until there are enough (`_cheapest`). What is left to add to a cost is never
+    negative, so a site is taken only when no other can come out cheaper: the order is the same, ties too. First of all
+    go out the sites where the part is not even in the box of the board (on a large one, three of every four).
+  - Boxes against the outline and the keepouts: with the shape cut in squares (`Tiles`), a few sums tell that most boxes
+    are wholly inside or outside; shapely measures the rest.
+  - Wavefront: every 12 steps it drops the rows it cannot reach by then, and those from where it cannot get to the end
+    with the steps left; `path`, the columns too.
+  - Kept from one time to the next: in each part, the cells its copper takes, its pads on each side of a barrier and
+    those a rule names (moving a part creates new objects); for a board, the cells inside its outline; for the tracks
+    laid together, the walls round each one, and what their boxes say is far apart is not measured.
+
+  Placed from scratch, seven boards take 27 to 50% less time, and in `conservative` five of them 42 to 74% less; the
+  largest (279 parts), 28 and 26%: there, most of what is left is the group search itself. Measuring and turning, 15% less
+  on 64 boards. Positions, rotations, reports and metrics come out identical, bit by bit, on those nine boards, on the 64
+  and on 40 made at random. Each shortcut is checked against the whole computation in `tests/test_shortcuts.py`.
 
 BY1515: full placement ~30 s, orientation ~7 s. A board with 145 passives: ~3 min for a full placement. (0.1.0a1, CLI
 times including reading the board.)
@@ -1066,3 +1086,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F78 | on a crowded private board placed from scratch, two resistors stayed at 2.24 and 2.88 mm from pins where a rule asks for 2.0 at most: each way that met both rules left one more track going round something, and the group search took none of those | a way that meets a rule may leave one more detour, but not a track without a route nor a capacitor blocked. If none serves, the search is made again with the capacitors of the pins between those of the rules in the group too, and with loose parts from farther away |
 | F79 | the ESD diodes of two USB connectors of a private board, without the rules that tied them, went 54 to 76 mm from them, and one of an SMA input 50 mm (the designer: 0.9 to 3.7): for track length any point of the line is the same, and `measure` said nothing | a protection diode, known by its name, pulls to the connector its line comes in by (or to the fuse behind it, or to the button), and `measure` tells the ones farther than 10 mm |
 | F80 | the resistor that sets the current limit of a pin went 10 mm from it (the designer: 2.5), as its other pad finds ground anywhere; two 0 Ω in series with the outputs of a PHY went 11.6 and 17.5 mm from them (4.7 and 2.8); and values with the name of a library ("R0402_10K_1%") were read as 0.04 Ω | a resistor to ground alone on the net of an IC pin goes at that pin; the series ones go to their driver from 0 Ω up; those values are read. A part that a "near" of 2 mm or less already puts at a pin is not pulled any harder |
+| F81 | placing the largest private board (279 parts) from scratch took over 20 minutes. More than a quarter of it (up to half, on smaller boards) went into checking in full every site where a part might go, to use the cheapest few, and into computing again what had not changed | only the cheapest sites are checked in full, and what does not change is kept (see [Performance](#performance)); the result is the same, bit by bit |

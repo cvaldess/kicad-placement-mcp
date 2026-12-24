@@ -66,7 +66,8 @@ class Barrier:
         self._region: dict[str, BaseGeometry | None] = {}
         self._foreign: dict[str, BaseGeometry | None] = {}
         self._centers: dict[tuple[bool, str], BaseGeometry | None] = {}
-        self._pads: dict[tuple[bool, str], tuple[tuple, BaseGeometry | None]] = {}
+        self._pads: dict[tuple[bool, str], dict[tuple, BaseGeometry | None]] = {}
+        self._name = object()                          # its own, in what the parts keep (`_pads_of`)
 
     # -- which side each thing is on
     def net_inside(self, net: str) -> bool:
@@ -106,16 +107,23 @@ class Barrier:
     def pads(self, footprints: list[Footprint], inside: bool, side: str) -> BaseGeometry | None:
         """Copper pads of the `inside` side on that board side, grown by `min` (+ `margin` with reserve and no planes;
         recomputed only when they change)."""
-        layer = f"{side}.Cu"
-        sel = [(h, p) for h in footprints for p in h.pads if p.copper and _on_layer(p, layer) and self.pad_inside(h, p) == inside]
-        key = tuple(sorted((h.ref, p.number, round(p.x, 4), round(p.y, 4)) for h, p in sel))
-        done = self._pads.get((inside, side))
-        if done is None or done[0] != key:
+        sel = [s for h in footprints for s in self._pads_of(h, inside, side)]
+        key = tuple(sorted(k for k, _ in sel))
+        kept = self._pads.setdefault((inside, side), {})
+        if key not in kept:
             d = self.min + (self.margin if self.reserve and self.no_planes(side) else 0.0)
-            g = unary_union([p.polygon() for _, p in sel]).buffer(d) if sel else None
-            done = (key, g)
-            self._pads[(inside, side)] = done
-        return done[1]
+            if len(kept) >= 64:                        # (the last ones: a search goes back and forth between them)
+                del kept[next(iter(kept))]
+            kept[key] = unary_union([p.polygon() for _, p in sel]).buffer(d) if sel else None
+        return kept[key]
+
+    def _pads_of(self, h: Footprint, inside: bool, side: str) -> list[tuple[tuple, Pad]]:
+        """Those of `h`, each with a name for what it is and where. Kept in the part, like its shapes (F81)."""
+        key = self._name, inside, side
+        if key not in h._boxes:
+            h._boxes[key] = [((h.ref, p.number, round(p.x, 4), round(p.y, 4)), p) for p in h.pads
+                             if p.copper and _on_layer(p, f"{side}.Cu") and self.pad_inside(h, p) == inside]
+        return h._boxes[key]
 
     def forbidden(self, h: Footprint, others: list[Footprint]) -> BaseGeometry | None:
         """Where the pads of `h` may not fall, with `others` in place."""

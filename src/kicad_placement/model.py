@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import numpy as np
 from shapely.geometry import Polygon, box
@@ -345,11 +346,13 @@ def to_absolute(x0: float, y0: float, ang: float, lx: float, ly: float) -> tuple
     return x0 + lx * c + ly * s, y0 - lx * s + ly * c
 
 
+@lru_cache(maxsize=1 << 16)          # (F81: asked over a million times on a large board)
 def is_power(net: str) -> bool:
     n = net.rsplit("/", 1)[-1].upper()
     return any(n.startswith(p) or n == p for p in POWER_PATTERNS) and not is_ground(net)
 
 
+@lru_cache(maxsize=1 << 16)
 def is_ground(net: str) -> bool:
     n = net.rsplit("/", 1)[-1].upper()
     return n in {"GND", "GNDA", "GNDD", "AGND", "DGND", "PGND", "VSS", "0V"} or n.startswith("GND_")

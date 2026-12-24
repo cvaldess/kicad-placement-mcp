@@ -784,6 +784,7 @@ class _Group:
         if far:
             self.zone = shapely.union(self.zone, at[0].buffer(TRACKS_AROUND))
         self.far = [k for k, g in zip(far, at) if self.zone.intersects(g)]
+        self.seen: dict[tuple, bool] = {}                      # which points are in the zone (`within`)
         self.fits, self.nowhere = False, set()                 # F67: whether any way was found, and the parts without a site
         nets = board.nets()
         self.nets = {p.net for h in self.was.values() for p in h.pads if p.net}
@@ -834,7 +835,11 @@ class _Group:
 
     def within(self, q) -> bool:
         """Whether a short track is one that the group may leave without a way (F62)."""
-        return any(h.ref in self.was or self.zone.contains(shapely.Point(p.x, p.y)) for h, p in (q.a, q.b))
+        def there(p) -> bool:
+            if (p.x, p.y) not in self.seen:
+                self.seen[p.x, p.y] = self.zone.contains(shapely.Point(p.x, p.y))
+            return self.seen[p.x, p.y]
+        return any(h.ref in self.was or there(p) for h, p in (q.a, q.b))
 
     def left_out(self, fps: list[Footprint], grid: float = GRID, vias: bool = True) -> int:
         """F62: how many of the short tracks around the group do not fit on F.Cu with the others (`joint`); and

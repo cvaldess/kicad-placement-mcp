@@ -1,6 +1,6 @@
 # kicad-placement-mcp — instructions for Claude
 
-Read [DESIGN.md](DESIGN.md) first: decisions, what real boards taught the tool, and the field failures F1–F80.
+Read [DESIGN.md](DESIGN.md) first: decisions, what real boards taught the tool, and the field failures F1–F81.
 
 ## Project rules
 
@@ -14,7 +14,9 @@ Read [DESIGN.md](DESIGN.md) first: decisions, what real boards taught the tool, 
   may carry review mistakes.
 - Tolerances that come from the designer's notes or a datasheet are not relaxed: improve the tool until it meets them.
 - Ground vias are not a placement matter: the ground pour collects the ground pads and stitching vias go at the end.
-- Before optimising, measure with `cProfile`. Afterwards, check that metrics and rotations come out identical.
+- Before optimising, measure with `cProfile`, or by sampling the stack (cProfile inflates small functions called many
+  times). Afterwards, check that positions, rotations and metrics come out identical; each shortcut is checked against
+  the whole computation in `tests/test_shortcuts.py`.
 - A wrong placement reported by a user is a failure to reproduce with a test, not something to fix by hand on their
   board.
 

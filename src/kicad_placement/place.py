@@ -24,11 +24,13 @@ if a pad next to it has no way out (F69). For use on hand placements.
 from __future__ import annotations
 
 import fnmatch
+import heapq
+import itertools
 import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from typing import NamedTuple
+from typing import Iterator, NamedTuple
 
 import numpy as np
 import shapely
@@ -39,7 +41,7 @@ from .barriers import Barrier, barriers_of, free_centers, intrusion
 from .model import AREA_MIN_MM2, Footprint, Pad, Board, frame, is_ground
 from .copper import AREA_MIN, BoardCopper
 from .orient import WEIGHT, _evaluate, _targets, _tip, _window, orient, rotations
-from .local_routing import Raster
+from .local_routing import Raster, Tiles
 from .pairs import (beside as beside_each_other, find as find_pairs, flipped, join, joined, joined_rules, like,
                     separated, sites as pair_sites, split, tied_by_rules, unjoined)
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
@@ -117,6 +119,7 @@ BACK_MAX = 12              # parts taken back at once to where they were, for on
 LIFTS = 2                  # times a part is lifted for others at most (F74)
 WORSE = 3.0                # cost a part lifted for another gains, for it to make room for itself in turn (F74)
 NEAR_STEP = 0.025          # mm: F54, the grid a broken "near" is looked for again on, round the site chosen
+FIRST_CHECKED = 1024       # sites checked at once, the cheapest first, until there are enough (then 4 times as many)
 NEAR_REACH = 0.25          # mm: how far from it
 
 
@@ -1776,7 +1779,9 @@ class _Obstacles:
         self.footprints: list[Footprint] = []
         self.not_box: list[bool] = []                    # its box is not its shape (`_fills_box`)
         self.exits: list[tuple[str, object, str]] = []   # (net, stretch, IC) in front of each IC pin
+        self.net_ties = False                            # is there any? (F76)
         self._tree = self._not_box = None
+        self._on: dict[str, np.ndarray] = {}
         for h in placed:
             self.include(h, is_exempt=h.ref in exempt)
 
@@ -1784,13 +1789,14 @@ class _Obstacles:
         """Copy with `extra` added (without recomputing what is already there)."""
         o = _Obstacles([], set())
         o.bodies, o.sides, o.refs, o.footprints = list(self.bodies), list(self.sides), list(self.refs), list(self.footprints)
-        o.not_box, o.exits = list(self.not_box), list(self.exits)
+        o.not_box, o.exits, o.net_ties = list(self.not_box), list(self.exits), self.net_ties
         for h in extra:
             o.include(h)
         return o
 
     def include(self, h: Footprint, is_exempt: bool = False):
         if _counts(h) and not is_exempt:
+            self.net_ties |= h.net_tie
             for side, g in h.occupancy():          # THT: on the other side, only its pads
                 self.bodies.append(g)
                 self.sides.append({side})
@@ -1803,13 +1809,20 @@ class _Obstacles:
                                      if p.net and p.copper and abs(p.width - p.height) > 1e-6]
             self.exits += h._boxes["exits"]
         self._tree = self._not_box = None
+        self._on = {}
 
     @property
     def arrays(self):
         if self._tree is None:
-            b = np.array([c.bounds for c in self.bodies]) if self.bodies else np.zeros((0, 4))
+            b = shapely.bounds(np.array(self.bodies, dtype=object)).reshape(-1, 4)
             self._tree = (b, STRtree([g for _, g, _ in self.exits]) if self.exits else None)
         return self._tree
+
+    def on_side(self, side: str) -> np.ndarray:
+        """The bodies on that side of the board, by index."""
+        if side not in self._on:
+            self._on[side] = np.array([i for i, c in enumerate(self.sides) if side in c], dtype=int)
+        return self._on[side]
 
     @property
     def not_boxes(self) -> np.ndarray:
@@ -1981,25 +1994,17 @@ def _best_site(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
     for rel in ({g: h.move_to(0.0, 0.0, g) for g in r} for r in rels):
         rows = []
         for g, hr in rel.items():
-            rows.append(_filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board, restr, reserve, fan))
+            rows.append(_first_filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board, restr, reserve, fan))
         every = [f for f in rows if f is not None]
         if not every:
             continue
-        xs = np.concatenate([f[0] for f in every])
-        ys = np.concatenate([f[1] for f in every])
-        gs = np.concatenate([f[2] for f in every])
-        cs = np.concatenate([f[3] for f in every])
-        ip = np.concatenate([f[4] for f in every])
-        if len(cs) == 0:
-            continue
+        xs, ys, gs, cs, ip = (np.concatenate([f[k] for f in every]) for k in range(5))
         top = TOP_K * 3 if unblocked else TOP_K
-        n = min(len(cs), top * 3)
         # stable sort, on the cost rounded to 1e-9: an exact tie goes to the candidate generated first. With
         # argpartition and quicksort, ties fell in an order that depends on the CPU (numpy sorts with AVX-512 where
         # there is one): on PRUEBA_INA the same placement scored 41.0, 41.5 or 41.8 depending on the machine
-        best = np.argsort(np.round(cs, 9), kind="stable")[:n]
         seen, finalists = set(), []
-        for i in best:                                  # drop near-duplicates
+        for i in itertools.islice(_cheapest(cs, every), top * 3):       # drop near-duplicates
             k = (round(xs[i] / 0.5), round(ys[i] / 0.5), int(gs[i]))
             if k not in seen:
                 seen.add(k)
@@ -2033,6 +2038,28 @@ def _best_site(board: Board, nets: dict, h: Footprint, obst: _Obstacles, interio
         return _best_site(board, nets, h, obst, interior, assigned, served, [r for r in restr if r[0] != "tee"],
                           raster, reserve, unblocked, claimed)
     return None
+
+
+def _cheapest(cost: np.ndarray, rows: list) -> Iterator[int]:
+    """The candidates of `rows` (of `_first_filter`), by index in them one after the other, that pass every check, the
+    cheapest first. `cost`: their quick cost, completed here for those looked at. What is left to add is never negative:
+    one is sure to come next when it costs less, all included, than what the rest have already."""
+    rough = np.round(cost, 9)
+    order, start = np.argsort(rough, kind="stable"), np.cumsum([0] + [len(f[0]) for f in rows])
+    n, size, ready = 0, FIRST_CHECKED, []
+    while n < len(order) or ready:
+        least = rough[order[n]] if n < len(order) else math.inf
+        while ready and ready[0][0] < least:
+            yield heapq.heappop(ready)[1]
+        some = order[n:n + size]
+        of = np.searchsorted(start, some, side="right") - 1
+        for k in np.unique(of):
+            i = some[of == k]
+            cost[i] += rows[k][-1](i - start[k])
+        some = some[np.isfinite(cost[some])]
+        for c, i in zip(np.round(cost[some], 9).tolist(), some.tolist()):
+            heapq.heappush(ready, (c, i))
+        n, size = n + size, size * 4
 
 
 def _aims(board: Board, nets: dict, h: Footprint, assigned: dict, served: set,
@@ -2268,8 +2295,20 @@ def at_its_pad(a: Footprint, b: Footprint, restr) -> bool:
                                             and r[2].split(":")[0] == b.ref for r in restr)
 
 
-def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, restr=(), reserve=False, fan=()):
-    """Candidates `cand` of `h` turned `g` (`hr`, at the origin) that pass the quick checks, with their quick cost. A
+def _filter(*args, **kw):
+    """The candidates that pass every quick check, as those of `_first_filter`."""
+    if (f := _first_filter(*args, **kw)) is None:
+        return None
+    X, Y, G, cost, ip, rest = f
+    cost = cost + rest(np.arange(len(X)))
+    ok = np.isfinite(cost)
+    return tuple(v[ok] for v in (X, Y, G, cost, ip)) if ok.any() else None
+
+
+def _first_filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, restr=(), reserve=False, fan=()):
+    """Candidates `cand` of `h` turned `g` (`hr`, at the origin) that pass the quickest checks → (x, y, turn, quick cost,
+    which of `pins`; and the rest: a function from some of them, by index, to what is left to add to their cost, inf if
+    they do not pass the other checks). That is what takes longest, and only the cheapest are wanted (F81). A
     part turned off the 90° steps fills about half of its box: against the edge, a barrier or a keepout area it is
     measured with its box along its own axes (`_own_box`), and against an "outside" zone with its convex hull, or it
     would lose the sites next to a rounded corner or a diagonal side (an antenna keepout, a chamfer). Upright, its box
@@ -2284,48 +2323,52 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
     if power_net and pins and not reserve:   # a decoupling capacitor, within the radius of its pin (otherwise it is not one: C55 of a private board)
         d = np.min(np.stack([np.hypot(X - tx, Y - ty) for _, (tx, ty) in pins], axis=1), axis=1)
         ok &= d <= DECOUPLING_RADIUS - 1.0
+    inside = raster is not None and raster.edge is not None and board is not None and board.outline is not None \
+        and hr.courtyard is not None
+    if inside and not tilted:                # its courtyard goes inside the board: first, out with what is not even in its
+        qx0, qy0, qx1, qy1 = hr.courtyard.bounds                              # box (F81: three of every four sites)
+        zx0, zy0, zx1, zy1 = board.outline.bounds
+        ok &= (X + qx0 >= zx0) & (Y + qy0 >= zy0) & (X + qx1 <= zx1) & (Y + qy1 <= zy1)
     b, _ = obst.arrays
-    tied = {o.ref: o for o in obst.footprints if at_its_pad(hr, o, restr)}
+    tied = {o.ref: o for o in obst.footprints if at_its_pad(hr, o, restr)} if hr.net_tie or obst.net_ties else {}
     for o in tied.values():              # F76: only by their copper
         for mine, theirs in tie_shapes(hr, o):
             ok &= ~_overlap_sat(_piece(mine), _piece(theirs), X, Y)
+    bodies = []                          # what is left for the end: (shape on a side, which obstacles, their boxes)
     for side, geom in hr.occupancy():    # its body; a through-hole part, on the other side only its pads (F2), as the
-        use = [i for i, c in enumerate(obst.sides)      # exact check: with its body, a header threw out the sites over
-               if side in c and obst.refs[i] not in tied]              # parts on the other side
-        if not use or not ok.any():
+        use = obst.on_side(side)                        # exact check: with its body, a header threw out the sites over
+        if tied:                                                       # parts on the other side
+            use = np.array([i for i in use if obst.refs[i] not in tied], dtype=int)
+        if not len(use) or not ok.any():
             continue
         ob = b[use]
         gx0, gy0, gx1, gy1 = geom.bounds
         ax0, ay0, ax1, ay1 = X + gx0, Y + gy0, X + gx1, Y + gy1
-        near = np.flatnonzero((ob[:, 0] < ax1.max()) & (ob[:, 2] > ax0.min()) & (ob[:, 1] < ay1.max()) & (ob[:, 3] > ay0.min()))
-        use, ob = [use[j] for j in near], ob[near]           # those some candidate can touch
+        i = np.flatnonzero(ok)
+        near = np.flatnonzero((ob[:, 0] < ax1[i].max()) & (ob[:, 2] > ax0[i].min())
+                              & (ob[:, 1] < ay1[i].max()) & (ob[:, 3] > ay0[i].min()))
+        use, ob = use[near], ob[near]                        # those some candidate can touch
         real = np.ones(len(use), dtype=bool) if tilted or not _fills_box(geom, hr._boxes) else obst.not_boxes[use]
-
-        def hits(i, o):          # candidates `i` × obstacles `o`: their boxes overlap by TOUCH_MM or more (courtyards
-            e = TOUCH_MM         # that just touch overlapped by 1e-14 mm in floating point, and were thrown out)
-            return ((ax0[i, None] < o[None, :, 2] - e) & (ax1[i, None] > o[None, :, 0] + e) &
-                    (ay0[i, None] < o[None, :, 3] - e) & (ay1[i, None] > o[None, :, 1] + e))
         if not real.all():                                   # the box is the shape: the box is enough
-            ok &= ~hits(slice(None), ob[~real]).any(axis=1)
+            i = np.flatnonzero(ok)
+            ok[i] = ~_boxes_hit(geom.bounds, X[i], Y[i], ob[~real]).any(axis=1)
         if real.any():                                       # the rest by their shapes, where the boxes left a site
-            i, cols = np.flatnonzero(ok), np.flatnonzero(real)
-            out = _real_hits(hits(i, ob[cols]), hr, X[i], Y[i], obst, [use[j] for j in cols], np.ones(len(i), bool),
-                             geom)
-            ok[i[out]] = False
+            bodies.append((geom, use[real], ob[real]))
     if raster is not None and raster.edge is not None and ok.any():        # edge (F9): pads with the raster...
         copper = _copper(hr)
+        i = np.flatnonzero(ok)
         if tilted:
-            ok &= raster.inside_points(X, Y, _samples(copper, g))
+            ok[i] = raster.inside_points(X[i], Y[i], _samples(copper, g))
         else:
             cx0, cy0, cx1, cy1 = copper.bounds
-            ok &= raster.inside(X + cx0, Y + cy0, X + cx1, Y + cy1)
-        if board is not None and board.outline is not None and hr.courtyard is not None and ok.any():
-            qx0, qy0, qx1, qy1 = hr.courtyard.bounds                      # ...and the courtyard inside the board
-            shapely.prepare(board.outline)
+            ok[i] = raster.inside(X[i] + cx0, Y[i] + cy0, X[i] + cx1, Y[i] + cy1)
+        if inside and ok.any():                                           # ...and the courtyard inside the board
             i = np.flatnonzero(ok)
-            shapes = _at(hr.courtyard, g, X[i], Y[i]) if tilted else \
-                shapely.box(X[i] + qx0, Y[i] + qy0, X[i] + qx1, Y[i] + qy1)
-            ok[i] = shapely.contains(board.outline, shapes)
+            if tilted:
+                shapely.prepare(board.outline)
+                ok[i] = shapely.contains(board.outline, _at(hr.courtyard, g, X[i], Y[i]))
+            else:
+                ok[i] = raster.tiles(board.outline).contains(X[i] + qx0, Y[i] + qy0, X[i] + qx1, Y[i] + qy1)
     for r in restr:                                          # zone = obligation; outside = prohibition
         if r[0] == "zone":
             zx0, zy0, zx1, zy1 = r[1]
@@ -2341,37 +2384,18 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
                 for p in getattr(zone, "geoms", [zone]):
                     hit |= _overlap_sat(mine, _piece(p), X[i], Y[i])
                 ok[i] = ~hit
-        elif r[0] == "forbidden" and ok.any():               # barrier: box of the pads (exact at the end)
-            copper = copper if copper is not None else _copper(hr)
-            px0, py0, px1, py1 = copper.bounds
-            i = np.flatnonzero(ok)
-            shapes = _at(copper, g, X[i], Y[i]) if tilted else \
-                shapely.box(X[i] + px0, Y[i] + py0, X[i] + px1, Y[i] + py1)
-            shapely.prepare(r[1])
-            ok[i] = ~shapely.intersects(r[1], shapes)
-        elif r[0] == "centers" and ok.any():                 # barrier with planes: pad centres (F23, exact)
-            i = np.flatnonzero(ok)
-            ok[i] = free_centers(r[1], hr, X[i], Y[i])
-        elif r[0] == "keepout" and ok.any():                 # KiCad keepout area: box of what cannot go in
-            for _, geo in r[1].parts(hr):
-                i = np.flatnonzero(ok)
-                if not len(i):
-                    break
-                gx0, gy0, gx1, gy1 = geo.bounds
-                shapes = _at(geo, g, X[i], Y[i]) if tilted else \
-                    shapely.box(X[i] + gx0, Y[i] + gy0, X[i] + gx1, Y[i] + gy1)
-                shapely.prepare(r[1].polygon)
-                cut = shapely.intersects(r[1].polygon, shapes)
-                ok[i[cut]] = shapely.area(shapely.intersection(r[1].polygon, shapes[cut])) <= AREA_MIN_MM2
-        elif r[0] == "via" and ok.any():                     # vias and tracks: the pads against foreign copper
-            i = np.flatnonzero(ok)
-            ok[i] = r[1].free_at(hr, h.ref, X[i], Y[i])
-        elif r[0] == "tee" and ok.any():                     # M7: an RF choke, the cold pad away from its line
-            i = np.flatnonzero(ok)
-            ok[i] = tee_margin(hr, r[2], r[1], X[i], Y[i]) >= 0.0
     if not ok.any():
         return None
     X, Y = X[ok], Y[ok]
+
+    def rest(i: np.ndarray) -> np.ndarray:
+        more = np.where(_second_filter(h, hr, g, X[i], Y[i], obst, bodies, raster, restr), 0.0, np.inf)
+        k = np.flatnonzero(more == 0.0)
+        if fan and len(k):                                   # F44: tracks crossed leaving the side of an IC
+            x, y = X[i[k]], Y[i[k]]
+            more[k] = CROSS_PENALTY * _crossings(fan, {p.number: (x + p.x, y + p.y) for p in hr.pads},
+                                                 ip[i[k]] if pins else None, [n for n, _ in pins])
+        return more
     cost = np.zeros(len(X))
     for r in restr:                                          # near = cost (with boxes: approximate)
         if r[0] != "near" or board is None:
@@ -2405,10 +2429,63 @@ def _filter(h, hr, g, cand, obst, raster, pins, dests, power_net, board=None, re
         if lst:
             d = np.min(np.stack([np.hypot(px - tx, py - ty) for _, (tx, ty) in lst], axis=1), axis=1)
             cost += lst[0][0] * d
-    if fan:                                                  # F44: tracks crossed leaving the side of an IC
-        cost += CROSS_PENALTY * _crossings(fan, {p.number: (X + p.x, Y + p.y) for p in hr.pads},
-                                           ip if pins else None, [k for k, _ in pins])
-    return X, Y, np.full(len(X), g, dtype=float), cost, ip
+    return X, Y, np.full(len(X), g, dtype=float), cost, ip, rest
+
+
+def _boxes_hit(b, X, Y, o) -> np.ndarray:
+    """Candidates × obstacles `o`: box `b` at each (X, Y) overlaps theirs by TOUCH_MM or more (courtyards that just touch
+    overlapped by 1e-14 mm in floating point, and were thrown out)."""
+    e, (x0, y0, x1, y1) = TOUCH_MM, b
+    x, at_x = np.unique(X, return_inverse=True)              # (F81: they are on a grid: each column and row, once)
+    y, at_y = np.unique(Y, return_inverse=True)
+    in_x = (x[:, None] + x0 < o[None, :, 2] - e) & (x[:, None] + x1 > o[None, :, 0] + e)
+    in_y = (y[:, None] + y0 < o[None, :, 3] - e) & (y[:, None] + y1 > o[None, :, 1] + e)
+    return in_x[at_x] & in_y[at_y]
+
+
+def _second_filter(h, hr, g, X, Y, obst, bodies, raster, restr) -> np.ndarray:
+    """Which of the sites (X, Y) of `h`, turned `g` (`hr`), pass the checks that `_first_filter` leaves for the end: the
+    `bodies` of what does not fill its box (its body on a side, which obstacles, their boxes), barriers, keepout areas,
+    the copper there and the T of an RF choke."""
+    ok, tilted, copper = np.ones(len(X), dtype=bool), bool(frame(g)), None
+    for geom, use, boxes in bodies:
+        i = np.flatnonzero(ok)
+        if len(i):
+            hit = _boxes_hit(geom.bounds, X[i], Y[i], boxes)
+            ok[i[_real_hits(hit, hr, X[i], Y[i], obst, use, np.ones(len(i), bool), geom)]] = False
+    for r in restr:
+        if r[0] == "forbidden" and ok.any():               # barrier: box of the pads (exact at the end)
+            copper = copper if copper is not None else _copper(hr)
+            px0, py0, px1, py1 = copper.bounds
+            i = np.flatnonzero(ok)
+            shapes = _at(copper, g, X[i], Y[i]) if tilted else \
+                shapely.box(X[i] + px0, Y[i] + py0, X[i] + px1, Y[i] + py1)
+            shapely.prepare(r[1])
+            ok[i] = ~shapely.intersects(r[1], shapes)
+        elif r[0] == "centers" and ok.any():                 # barrier with planes: pad centres (F23, exact)
+            i = np.flatnonzero(ok)
+            ok[i] = free_centers(r[1], hr, X[i], Y[i])
+        elif r[0] == "keepout" and ok.any():                 # KiCad keepout area: box of what cannot go in
+            for _, geo in r[1].parts(hr):
+                i = np.flatnonzero(ok)
+                if not len(i):
+                    break
+                if not tilted:
+                    gx0, gy0, gx1, gy1 = geo.bounds
+                    tiles = raster.tiles(r[1].polygon) if raster is not None else Tiles(r[1].polygon)
+                    ok[i] = ~tiles.enters(X[i] + gx0, Y[i] + gy0, X[i] + gx1, Y[i] + gy1, AREA_MIN_MM2)
+                    continue
+                shapes = _at(geo, g, X[i], Y[i])
+                shapely.prepare(r[1].polygon)
+                cut = shapely.intersects(r[1].polygon, shapes)
+                ok[i[cut]] = shapely.area(shapely.intersection(r[1].polygon, shapes[cut])) <= AREA_MIN_MM2
+        elif r[0] == "via" and ok.any():                     # vias and tracks: the pads against foreign copper
+            i = np.flatnonzero(ok)
+            ok[i] = r[1].free_at(hr, h.ref, X[i], Y[i])
+        elif r[0] == "tee" and ok.any():                     # M7: an RF choke, the cold pad away from its line
+            i = np.flatnonzero(ok)
+            ok[i] = tee_margin(hr, r[2], r[1], X[i], Y[i]) >= 0.0
+    return ok
 
 
 def _real_hits(hit: np.ndarray, hr: Footprint, X, Y, obst: _Obstacles, use: list[int], ok, body=None) -> np.ndarray:

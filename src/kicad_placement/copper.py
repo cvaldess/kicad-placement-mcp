@@ -228,7 +228,6 @@ class BoardCopper:
             b = shapely.bounds(self._geom_arr)
             s = self._half + self._clr
             self._boxes = np.column_stack([b[:, 0] - s, b[:, 1] - s, b[:, 2] + s, b[:, 3] + s])
-            self._box_tree = shapely.STRtree(shapely.box(*self._boxes.T))
         # vias and straight track pieces as segments (the via, of length 0) to bound without shapely: the copper lies
         # between the segment grown by r_int and by r_ext (for the track, its half width; for the via, its circles)
         rec = [t.mid is None for t in tracks]
@@ -241,6 +240,7 @@ class BoardCopper:
         self._counted: dict[str, np.ndarray] = {}
         self._layers: dict[tuple, np.ndarray] = {}
         self._copper: dict[int, object] = {}
+        self._trees: dict[frozenset, tuple] = {}
 
     def __bool__(self) -> bool:
         return bool(self.geom)
@@ -273,7 +273,11 @@ class BoardCopper:
             return out
         ux0, uy0 = min(b[0] - h for _, b, h in pads), min(b[1] - h for _, b, h in pads)
         ux1, uy1 = max(b[2] + h for _, b, h in pads), max(b[3] + h for _, b, h in pads)
-        i, j = self._box_tree.query(shapely.box(X + ux0, Y + uy0, X + ux1, Y + uy1))
+        tree, there = self._tree_for([p for p, _, _ in pads])
+        if tree is None:
+            return out
+        i, j = tree.query(shapely.box(X + ux0, Y + uy0, X + ux1, Y + uy1))
+        j = there[j]
         k = self._counted_for(ref)[j]
         i, j = i[k], j[k]
         xi, yi, c = X[i], Y[i], self._boxes[j]
@@ -283,45 +287,60 @@ class BoardCopper:
             if p.net:
                 k &= self._is_via[j] | (self._net[j] != p.net)             # a track of its net never clashes
             if k.any():
-                out[i[k][self._collide(p, j[k], xi[k], yi[k])]] = False
+                out[i[k][self._collide(p, j[k], xi[k], yi[k], i[k])]] = False
         return out
 
-    def _collide(self, p: Pad, j: np.ndarray, xi: np.ndarray, yi: np.ndarray) -> np.ndarray:
+    def _tree_for(self, pads: list[Pad]) -> tuple:
+        """The boxes of what those `pads` may touch, with what is on their layers: (tree, None if there is nothing; which
+        obstacle each one is). Most of a routed board is on other layers (F81)."""
+        key = frozenset(p.layers for p in pads)
+        if key not in self._trees:
+            there = np.flatnonzero(np.any([self._on_layers(p) for p in pads], axis=0))
+            self._trees[key] = shapely.STRtree(shapely.box(*self._boxes[there].T)) if len(there) else None, there
+        return self._trees[key]
+
+    def _collide(self, p: Pad, j: np.ndarray, xi: np.ndarray, yi: np.ndarray, site: np.ndarray) -> np.ndarray:
         """Whether pad `p`, with the part at (xi, yi), clashes with obstacle j, pair by pair. The pad's box eats the
         clearance at the corners of a roundrect (C19 of BY1515 lost its site): doubtful pairs go with the real pad. To
         avoid measuring each pair with shapely (on a large board, 3 million; 1.9 with the boxes clashing), the distance
         is bounded in numpy between the one to the pad's box (which contains it) and the one to its cross (which lies
-        inside), with vias and straight tracks as segments; with shapely, only what falls between both bounds."""
+        inside), with vias and straight tracks as segments; with shapely, only what falls between both bounds, and only
+        at a `site` (a number for each) that does not clash for sure with something else: there it may come out False."""
         g = p.polygon()
         px0, py0, px1, py1 = g.bounds
         lower = np.empty(len(j))                                             # bounds of the copper-to-copper distance
-        upper = np.full(len(j), np.inf)
         a = np.flatnonzero(self._analytic[j])
+        s = self._seg[j[a]]
         if len(a) and frame(p.angle) and p.shape != "circle":
             # a pad turned off the 90° steps: the segments in its own axes, where its box hugs it and its cross fits
             # (along the board's, no cross and a box twice its size: on a board turned 45°, shapely measured 15 times
             # more pairs, 1.1 million, PRUEBA_INA)
-            s, t = self._seg[j[a]], math.radians(p.angle)
+            t = math.radians(p.angle)
             c, sn = math.cos(t), math.sin(t)
             ax, ay = s[:, 0] - (xi[a] + p.x), s[:, 1] - (yi[a] + p.y)
             bx, by = s[:, 2] - (xi[a] + p.x), s[:, 3] - (yi[a] + p.y)
             s = np.column_stack([ax * c - ay * sn, ax * sn + ay * c, bx * c - by * sn, bx * sn + by * c])
-            own = replace(p, x=0.0, y=0.0, angle=0.0)
-            lower[a] = _dist_seg_box(s, *own.polygon().bounds) - self._r_ext[j[a]]
-            for box in _cross(own):
-                upper[a] = np.minimum(upper[a], _dist_seg_box(s, *box) - self._r_int[j[a]])
-        elif len(a):
-            s, xa, ya = self._seg[j[a]], xi[a], yi[a]
-            lower[a] = _dist_seg_box(s, xa + px0, ya + py0, xa + px1, ya + py1) - self._r_ext[j[a]]
-            for cx0, cy0, cx1, cy1 in _cross(p):
-                upper[a] = np.minimum(upper[a], _dist_seg_box(s, xa + cx0, ya + cy0, xa + cx1, ya + cy1)
-                                      - self._r_int[j[a]])
+            own, xa, ya = replace(p, x=0.0, y=0.0, angle=0.0), np.zeros(len(a)), np.zeros(len(a))
+        else:
+            own, xa, ya = p, xi[a], yi[a]
+        if len(a):
+            bx0, by0, bx1, by1 = own.polygon().bounds
+            lower[a] = _dist_seg_box(s, xa + bx0, ya + by0, xa + bx1, ya + by1) - self._r_ext[j[a]]
         o = np.flatnonzero(~self._analytic[j])                               # arcs: with shapely and the box
         if len(o):
             boxes = shapely.box(xi[o] + px0, yi[o] + py0, xi[o] + px1, yi[o] + py1)
             lower[o] = shapely.distance(self._geom_arr[j[o]], boxes) - self._half[j[o]]
-        ch = self._hits(p, j, upper)                                         # clashes for sure
-        m = np.flatnonzero(~ch & self._hits(p, j, lower))                    # may clash: with the real pad
+        may = self._hits(p, j, lower)                                        # the others do not clash (F81: half of them)
+        ch = np.zeros(len(j), dtype=bool)
+        k = np.flatnonzero(may[a])
+        if len(k):
+            upper, xk, yk = np.full(len(k), np.inf), xa[k], ya[k]
+            for bx0, by0, bx1, by1 in _cross(own):
+                upper = np.minimum(upper, _dist_seg_box(s[k], xk + bx0, yk + by0, xk + bx1, yk + by1) - self._r_int[j[a[k]]])
+            ch[a[k]] = self._hits(p, j[a[k]], upper)                         # clashes for sure
+        out = np.zeros(int(site.max(initial=-1)) + 1, dtype=bool)
+        out[site[ch]] = True
+        m = np.flatnonzero(may & ~out[site])                                 # may clash: with the real pad
         if len(m):
             n = shapely.get_num_coordinates(g)
             shift = np.repeat(np.column_stack([xi[m], yi[m]]), n, axis=0)

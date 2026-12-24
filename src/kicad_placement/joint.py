@@ -45,6 +45,7 @@ NEAR = 6.0             # mm between two pads: the tracks looked at (as `verify.F
 GRID = 0.025           # mm: with 0.05, a track in a pass as wide as it needs was not found
 NECK = 0.15            # mm
 LONGER = 3.0           # mm: a way this much longer than alone is no way: a designer takes a via
+WALLS = 256            # areas whose walls are kept: some 80 kB each
 RIPS = 2               # times a track may lift the others
 AROUND = 2.0           # mm round the pads where a way is looked for: one that goes farther out is over LONGER
 EDGE = 0.2             # mm from the board's edge to a track
@@ -180,6 +181,16 @@ class _Area(Window):
         self.nx, self.ny = math.ceil(box[2] / grid) - self.kx, math.ceil(box[3] / grid) - self.ky
         self.box = shapely.box(*box)
 
+    def cells_in(self, g, kept: dict, n: int = 256) -> np.ndarray:
+        """`mask` of a `g` that does not change, with blocks of n × n cells of the grid kept from one area to another."""
+        m = np.zeros((self.ny, self.nx), dtype=bool)
+        for j in range(self.ky // n, (self.ky + self.ny - 1) // n + 1):
+            for i in range(self.kx // n, (self.kx + self.nx - 1) // n + 1):
+                if (j, i) not in kept:
+                    kept[j, i] = j * n, i * n, shapely.contains_xy(g, *_centres(i * n, j * n, 0, n, 0, n, self.step))
+                self.add(m, kept[j, i])
+        return m
+
     def add(self, m: np.ndarray, stamp: tuple[int, int, np.ndarray]):
         """`m` |= the cells of `stamp`."""
         j, i, cells = stamp[0] - self.ky, stamp[1] - self.kx, stamp[2]
@@ -198,6 +209,12 @@ def _stamp(name, g, r: float, grid: float, kept: dict) -> tuple[int, int, np.nda
         x0, y0, x1, y1 = (math.floor(c / grid) for c in g.bounds)
         kept[key] = y0, x0, shapely.contains_xy(g, *_centres(x0, y0, 0, y1 - y0 + 1, 0, x1 - x0 + 1, grid))
     return kept[key]
+
+
+def _farther(a, b, d: float) -> bool:
+    """Are the boxes `a` and `b` farther apart than `d`? Then what is inside them is too (F81)."""
+    d += 1e-9
+    return b[0] - a[2] > d or a[0] - b[2] > d or b[1] - a[3] > d or a[1] - b[3] > d
 
 
 def _pads(h: Footprint) -> list[tuple]:
@@ -276,13 +293,18 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
     beside: dict[int, list[tuple]] = {}              # of each via, the pads around it on any side
     of: dict[int, Pad] = {}                           # ...its pad
     goes: dict[int, list] = {}                       # ...and where else it may go, if it may (F68)
+    drawn: dict[tuple, tuple] = {}
+    walls = kept.setdefault("walls", {})             # the last ones (F81)
 
     def line(way, i):
-        """The line of a way of `i`, and a name for it."""
+        """The line of a way of `i`, a name for it, and its box."""
+        if (id(way), i) in drawn:                    # (with the way, that keeps its id)
+            return drawn[id(way), i][1]
         g = shapely.LineString(way[1]) if len(way[1]) > 1 else ends[i][0].centroid
         if i in beside and hole > half and not (i in goes and ends[i][0].distance(shapely.Point(way[1][0])) >= AWAY - grid):
             g = g.union(shapely.Point(way[1][0]).buffer(hole - half))      # as far from the others as a track, all round
-        return g, kept.setdefault((nets[i], shapely.to_wkb(g)), len(kept))
+        drawn[id(way), i] = way, (g, kept.setdefault((nets[i], shapely.to_wkb(g)), len(kept)), g.bounds)
+        return drawn[id(way), i][1]
 
     def around(i, pads, tree) -> list[tuple]:
         """The pads of other nets around `i`, with how far from them its track has to go."""
@@ -291,11 +313,17 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
 
     def wall(i) -> np.ndarray:
         """What is in the way of `i`, but for the other tracks."""
-        v = areas[i]
-        m = np.zeros((v.ny, v.nx), dtype=bool) if inside is None or inside.covers(v.box) else ~v.mask(inside)
-        for name, g, r in near[i]:
-            v.add(m, _stamp(name, g, r, grid, kept))
-        return m
+        if keys[i] not in walls:
+            v = areas[i]
+            m = np.zeros((v.ny, v.nx), dtype=bool) if inside is None or inside.covers(v.box) else \
+                ~v.cells_in(inside, kept.setdefault("inside cells", {}))
+            for name, g, r in near[i]:
+                v.add(m, _stamp(name, g, r, grid, kept))
+            m.flags.writeable = False
+            if len(walls) >= WALLS:
+                del walls[next(iter(walls))]
+            walls[keys[i]] = m
+        return walls[keys[i]]
 
     def direct(i):
         """The way of `i` past the pads, if one of the direct ones is free: most are, and the grid is slower."""
@@ -318,7 +346,8 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
         v, key = areas[i], (keys[i], "rooms")
         if key not in kept:
             within = kept.get("inside via")
-            m = np.zeros((v.ny, v.nx), dtype=bool) if within is None or within.covers(v.box) else ~v.mask(within)
+            m = np.zeros((v.ny, v.nx), dtype=bool) if within is None or within.covers(v.box) else \
+                ~v.cells_in(within, kept.setdefault("inside via cells", {}))
             for name, g, r in beside[i]:
                 v.add(m, _stamp(name, g, r, grid, kept))
             for k in board.keepouts:
@@ -352,16 +381,18 @@ def lay(board: Board, todo: list[Link], neck: float | None = None, kept: dict | 
 
     def clashes(i, laid) -> list[int]:
         """Those of `laid` that the way `i` has alone runs into."""
-        return [j for j in laid if j != i and nets[j] != nets[i]
-                and laid[j][0].distance(lines[i][0]) < apart(i, j)]
+        g, _, b = lines[i]
+        return [j for j, (o, _, c) in laid.items() if j != i and nets[j] != nets[i]
+                and not _farther(b, c, d := apart(i, j)) and o.distance(g) < d]
 
     def past(i, laid, but=None):
         """The way of `i` past the others `laid`, except `but`."""
-        there = [(name, g, apart(i, j)) for j, (g, name) in laid.items()
-                 if j != but and nets[j] != nets[i] and g.distance(areas[i].box) < 1.0]
+        box = areas[i].box.bounds
+        there = [(name, g, apart(i, j)) for j, (g, name, b) in laid.items()
+                 if j != but and nets[j] != nets[i] and not _farther(b, box, 1.0) and g.distance(areas[i].box) < 1.0]
         key = keys[i], tuple(sorted(name for name, *_ in there))
         if key not in kept:
-            m = wall(i)
+            m = wall(i).copy()
             for w in there:
                 areas[i].add(m, _stamp(*w, grid, kept))
             a, b = ends[i]

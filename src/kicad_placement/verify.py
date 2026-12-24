@@ -5,6 +5,7 @@ import fnmatch
 import math
 import re
 from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
 from typing import NamedTuple
 from pathlib import Path
 
@@ -564,17 +565,16 @@ def fan_through(ic: Footprint, nets, extra: Footprint | None = None) -> dict[str
     if extra is not None and len(extra.pads) <= 4 and any(q.net in mine for q in extra.pads):
         hang[extra.ref] = extra
 
+    @lru_cache(maxsize=None)                         # (F81: the same rail, asked for each of its capacitors)
     def beyond(net: str) -> bool:
         return any(h is not ic and h.ref not in hang for h, _ in nets.get(net, []))
 
-    out = {}
-    for net in mine:
-        go = beyond(net)
-        for h in hang.values():
-            if not go and any(q.net == net for q in h.pads):
-                go = any(beyond(q.net) for q in h.pads if q.net and q.net != net and not is_ground(q.net)
-                         and q.net not in mine)
-        out[net] = go
+    out = {net: beyond(net) for net in mine}
+    for h in hang.values():
+        on = {q.net for q in h.pads}
+        far = [n for n in on if n and n not in mine and not is_ground(n)]
+        for net in on & mine:
+            out[net] = out[net] or any(map(beyond, far))
     return out
 
 
@@ -1710,11 +1710,12 @@ def is_resistor_array(h: Footprint) -> bool:
 
 def is_source(h: Footprint) -> bool:
     """Regulator or converter: it has a power_out pin, or (without pin types) it touches two or more power nets."""
-    if any(p.pin_type == "power_out" for p in h.pads):
-        return True
-    kinds = {p.pin_type for p in h.pads if p.net}
-    power = {p.net for p in h.pads if p.net and is_power(p.net)}
-    return kinds <= {"unspecified", ""} and len(power) >= 2
+    if "source" not in h._boxes:                     # (kept in the part, like its shapes: F81)
+        kinds = {p.pin_type for p in h.pads if p.net}
+        power = {p.net for p in h.pads if p.net and is_power(p.net)}
+        h._boxes["source"] = any(p.pin_type == "power_out" for p in h.pads) \
+            or kinds <= {"unspecified", ""} and len(power) >= 2
+    return h._boxes["source"]
 
 
 def feeds(h: Footprint, p: Pad) -> bool:
@@ -1863,14 +1864,16 @@ def _named_pads(h: Footprint, specs, exclude: set[str] = frozenset()) -> list[Pa
     if h.twins:                     # F64: "R4/1" is pad 1 of R4, one of its two parts
         return [p for f, *_ in h.twins for q in _named_pads(f, specs, exclude)
                 for p in h.pads if p.number == f"{f.ref}/{q.number}"]
-    out = []
-    for sp in [specs] if isinstance(specs, str) else specs:
-        r, _, n = sp.partition(":")
-        if n and r == h.ref:
-            out += [p for p in h.pads if p.copper and p.number == n and p not in out]
-        elif not n and h.ref not in exclude and fnmatch.fnmatchcase(h.ref, sp):
-            out += [p for p in h.pads if p.copper and p not in out]
-    return out
+    key = "named", specs if isinstance(specs, str) else tuple(specs), h.ref in exclude
+    if key not in h._boxes:                              # (kept in the part, like its shapes: F81; not to be changed)
+        out = h._boxes[key] = []
+        for sp in [specs] if isinstance(specs, str) else specs:
+            r, _, n = sp.partition(":")
+            if n and r == h.ref:
+                out += [p for p in h.pads if p.copper and p.number == n and p not in out]
+            elif not n and h.ref not in exclude and fnmatch.fnmatchcase(h.ref, sp):
+                out += [p for p in h.pads if p.copper and p not in out]
+    return h._boxes[key]
 
 
 def separations(h: Footprint, rules: dict | None, others: list[Footprint]) -> list[tuple]:
