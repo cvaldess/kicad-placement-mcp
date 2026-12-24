@@ -71,6 +71,13 @@ And if no way served, it is made again with more of what is around. The loose pa
 lifted too: a way that met the rules was lost because a capacitor found no room among those that were not. And the
 decoupling capacitors of the pins between those that the rules name join the group (`_among`): placed after it, they found
 their pin shut in. On the board it was found on, neither was enough without the other.
+
+F85: the resistors of the dividers that neighbouring pins of an IC read, without any rule, compete for the same few
+millimetres too. One at a time, the first one stood across the front of three pins, and those of the others ended up 5
+to 7 mm away. So when one of them is more than READ_FAR mm from its pin, they form a group (`_readers`), and each is
+looked for around its pin, or where it is now. Nothing else moves: with the loose parts around lifted too, a capacitor
+went from 1.2 to 2.5 mm from its pin for a resistor. A way serves if they come nearer to their pins, by READ_GAIN mm
+in all, and the tracks that cross, do not fit in their pass or are left out are no more than before, all together.
 """
 from __future__ import annotations
 
@@ -88,8 +95,8 @@ from .model import Board, Footprint, Pad, is_ground
 from .orient import NO_ROUTE, rotations
 from .passes import room, tight_passes
 from .verify import (FAN_BEHIND, FAN_NEIGHBOURS, FAN_RADIUS, _is_capacitor, converter_loops, decoupling, out_of_order,
-                     segments_cross, fan_tracks, fanout_crossings, is_fanned, rf_choke, separation, separations, switch_nodes,
-                     tie_shapes, wrap)
+                     segments_cross, fan_tracks, fanout_crossings, home_pin, is_fanned, rf_choke, separation, separations,
+                     switch_nodes, tie_shapes, wrap)
 
 GROUP_MAX = 5          # parts searched at once
 GROUP_WIDE = 8         # ...if that is not enough: with those that compete with one of them, and so on (F61)
@@ -122,6 +129,11 @@ LAID_MAX = 6           # parts of its group
 LAID_GROUPS = 12       # groups tried at most
 LAID_BEAM, LAID_FINE = 40, 10    # combinations whose tracks are laid at each step, and at the end on the fine grid
 ROUGH = 0.05           # mm of the grid for those tracks in the first ones; the ways found are measured on `joint.GRID`
+READ_FAR = 3.0         # mm from the pin that reads its node: a resistor farther is placed again with those beside it (F85)
+READ_NEXT = 1.0        # mm between the pins of two of them, each one to the next
+READ_REACH = (4.0, 8.0)          # mm around its pin where each is looked for: or as far as it is now, up to the second
+READ_STEP = 0.25       # mm of the first grid: on that of COARSE, the cheapest sites of all of them were the same few
+READ_GAIN = 0.5        # mm that they come nearer to their pins, all together, for a way to serve
 
 
 # ------------------------------------------------------------------ boxes (x0, y0, x1, y1), scalars or arrays
@@ -584,6 +596,38 @@ def _among(hs: dict[str, Footprint], pins: set[str], assigned: dict) -> list[str
     return [ref for ref, name in sorted(assigned.items()) if ref in hs and name not in pins and between(name)]
 
 
+def _reader(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
+    """F85: the IC and the pin that read the node of a resistor (F77), and the resistor's pad on it."""
+    for p in h.pads:
+        if (at := home_pin(h, p, nets)) is not None and at[2] == "reads":
+            return at[0], at[1], p
+    return None
+
+
+def _readers(board: Board, movable: set, nears: dict) -> list[tuple[list[str], object, set[str], str]]:
+    """F85: the movable resistors without a "near" whose nodes are read by two or more pins of an IC next to each other,
+    if one of them is more than READ_FAR mm from its own: the farthest GROUP_WIDE, farthest first → [(refs, where, the
+    pins, why)]. Those of a single pin gained nothing from it."""
+    nets, by = board.nets(), {}
+    for h in board.footprints:
+        if h.ref in movable and not nears[h.ref] and (at := _reader(h, nets)) is not None and at[0].ref not in movable:
+            by.setdefault((at[0].ref, at[1].number), (at[1], []))[1].append(
+                (round(at[2].polygon().distance(at[1].polygon()), 6), h.ref))
+    out, left = [], sorted(by)
+    while left:
+        run = [left.pop(0)]
+        for ic, n in run:                                      # (it grows while it is walked)
+            q = by[ic, n][0]
+            run += [k for k in left if k[0] == ic and math.dist((q.x, q.y), (by[k][0].x, by[k][0].y)) <= READ_NEXT]
+            left = [k for k in left if k not in run]
+        far = sorted((-mm, ref) for k in run for mm, ref in by[k][1])[:GROUP_WIDE]
+        if len(run) > 1 and -far[0][0] > READ_FAR:
+            out.append(([ref for _, ref in far], shapely.MultiPoint([(by[k][0].x, by[k][0].y) for k in run]).centroid,
+                        {f"{ic}:{n}" for ic, n in run},
+                        f"one at a time, {far[0][1]} was {-far[0][0]:.1f} mm from its pin"))
+    return out
+
+
 def _settled(board: Board) -> set[str]:
     """F62: the parts not to move for a track that can take a via: a converter's inductor and the capacitors of its loops
     (F47, F49, F52) and the RF chokes (M5, M7). What puts them where they are is not all in their cost: on a private
@@ -624,15 +668,17 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
 
     def search(group: list[str], at, pins: set[str], why: str, for_pass: bool = False,
                around: bool = False, laid: bool = False, shut: bool = False, alone: bool = False,
-               nudge: bool = False, stay: bool = False, far: tuple = (), farther: bool = False) -> bool:
+               nudge: bool = False, stay: bool = False, far: tuple = (), farther: bool = False,
+               reads: bool = False) -> bool:
         """Places `group` again at once, with what lies around `at`; `pins`: those its tracks compete at; `for_pass`:
         to open a pass, with no rule broken (F59); `around`: for a track that goes round something (F61); `laid`: for
         one that does not fit with the others (F62); `shut`: nor has room for a via (F65); `alone`: without the loose parts
         around; `nudge`: only a little aside (F65); `stay`: where the search without it found no way that meets the rules of
         all of them, each may also stay where it is (F67); `far`: for the first of these pads that have to go farther and
-        are shut in, (part, which of its pads) (F69); `farther`: with the loose parts farther away and `_among` too (F78)."""
+        are shut in, (part, which of its pads) (F69); `farther`: with the loose parts farther away and `_among` too (F78);
+        `reads`: the resistors of `_readers`, each around its pin (F85)."""
         nonlocal footprints
-        key = frozenset(group), around, laid, shut, nudge, far[:1], farther
+        key = frozenset(group), around, laid, shut, nudge, far[:1], farther, reads
         if (key, stay) in tried or stay and key not in unfit:
             return False
         tried.add((key, stay))
@@ -643,7 +689,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
             return [h.ref for h in footprints if h.ref in movable and h.ref not in group and not nears[h.ref]
                     and (h.body(0).distance(at) <= times * LOOSE_REACH
                          or any(h.body(0).distance(hs[v].body(0)) <= times * LOOSE_NEXT for v in group))]
-        loose = lifted(1.0)
+        loose = [] if reads else lifted(1.0)
         if farther:
             among = [r for r in _among(hs, pins, assigned) if r in movable and r not in group and not nears[r]]
             if not among and lifted(LOOSE_FARTHER) == loose:
@@ -659,7 +705,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
         while True:
             g = _Group(board, footprints, group, loose, sorted(beside - set(group) - set(loose)), assigned, raster, interior,
                        exempt, served, restr_of, rules, (ties, own, kept), far)
-            best = g.solve(for_pass, around, laid, hot if shut else None, nudge, stay)
+            best = g.solve(for_pass, around, laid, hot if shut else None, nudge, stay, reads)
             if best is not None or not g.nowhere:
                 break
             group = [r for r in group if r not in g.nowhere]   # F67: those stay where they are, and the others go on
@@ -706,6 +752,8 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
                 pins = {r[2] for ref in g[0] for r in nears[ref]}
                 if not search(*g[:2], pins, g[2], around=around, farther=farther) and stay:
                     search(*g[:2], pins, g[2], around=around, stay=True)
+    for g in _readers(replace(board, footprints=footprints), movable, nears):                            # F85
+        search(*g, reads=True)
     for _ in range(PASS_ROUNDS if movable else 0):             # F59
         moved = False
         for tight in tight_passes(replace(board, footprints=footprints), assigned, raster):
@@ -739,7 +787,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
                 continue
             g = _in_the_way(current, q, movable - fixed, assigned, ties, own, kept)
             a = _in_the_way(current, q, (movable | aside) - fixed, assigned, ties, own, kept) if aside and q.shut else g
-            if all(x is None or ((frozenset(x[0]), False, True, bool(q.shut), x is not g, far[:1], False), False) in tried
+            if all(x is None or ((frozenset(x[0]), False, True, bool(q.shut), x is not g, far[:1], False, False), False) in tried
                    for x in (g, a)):
                 continue
             left[bool(far)] -= 1
@@ -878,27 +926,37 @@ class _Group:
                 for h in fps if h.ref in self.was]
         return sum(n for n, _ in each), sum(mm for _, mm in each)
 
+    def away(self, fps: list[Footprint]) -> float:
+        """F85: mm from the parts of the group to the pins that read them, all together."""
+        nets = replace(self.board, footprints=fps).nets()
+        each = [_reader(h, nets) for h in fps if h.ref in self.group]
+        return sum(p.polygon().distance(q.polygon()) for _, q, p in each)
+
     def crossings(self, fps: list[Footprint]) -> int:
         return len(fanout_crossings(replace(self.board, footprints=fps), self.assigned))
 
     def solve(self, for_pass: bool = False, around: bool = False, laid: bool = False,
-              hot: dict | None = None, nudge: bool = False, stay: bool = False) -> list[Footprint] | None:
+              hot: dict | None = None, nudge: bool = False, stay: bool = False,
+              reads: bool = False) -> list[Footprint] | None:
         """The board's footprints with the group placed, or None if no way improves it. The raster is left up to date.
         `for_pass` (F59): a track that crosses another needs another layer just as one that does not fit in its pass, so
         a way with more of the two than before opens nothing (on a private board, 6 crossings for a detour of 1.15 mm).
         `around` (F61): it is for a track that goes round something, so a way that frees one may cost more. `laid` (F62):
         for one that has no way beside the others, so it has to free one; `hot` (F65): nor room for a via at one end, and
-        what `_hot` measured before the first of those searches; `nudge`: with the parts only a little aside."""
+        what `_hot` measured before the first of those searches; `nudge`: with the parts only a little aside. `reads`
+        (F85): for resistors far from the pins that read them, so they have to come nearer; and, as `for_pass`, with no
+        more tracks that cross or do not fit."""
         self.vias, self.hot = laid, hot                        # F65: a rule is not left broken for a via: they come after
         mends = not (for_pass or around or laid)               # F78
         now, stuck0, _, tight, _, out0, lost0 = self.total(self.footprints, self.refs)
         n, mm = self.broken(self.footprints)
-        most = len(tight) + out0 + self.crossings(self.footprints) if for_pass else math.inf
+        most = len(tight) + out0 + self.crossings(self.footprints) if for_pass or reads else math.inf
+        away = self.away(self.footprints) - READ_GAIN if reads else math.inf
         for h in self.was.values():
             self.raster.lift(h)
         self.best = best = None
         self.start = n, mm + 1e-9
-        ways = self.nudges(out0) if nudge else self.ways(around, laid, hot is not None, stay)
+        ways = self.nudges(out0) if nudge else self.ways(around, laid, hot is not None, stay, reads)
         for fps in ways:                                        # each comes with its parts on the raster
             (cost, stuck, worse, tight, _, out, lost), (bn, bmm) = self.total(fps, self.refs), self.broken(fps)
             more = sum(max(0, z - a) for z, a in zip(lost, lost0))        # F78: blocked or without a route, not a detour
@@ -907,7 +965,8 @@ class _Group:
             if (cost < now - P.MIN_GAIN or around and stuck < stuck0) and stuck <= may \
                     and (not laid or out < out0) and bn <= n and bmm <= mm + 1e-9 \
                     and (best is None or rank < best[0]) \
-                    and (not for_pass or len(tight) + out + self.crossings(fps) <= most) \
+                    and (not for_pass and not reads or len(tight) + out + self.crossings(fps) <= most) \
+                    and (not reads or self.away(fps) <= away) \
                     and self.gives(fps):
                 self.best = best = (rank, fps)
         for h in (best[1] if best else self.footprints):
@@ -962,9 +1021,11 @@ class _Group:
                 if looked == most or found == SETTLED:
                     return
 
-    def ways(self, around: bool = False, laid: bool = False, shut: bool = False, stay: bool = False):
+    def ways(self, around: bool = False, laid: bool = False, shut: bool = False, stay: bool = False,
+             reads: bool = False):
         """The best ways of placing the group found, one by one, with everything placed: each part where its tightest rule
-        can be met; with `stay` (F67) also up to STAY_REACH mm further, and where it is now."""
+        can be met; with `stay` (F67) also up to STAY_REACH mm further, and where it is now; with `reads` (F85) around the
+        pin that reads it, and where it is now."""
         stays = replace(self.board, footprints=self.rest)
         nets = stays.nets()
         restr = {v: self.restr_of(v, self.was[v], self.rest) for v in self.group}
@@ -979,7 +1040,7 @@ class _Group:
         def cheapest(v, extra) -> tuple[np.ndarray, list]:
             s, fan = sites(v, grid[v], extra)
             s = s[:SITES]
-            if stay:                                           # F67
+            if stay or reads:                                  # F67
                 x, y, a = now[v]
                 s = np.concatenate([s, sites(v, np.array([[x, y]]), extra, [a], True)[0]])
             return s, fan
@@ -996,6 +1057,11 @@ class _Group:
                 half = max(math.dist((p.x, p.y), (h.x, h.y)) for p in h.pads)
                 more = STAY_REACH if stay else 4 * COARSE
                 grid[v] = P._fine_grid(P._other_geom(stays, r[2]).bounds, r[3] + half + more, COARSE)
+            elif reads:
+                q = _reader(h, nets)[1]
+                named[v] = (q.x, q.y)
+                reach = max(READ_REACH[0], min(READ_REACH[1], math.dist((q.x, q.y), (h.x, h.y)) + 1.0))
+                grid[v] = P._fine_grid((q.x, q.y, q.x, q.y), reach, READ_STEP)
             else:
                 grid[v] = P._fine_grid((h.x, h.y, h.x, h.y), LOOSE_REACH, COARSE)
             coarse[v], fans[v] = cheapest(v, [])
@@ -1066,7 +1132,8 @@ class _Group:
                 if not len(coarse[v]) and v in new:            # there is no other place for it
                     straight.discard(v)
                     coarse[v], _ = cheapest(v, extra)
-        steps = np.arange(-round(COARSE / FINE), round(COARSE / FINE) + 1) * FINE
+        half = round((READ_STEP / 2 if reads else COARSE) / FINE)
+        steps = np.arange(-half, half + 1) * FINE
         gx, gy = (g.ravel() for g in np.meshgrid(steps, steps))
         fine = []
         straight.clear()                                       # (round each way found, whatever it is)

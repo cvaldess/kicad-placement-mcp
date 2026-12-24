@@ -2652,7 +2652,8 @@ def test_f67_rules_that_cannot_all_be_met_are_met_as_far_as_they_can(monkeypatch
                              for i, mm in enumerate((0.8, 0.8, 0.5, 0.8, 0.5), 1)]}
     ways = together._Group.ways
     with monkeypatch.context() as m:
-        m.setattr(together._Group, "ways", lambda self, around, laid, shut, stay: () if stay else ways(self, around, laid, shut))
+        m.setattr(together._Group, "ways", lambda self, around, laid, shut, stay, reads:
+                  () if stay else ways(self, around, laid, shut, reads=reads))
         before, _, _ = place(board, rules)
     done, _, no_room = place(board, rules)
     was, s = verify(before, rules).summary(), verify(done, rules).summary()
@@ -4210,3 +4211,160 @@ def test_f84_which_capacitor_is_driven_away(other, assigned, mm):
     pair = c1.move_to(17, 10, 0), x.move_to(14, 10, 0)
     for p in (pair, pair[::-1]):
         assert _driven_away([u1, c1, x], p, assigned) == pytest.approx(mm)
+
+
+# ------------------------------------------------------------------ F85
+
+def _f85_board(at=((30, 24), (30, 26), (30, 28), (30, 30)), pitch=0.5):
+    """U1, with D1 and D2 on two pins of its left side, that read a divider each (R1 and R2, R3 and R4), between two supply
+    pins, the first with its 10 µF, C1, that does not move; the tops of the dividers come from J1."""
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin("1", "D1", 17.6, 20 - pitch / 2, "input", 0.8, 0.2), _pin("2", "D2", 17.6, 20 + pitch / 2, "input", 0.8, 0.2),
+                    _pin("3", "VA", 17.6, 19.25, "power_in", 0.8, 0.2), _pin("4", "GND", 22.4, 20, "power_in", 0.8, 0.2),
+                    _pin("5", "VB", 17.6, 20.75, "power_in", 0.8, 0.2)],
+                   box(17, 17, 23, 23))
+    j1 = Footprint("J1", "CONN", "", 6, 20, 0.0, "F",
+                   [_pin(str(k + 1), n, 6, 16 + 2.54 * k, "passive", 1.5, 1.5) for k, n in enumerate(("V1", "V2", "GND"))],
+                   box(5, 14.5, 7, 22.6))
+    c1 = _small("C1", "10u", ("VA", "GND"), 0.95, (1.0, 1.45), (1.7, 0.98), (14.9, 18.35, 180))
+    rs = [_small(f"R{k + 1}", value, two, 0.48, (0.56, 0.62), (0.91, 0.46), (*at[k], 0)) for k, (value, two) in enumerate(
+        (("47k", ("D1", "V1")), ("10k", ("D1", "GND")), ("47k", ("D2", "V2")), ("10k", ("D2", "GND"))))]
+    return Board("x", "", [u1, j1, c1, *rs], box(0, 0, 40, 40), clearances={"Default": 0.15})
+
+
+F85_RULES = {"anchors": ["J1", "C1"]}
+
+
+def _f85_mm(board):
+    """From R1 to R4 to the pin that reads each, in mm."""
+    hs = board.by_ref()
+    return [hs[f"R{k + 1}"].pads[0].polygon().distance(hs["U1"].pads[k // 2].polygon()) for k in range(4)]
+
+
+def test_f85_the_dividers_of_neighbouring_pins_are_placed_at_once(monkeypatch):
+    """F85 (a private board: four dividers read by four pins of a power multiplexer, 0.5 mm apart). One at a time, the
+    first resistor stood in front of three of the pins, and those of the others ended up 5 to 7 mm away."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    with monkeypatch.context() as m:
+        m.setattr(together, "_readers", lambda *a: [])
+        alone, _, _ = place(_f85_board(), F85_RULES)
+    done, placed, no_room = place(_f85_board(), F85_RULES)
+    was, now = _f85_mm(alone), _f85_mm(done)
+    assert max(was) > 3.4 and max(now) < 2.4 and sum(now) < sum(was) - 1.0, (was, now)
+    before, after = verify(alone, F85_RULES).summary(), verify(done, F85_RULES).summary()
+    keys = ("overlaps", "tracks_left_out", "fanout_crossings", "tight_passes", "decoupling_blocked")
+    assert no_room == [] and [after[k] for k in keys] == [before[k] for k in keys] == [0] * 5
+    assert any("(placed together with" in c.reason and "one at a time, R1 was 3.4 mm from its pin" in c.reason for c in placed)
+
+
+@pytest.mark.parametrize("limit, moved", [(None, ["R1", "R2", "R3", "R4"]), ("READ_GAIN", []), ("crossings", []), ("C2", [])])
+def test_f85_what_the_search_may_move(limit, moved, monkeypatch):
+    """F85: only the resistors are lifted, not the capacitor of a pin beside them; and a way that brings them less than READ_GAIN mm nearer, or with more tracks
+    that cross, is not taken. On a private board, one brought six resistors 10 mm nearer with three crossings more."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    solve, seen = together._Group.solve, []
+
+    def noted(self, *how):
+        best = solve(self, *how)
+        if how[-1]:                                            # `reads`
+            seen.append((sorted(self.refs), sorted(h.ref for h, was in zip(best or self.footprints, self.footprints)
+                                                   if (h.x, h.y, h.angle) != (was.x, was.y, was.angle))))
+        return best
+    monkeypatch.setattr(together._Group, "solve", noted)
+    board = _f85_board()
+    c2 = _small("C2", "100n", ("VB", "GND"), 0.48, (0.56, 0.62), (0.91, 0.46), (30, 32, 0))
+    if limit == "C2":
+        board = replace(board, footprints=[*board.footprints, c2])
+    elif limit == "READ_GAIN":
+        monkeypatch.setattr(together, "READ_GAIN", 2.0)
+    elif limit:
+        n = iter([0])
+        monkeypatch.setattr(together._Group, "crossings", lambda self, fps: next(n, 1))
+    place(board, F85_RULES)
+    assert seen == [(["R1", "R2", "R3", "R4"], moved)]
+
+
+def test_f85_where_each_one_is_looked_for(monkeypatch):
+    """F85: each one, all around its pin and as far as it is now, or where it is: R3 finds no other site, and the others
+    are placed without it."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    solve, sites, looked, seen = together._Group.solve, together._sites, {}, []
+
+    def none_for_r3(board, nets, h, obst, raster, assigned, served, restr, cand, *a):
+        looked.setdefault(h.ref, []).append(cand)
+        s, fan = sites(board, nets, h, obst, raster, assigned, served, restr, cand, *a)
+        here = (s[:, 0] == h.x) & (s[:, 1] == h.y) & (len(cand) < 200)                       # not on the first grid
+        return (s[here] if h.ref == "R3" else s), fan
+
+    def noted(self, *how):
+        if not how[-1]:
+            return solve(self, *how)
+        with monkeypatch.context() as m:
+            m.setattr(together, "_sites", none_for_r3)
+            best = solve(self, *how)
+        seen.append(({h.ref: (h.x, h.y) for h in self.footprints}, best and {h.ref: (h.x, h.y) for h in best}))
+        return best
+    monkeypatch.setattr(together._Group, "solve", noted)
+    place(_f85_board(), F85_RULES)
+    (was, now), = seen
+    assert now and was["R3"] == now["R3"] and was["R1"] != now["R1"]
+    for ref, y in (("R1", 19.75), ("R3", 20.25)):
+        grid = looked[ref][0]
+        lo, hi = grid.min(axis=0), grid.max(axis=0)
+        reach = max(4.0, math.dist(was[ref], (17.6, y)) + 1.0)
+        assert np.allclose((lo + hi) / 2, (17.6, y), atol=0.13) and np.allclose((hi - lo) / 2, reach, atol=0.26)
+        assert min(np.diff(np.unique(grid[:, 0]))) == pytest.approx(0.25)
+    fine = looked["R1"][-1]                                    # and then, the gaps of that grid
+    assert np.ptp(fine[:, 0]) == pytest.approx(0.25) and min(np.diff(np.unique(np.round(fine[:, 0], 6)))) < 0.03
+
+
+def _f85_groups(board, movable=("R1", "R2", "R3", "R4"), near=(), only=False):
+    from kicad_placement.together import _readers
+    from kicad_placement.verify import mark_homes
+    b = mark_homes(board)
+    nears = {h.ref: [("near",)] if h.ref in near else [] for h in b.footprints}
+    got = _readers(b, set(movable), nears)
+    return got if only else [(refs, sorted(pins)) for refs, _, pins, _ in got]
+
+
+def test_f85_which_resistors_are_placed_at_once():
+    """F85: those read by pins of one IC up to READ_NEXT mm apart, when one of them is far; the farthest first."""
+    near = ((15.5, 19.4), (15.5, 20.0), (15.5, 20.6), (15.5, 21.2))
+    assert _f85_groups(_f85_board(near)) == []                                               # all by their pins
+    far = _f85_board((*near[:3], (12, 22)))
+    (refs, at, pins, why), = _f85_groups(far, only=True)
+    assert (refs[0], sorted(refs), sorted(pins)) == ("R4", ["R1", "R2", "R3", "R4"], ["U1:1", "U1:2"])
+    assert (round(at.x, 3), round(at.y, 3)) == (17.6, 20.0) and why == "one at a time, R4 was 5.6 mm from its pin"
+    assert _f85_groups(far, movable=("R1", "R2", "R3")) == []                                # R4 is not to be moved
+    assert _f85_groups(far, movable=("R1", "R4")) == [(["R4", "R1"], ["U1:1", "U1:2"])]
+    assert _f85_groups(far, near=("R4",)) == []                                              # its rule says where
+    assert _f85_groups(far, near=("R1", "R2")) == []                                         # one pin only
+    assert _f85_groups(far, movable=("R1", "R2", "R3", "R4", "U1")) == []                    # its pins may go elsewhere
+    r5 = _small("R5", "33", ("VC", "X"), 0.48, (0.56, 0.62), (0.91, 0.46), (30, 30, 0))
+    pin = _pin("6", "VC", 17.6, 21.0, "output", 0.8, 0.2)
+    more = [replace(h, pads=[*h.pads, pin]) if h.ref == "U1" else
+            replace(h, pads=[*h.pads, _pin("4", "X", 6, 26, "input")]) if h.ref == "J1" else h for h in _f85_board(near).footprints]
+    b = replace(_f85_board(near), footprints=[*more, r5])
+    assert _f85_groups(b, movable=("R1", "R2", "R3", "R4", "R5")) == []                      # far, but nothing reads it
+    split = {h.ref: h for h in far.footprints}                                               # D2, on an IC on the back
+    u1, back = split["U1"], ("B.Cu",)
+    split["U1"] = replace(u1, pads=[q for q in u1.pads if q.net != "D2"])
+    split["U2"] = replace(u1, ref="U2", side="B", pads=[replace(q, layers=back) for q in u1.pads if q.net != "D1"])
+    assert _f85_groups(replace(far, footprints=list(split.values()))) == []
+    assert len(_f85_groups(_f85_board((*near[:3], (12, 22)), pitch=1.0))) == 1
+    assert _f85_groups(_f85_board((*near[:3], (12, 22)), pitch=1.1)) == []                   # not next to each other
+
+
+def test_f85_a_row_of_pins_and_the_farthest_eight():
+    """F85: the pins of a group may be a row, each up to READ_NEXT mm from the next, whatever their order; and no more
+    than GROUP_WIDE resistors are placed at once, those that ended up farthest."""
+    ys = {"1": 18.4, "2": 21.4, "3": 19.4, "4": 20.4, "5": 21.9}
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F", [_pin(n, f"D{n}", 17.6, y, "input", 0.8, 0.2) for n, y in ys.items()]
+                   + [_pin("9", "GND", 22.4, 20, "power_in", 0.8, 0.2)], box(17, 17, 23, 23))
+    rs = [_small(f"R{2 * int(n) - 1 + k}", ("47k", "10k")[k], (f"D{n}", ("VIN", "GND")[k]), 0.48, (0.56, 0.62), (0.91, 0.46),
+                 (16 - 2 * int(n) - k, y, 0)) for n, y in ys.items() for k in (0, 1)]
+    got, = _f85_groups(Board("x", "", [u1, *rs], box(0, 0, 40, 40)), movable=[h.ref for h in rs])
+    assert got == ([f"R{k}" for k in range(10, 2, -1)], [f"U1:{n}" for n in "12345"])

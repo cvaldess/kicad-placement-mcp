@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F84 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F85 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
@@ -778,6 +778,17 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    change. On 60 harder ones, with capacitors without rules on the pins between, the rules broken went from 107 to 96
    with the first change, and to 92 with both. It takes about 20 % longer on the first ones and up to half as much again
    on the others, since the second search is made only where a rule stays broken.
+   **Dividers read by pins next to each other** (F85): a pin that reads a divider wants its two resistors close (F77).
+   Where several pins in a row read one each, those resistors compete for the same few millimetres, and the group
+   search did not see it, since no rule names them. On a private board, a power multiplexer reads four dividers with
+   four pins 0.5 mm apart. The first resistor stood across the front of three of those pins, and the last ones ended up
+   5 to 7 mm away. Now, when a resistor like these ends up more than 3 mm from its pin, it is placed again at once with
+   those of the pins beside it, up to eight. Each one is looked for around its pin, or where it was. The four nodes
+   went from 36 to 20 mm of track in all (33 in the designer's placement).
+   Only the resistors move. With the parts around them lifted too, on another board, a capacitor went from 1.2 to 2.5
+   mm from its pin to make room for one. And they have to come nearer by 0.5 mm in all, with no more tracks that cross
+   or do not fit. That leaves some as they were: on a third board, the way found brought six resistors 10 mm nearer,
+   with three more crossings. It takes up to 30 s more on a board with such a group. Six of 68 boards have one.
    **The other pins with no way out** (F69): F65 frees the pins shut in at the end of a short track. The ones whose net goes
    across the board (F68) were only told, and the designer had to move the part by hand. Now the placer frees those too, in
    the same way: first one or two of the parts next to the pin, a little aside; then the group again; then each of its
@@ -1010,8 +1021,8 @@ times including reading the board.)
   11 mm from theirs on a private board. Name the pin (`U1:53`), or drop the rule and see where F83 puts it.
 - A transistor is known by its reference (Q): one called T or TR, or two in a package called U, may still keep the
   capacitor of an IC (F84).
-- Several dividers read by neighbouring pins 0.5 mm apart are placed one resistor at a time: the first one stands in
-  front of the pins of the others, and those end 5 to 7 mm away. A designer lays them side by side (seen in F84).
+- The dividers read by neighbouring pins are placed at once only if that adds no crossing (F85). If not, some of their
+  resistors stay 5 to 9 mm from their pins, as on two private boards.
 - The resistor of an RC filter (F82) is known by being the only one on the net of its capacitor. With two there, or with
   a second capacitor in series, they are placed by track length.
 - The resistor that sets a pin (F80) is known by being alone on it: one in series with a capacitor, or two in series or
@@ -1162,3 +1173,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F82 | placed from scratch, the resistors of three of the four RC filters of an ADC went 5, 19 and 20 mm from their capacitors on a private board (the designer: 1.9, 1.1 and 4.9), and one of PRUEBA_INA 14 mm (1.6): only the capacitor had a criterion (F75), and for track length any point of the line is the same for the resistor | the resistor pulls to its capacitor, like the parts that belong at a pin, and the capacitor is placed just before it. Not one to ground, in parallel with the capacitor, nor an LED's |
 | F83 | placed from scratch without their hand-written rules, the seven resistors in series between a processor and a connector went up to 59 mm from their pins on a private board: the pins are bidirectional, and F75 asks for an output. With them at their pins, on a denser board the only capacitor of a supply pin lost its site: without one within 5 mm, it was placed after every resistor | a resistor of up to 120 Ω goes to the only pin that can drive its line (a bidirectional one, with a connector or only inputs at the other end), unless it has a `near`. The first capacitor of the pin a rule names takes its reserve site in its turn |
 | F84 | placed from scratch, the 10 µF of the two inputs of a power multiplexer went to the transistors those come through, 13 and 4 mm from its pins on a private board (the designer: 0.6): the schematic draws them nearer the transistors. On another one, a capacitor well placed gave its site to a resistor, to uncross two tracks, and ended 4.1 mm from its pin | a transistor or a resistor network does not own a capacitor if an IC of its sheet has a supply pin on its net. To uncross two tracks, a capacitor does not end more than 2 mm farther from its pin for a part that is not one |
+| F85 | placed from scratch, the resistors of four dividers read by four pins in a row, 0.5 mm apart, were placed one at a time on a private board: the first one stood in front of three of the pins, and the last ones ended up 5 to 7 mm from theirs | when one of them is more than 3 mm from its pin, those of the pins next to each other are placed again at once, if they come nearer with no more tracks that cross or do not fit. Nothing else moves |
