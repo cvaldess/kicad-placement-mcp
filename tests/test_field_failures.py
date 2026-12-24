@@ -4058,3 +4058,155 @@ def test_f83_nor_where_it_would_not_decouple_its_pin():
     assert done.by_ref()["R1"].x < done.by_ref()["C1"].x
     done, _, _ = place(_f83_aisle(), rules, movable={"C1", "R1"}, conservative=True)
     assert (done.by_ref()["C1"].x, done.by_ref()["C1"].y) == (30, 10)
+
+
+# ------------------------------------------------------------------ F84
+
+def _f84_part(ref, value, nets, at, w, h, d, pad):
+    """A two-pad part `at` (x, y, angle): courtyard of ±`w` × ±`h`, pads of size `pad` at ±`d`."""
+    pads = [Pad(n, net, x, 0, *pad, 0.0, "rect", "smd", ("F.Cu",)) for n, net, x in zip("12", nets, (-d, d))]
+    return Footprint(ref, value, "", 0, 0, 0.0, "F", pads, box(-w, -h, w, h)).move_to(*at)
+
+
+def _f84_cap(ref, net, at):
+    return _f84_part(ref, "10u", (net, "GND"), at, 2.3, 1.15, 1.48, (1.15, 1.8))                # 1206
+
+
+def _f84_ic(ref, x, y, pins):
+    """`pins`: {number: (net, dx, dy, type)}."""
+    pads = [Pad(n, net, x + dx, y + dy, 0.4, 0.4, 0.0, "rect", "smd", ("F.Cu",), pin_type=kind)
+            for n, (net, dx, dy, kind) in pins.items()]
+    return Footprint(ref, "", "", x, y, 0.0, "F", pads, box(x - 1.5, y - 1.5, x + 1.5, y + 1.5))
+
+
+def _f84_input(monkeypatch, *more, drawn=(), ic="U1", kind="power_in", q="passive"):
+    """Q1 passes +12V on to VIN, which feeds the IC, 20 mm away. On the sheet, C1 is drawn 10 mm from Q1 and 50 mm from
+    the IC. `more`: other parts of VIN; `drawn`: where, {ref: x}; `kind`, `q`: the type of the pin of each on VIN."""
+    from kicad_placement import schematic
+    u1 = _f84_ic(ic, 30, 20, {"1": ("VIN", -1, 0, kind), "2": ("GND", 1, 0, "passive"), "3": ("A", 0, 1, "input")})
+    q1 = _f84_ic("Q1", 10, 20, {"1": ("G1", -1, 1, "input"), "2": ("VIN", 1, 0, q),
+                                "3": ("+12V", -1, -1, "passive")})
+    c1 = _f84_cap("C1", "VIN", (20, 35, 0))
+    at = {"C1": 0, "Q1": 10, ic: 50, **dict(drawn)}
+    monkeypatch.setattr(schematic, "pins",
+                        lambda b, h: {p.number: (at[h.ref], 0.0) for p in h.pads} if h.ref in at else None)
+    return Board("x", "", [u1, q1, c1, *more], box(0, 0, 45, 45))
+
+
+def _f84_owner(board):
+    """→ (its owner in the schematic, the pads it may go to)."""
+    from kicad_placement.verify import decoupling_pads, schematic_owner
+    nets, c1 = board.nets(), board.by_ref()["C1"]
+    return (schematic_owner(board, c1, "VIN", nets)[0],
+            sorted(f"{h.ref}:{p.number}" for h, p in decoupling_pads(board, c1, "VIN", nets)[0]))
+
+
+@pytest.mark.parametrize("ic, kind, owner, pads", [
+    ("U1", "power_in", "U1", ["U1:1"]),
+    ("M1", "power_in", "M1", ["M1:1"]),                 # a module: the type of the pin says it
+    ("M1", "power_out", "M1", ["M1:1"]),                # the source of the net, before the switch
+    ("U1", "unspecified", "U1", ["U1:1"]),              # without pin types, a U or an IC
+    ("IC1", "", "IC1", ["IC1:1"]),
+    ("TF1", "unspecified", "Q1", ["Q1:2"]),             # a card socket after a load switch
+    ("U1", "input", "Q1", ["Q1:2"]),                    # it only senses the net
+    ("U1", "passive", "Q1", ["Q1:2"]),
+])
+def test_f84_a_transistor_does_not_keep_the_capacitor_of_an_ic(monkeypatch, ic, kind, owner, pads):
+    """F84 (a private board: the 10 µF of the two inputs of a power multiplexer, drawn by the transistors those come
+    through, went to them, 13 and 4 mm from its pins; the designer, 0.6): with an IC that takes its supply from the net,
+    the capacitor is not of the transistor that passes it on."""
+    assert _f84_owner(_f84_input(monkeypatch, ic=ic, kind=kind)) == (owner, pads)
+
+
+def test_f84_who_else_does_not_keep_it(monkeypatch):
+    """Nor of a resistor network on the rail (KiCad's interf_u demo), drawn closer still. A connector does: what comes
+    in there may need it. And between two ICs drawn as near one as the other, without the transistor, there is doubt.
+    A transistor is not an IC, whatever the type of its pins."""
+    from kicad_placement.verify import schematic_owner
+    net = {"1": ("VIN", -1, 0, "passive"), "2": ("A", 1, 0, "passive"), "3": ("B", 0, 1, "passive")}
+    rn = _f84_ic("RN1", 40, 40, net)
+    assert _f84_owner(_f84_input(monkeypatch, rn, drawn={"RN1": 5})) == ("U1", ["U1:1"])
+    assert _f84_owner(_f84_input(monkeypatch, kind="input", q="power_in")) == ("Q1", ["Q1:2"])
+    b = _f84_input(monkeypatch)                          # the IC on another sheet: only the transistor is drawn by it
+    away = [replace(h, sheet="/other/") if h.ref == "U1" else h for h in b.footprints]
+    assert _f84_owner(replace(b, footprints=away))[0] == "Q1"
+    j1 = _f84_ic("J1", 40, 40, net)
+    assert _f84_owner(_f84_input(monkeypatch, j1, drawn={"J1": 5})) == ("J1", ["J1:1"])
+    u2 = _f84_ic("U2", 40, 40, {**net, "1": ("VIN", -1, 0, "power_in")})
+    b = _f84_input(monkeypatch, u2, drawn={"U2": 55})
+    owner, warning = schematic_owner(b, b.by_ref()["C1"], "VIN", b.nets())
+    assert owner is None and "doubtful owner in the schematic (U1 at 50 mm, U2 at 55 mm)" in warning
+
+
+def test_f84_the_capacitor_goes_to_the_ic(monkeypatch):
+    from kicad_placement.place import pin_gap, place
+    done, placed, no_room = place(_f84_input(monkeypatch), {}, movable={"C1"})
+    hs = done.by_ref()
+    assert not no_room and [c.reason for c in placed] == ["decoupling of U1:1"]
+    assert pin_gap(hs["C1"], hs["U1"], "1") < 1.0
+
+
+def _f84_untangle(monkeypatch, away=None, top=7):
+    """U1's pin 2 (VIN) with its capacitor right below; its pin 3, at the corner, reads the node of the divider R1–R2,
+    and the track to R1, below the capacitor, crosses the one to the capacitor. All around, other parts; the one above
+    U1 starts at x = `top`. → (mm from C1 to its pin before and after `_untangle`, crossings before and after)."""
+    from kicad_placement import place as P
+    from kicad_placement.local_routing import Raster
+    from kicad_placement.verify import fanout_crossings, mark_homes
+    if away is not None:
+        monkeypatch.setattr(P, "UNTANGLE_AWAY", away)
+
+    def pin(n, net, x, y, w, h, kind="input"):
+        return Pad(n, net, x, y, w, h, 0.0, "rect", "smd", ("F.Cu",), pin_type=kind)
+
+    def wall(ref, x0, y0, x1, y1):
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        pads = [_pad(str(k), x, y + 0.6 * k, f"{ref}_{k}", w=0.4, h=0.4) for k in (-1, 0, 1)]
+        return Footprint(ref, "", "", x, y, 0.0, "F", pads, box(x0, y0, x1, y1))
+    u1 = Footprint("U1", "", "", 10, 10, 0.0, "F", [
+        pin("1", "OUT", 9.65, 10.67, 0.4, 1.05, "power_out"), pin("2", "VIN", 10.35, 10.67, 0.4, 1.05, "power_in"),
+        pin("3", "NODE", 11.15, 10.75, 0.6, 0.2), pin("4", "OV", 11.15, 10.25, 0.6, 0.2),
+        pin("5", "GND", 8.85, 10.75, 0.6, 0.2, "power_in")], box(8.75, 9, 11.25, 11))
+    r = [_f84_part(ref, value, nets, at, 1.68, 0.95, 0.91, (1.025, 1.4)) for ref, value, nets, at in (      # 0805
+        ("R1", "63k", ("VIN", "NODE"), (13, 14.8, 180)), ("R2", "10k", ("NODE", "GND"), (26, 4, 0)))]
+    parts = [u1, _f84_cap("C1", "VIN", (12.25, 12.55, 0)), *r, _f84_cap("C5", "OUT", (8.8, 13.8, 270)),
+             wall("J1", 12.8, 6, 15, 9.9), wall("J2", top, 4.3, 12.7, 8.9)]
+    b = mark_homes(Board("x", "", parts, box(0, 0, 30, 30)), {})
+    done = {h.ref: P.Placed(h.ref, h.x, h.y, h.angle, "", "") for h in b.footprints if h.ref in ("C1", "R1")}
+    out = P._untangle(b, b, done, set(done), {"C1": "U1:2"}, Raster(b), b.outline.buffer(-0.5), set(), set(),
+                      lambda ref, f, rest: [])
+    gap = [P.pin_gap(x.by_ref()["C1"], u1, "2") for x in (b, out)]
+    return *gap, *(len(fanout_crossings(x, {"C1": "U1:2"})) for x in (b, out))
+
+
+def test_f84_a_crossing_is_not_worth_the_place_of_a_capacitor(monkeypatch):
+    """F84 (the same circuit on another private board: the capacitor, at 0.4 mm from its pin, was placed again with a
+    resistor of the divider beside it, which took its site, and ended at 4.1 mm): a part that is not a capacitor does
+    not drive one more than 2 mm from its pin. Here the resistor turns, and nothing crosses either."""
+    before, after, crossed, left = _f84_untangle(monkeypatch)
+    assert before < 0.5 and after < 0.5 and (crossed, left) == (1, 0)
+    before, after, crossed, left = _f84_untangle(monkeypatch, away=math.inf)            # without the limit
+    assert after - before > 2.0 and (crossed, left) == (1, 0)
+
+
+def test_f84_a_step_back_is(monkeypatch):
+    """With room above U1, the capacitor ends 1.3 mm farther: the pair is placed again, as before."""
+    before, after, crossed, left = _f84_untangle(monkeypatch, top=9)
+    assert 1.0 < after - before < 2.0 and (crossed, left) == (1, 0)
+
+
+@pytest.mark.parametrize("other, assigned, mm", [
+    ("R1", {"C1": "U1:1"}, 3.0), ("R1", {"C1": "U1:1", "R1": "U1:3"}, 3.0),
+    ("C2", {"C1": "U1:1"}, 0.0),                # between two capacitors, their costs say which one gives way
+    ("R1", {}, 0.0),                            # it decouples nothing
+    ("R1", {"C1": "U9:1"}, 0.0), ("R1", {"C1": "U1:3"}, 0.0),        # a part that is missing, a pin on another net
+])
+def test_f84_which_capacitor_is_driven_away(other, assigned, mm):
+    from kicad_placement.place import _driven_away
+    u1 = _f84_ic("U1", 10, 10, {"1": ("VIN", 1, 0, "power_in"), "2": ("GND", -1, 0, "passive"),
+                               "3": ("A", 0, 1, "input")})
+    c1 = _f84_cap("C1", "VIN", (14, 10, 0))
+    x = _f84_part(other, "1k", ("VIN", "A"), (14, 14, 0), 1.0, 0.5, 0.5, (0.5, 0.5))
+    pair = c1.move_to(17, 10, 0), x.move_to(14, 10, 0)
+    for p in (pair, pair[::-1]):
+        assert _driven_away([u1, c1, x], p, assigned) == pytest.approx(mm)

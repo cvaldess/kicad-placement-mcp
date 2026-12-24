@@ -1059,6 +1059,19 @@ def _turn_in_place(board: Board, result: Board, done: dict, rotate: set, assigne
 
 UNTANGLE_ROUNDS = 2
 UNTANGLE_SPAN = 30.0       # degrees round the IC: a part crossed is also tried with the movable ones of pins this close
+UNTANGLE_AWAY = 2.0        # mm a capacitor may end farther from its pin when it swaps with a part that is not one (F84)
+
+
+def _driven_away(footprints: list[Footprint], pair, assigned: dict) -> float:
+    """F84: how much farther from its pin (mm) the capacitor of a `pair` placed again ends than in `footprints`, if the
+    other part is not one. Between two capacitors, their costs already say which one gives way."""
+    caps = [h for h in pair if _is_capacitor(h)]
+    if len(caps) != 1 or caps[0].ref not in assigned:
+        return 0.0
+    ref, n = assigned[caps[0].ref].split(":", 1)
+    hs = {h.ref: h for h in footprints}
+    was = pin_gap(hs[caps[0].ref], hs[ref], n) if ref in hs else math.inf
+    return pin_gap(caps[0], hs[ref], n) - was if was < math.inf else 0.0
 
 
 def _untangle(board: Board, result: Board, done: dict, rotate: set, assigned: dict, raster, interior, exempt, served,
@@ -1066,9 +1079,10 @@ def _untangle(board: Board, result: Board, done: dict, rotate: set, assigned: di
     """F44: a part placed in this run whose track crosses another one leaving an IC is placed again together with the
     other one, if that one was placed in this run too, and with each of those of the pins next to its own
     (UNTANGLE_SPAN), both in either order; the pair stays the way it costs least (`_score`, crossings included), if
-    that is less than now and no capacitor around ends up blocked. Re-placing one at a time cannot reorder them: on a
-    private board, the capacitor of pin 5 of a QFN went behind its TCXO, across the TCXO's track, because the sites
-    below it crossed the tracks of pins 6 and 7."""
+    that is less than now, no capacitor around ends up blocked and none is driven from its pin by a part that is not a
+    capacitor (UNTANGLE_AWAY, F84). Re-placing one at a time cannot reorder them: on a private board, the capacitor of
+    pin 5 of a QFN went behind its TCXO, across the TCXO's track, because the sites below it crossed the tracks of pins
+    6 and 7."""
     footprints = list(result.footprints)
 
     def at(fps, ref):
@@ -1138,7 +1152,8 @@ def _untangle(board: Board, result: Board, done: dict, rotate: set, assigned: di
                     raster.put(r2[0])
                     fps = rest + [r1[0], r2[0]]
                     c = cost(fps, [a, b])
-                    if c < (best[0] if best else now - MIN_GAIN) and blocked(fps, around | {a, b}) <= stuck:
+                    if (c < (best[0] if best else now - MIN_GAIN) and blocked(fps, around | {a, b}) <= stuck
+                            and _driven_away(footprints, (r1[0], r2[0]), assigned) <= UNTANGLE_AWAY):
                         best = (c, r1, r2)
                     raster.lift(r2[0])
                 raster.lift(r1[0])

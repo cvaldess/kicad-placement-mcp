@@ -1220,7 +1220,8 @@ def rf_feeds(net: str, nets) -> list[tuple[Footprint, Pad]]:
 
 def schematic_owner(board: Board, h: Footprint, net: str, nets, placed_at: str | None = None) -> tuple[str | None, str]:
     """Hint from the schematic for a capacitor on `net`: the part on its same sheet with a pin on the net whose pin is
-    drawn closest to its own (IC, connector, buzzer or a buck's output inductor; not passives or TPs).
+    drawn closest to its own (IC, connector, buzzer or a buck's output inductor; not passives or TPs, nor a transistor
+    if an IC takes its supply from the net: F84).
     → (ref, "") if clear; (None, warning) if the second candidate is almost as close; (None, "") without a schematic.
     In some schematics the capacitors are drawn in blocks, 30-100 mm from their IC: for 100 nF ones it is useless (they
     came out as belonging to an inductor); for bulk ones it works (buck input → the buck, output → its inductor).
@@ -1263,9 +1264,12 @@ def _schematic_distances(board: Board, h: Footprint, net: str, nets) -> dict[str
     if not own:
         return {}
     outputs = {id(p) for _, p in switched_outputs(net, nets) + rf_feeds(net, nets)}
+    supplied = _supplies_an_ic(net, nets, h)
     dist: dict[str, float] = {}
     for hh, p in nets.get(net, []):
         if hh is h or hh.sheet != h.sheet or hh.sheet_file != h.sheet_file or hh.ref.startswith("TP"):
+            continue
+        if supplied and (hh.ref[:1] == "Q" or is_resistor_array(hh)):
             continue
         if _is_capacitor(hh) or (is_passive(hh) and id(p) not in outputs):
             continue
@@ -1274,6 +1278,20 @@ def _schematic_distances(board: Board, h: Footprint, net: str, nets) -> dict[str
             d = min(math.dist(a, theirs[p.number]) for a in own)
             dist[hh.ref] = min(d, dist.get(hh.ref, math.inf))
     return dist
+
+
+def _supplies_an_ic(net: str, nets, own: Footprint) -> bool:
+    """F84: is there an IC with a supply pin on `net`, on the sheet of capacitor `own`? Then the capacitor is that IC's,
+    not of the transistor that passes the supply on (reverse polarity, a load switch) nor of a resistor network on the
+    rail. Without pin types, any pin of a U or an IC counts; one typed as a signal (an input that senses the net) does
+    not."""
+    return any((hh.sheet, hh.sheet_file) == (own.sheet, own.sheet_file) and hh.ref[:1] != "Q"
+               and (p.pin_type in ("power_in", "power_out")
+                    or p.pin_type in ("unspecified", "") and _IC_REF.match(hh.ref) is not None)
+               for hh, p in _power_pins(net, nets, own))
+
+
+_IC_REF = re.compile(r"(U|IC)\d")
 
 
 def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tuple[Footprint, Pad]], list[tuple[Footprint, Pad]]]:

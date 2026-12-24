@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F83 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F84 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
@@ -581,6 +581,18 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    to it (IC, connector, buzzer or output inductor). If the second is almost as close (< 1.5×), it is not decided and
    the placer warns, naming the pin it chose and, when it is neither candidate, why (F28). Small capacitors ignore
    the schematic: they are usually drawn in blocks far from their IC.
+   **A transistor is not the owner if there is an IC** (F84, `verify._supplies_an_ic`). A supply often comes in through
+   a transistor (reverse polarity, a load switch), and the capacitor of the IC behind is drawn between the two. The
+   transistor only passes the current on. So neither it nor a resistor network owns a capacitor when an IC of its sheet
+   has a supply pin on the net. Without pin types, any pin of a U or an IC counts; an input that only senses the net
+   does not. With no such IC, the transistor keeps it, as before: the capacitor after a load switch that feeds a card
+   socket.
+   - On a private board, the 10 µF of the two inputs of a power multiplexer go from 13.0 and 4.0 mm to 0.4 and 0.5 mm of
+     its pins (the designer: 0.6 and 0.6), and no pin is left without a capacitor (one before).
+   - The price is on the same board. The capacitors take the room beside the IC, and the resistors of its dividers go
+     farther: two of them from 1.4 and 2.3 mm to 6.1 and 6.8. One more short track is left without room.
+   - Of the 2152 capacitors of 68 boards, 11 change their pin. For 8 of them the designer has the capacitor nearer the
+     new one.
 4. **Where each part goes**: a fast numpy filter (fine grid near, coarse far, × the 4 rotations of the part it serves)
    drops what overlaps, leaves the board, steps on foreign copper or a keepout, or breaks a `zone`/`outside`/`barrier`.
    Stepping on another pin's exit (1 mm in front of its tip) and missing a `near` are penalised (100 per mm: rules beat
@@ -628,7 +640,9 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    detour or two vias. After F43, a part placed in this run whose track still crosses another one is placed again
    together with the other one, if it moved in this run too, and with each of those of the pins within 30° of its own,
    both in either order; the pair stays the way it costs least, if that is less than now and no capacitor within 6 mm
-   ends up blocked. One part at a time cannot reorder two: each one's site is taken by the other. On a private board,
+   ends up blocked. Nor does the pair stay if it leaves a capacitor more than 2 mm farther from its pin for a part that
+   is not one (F84): on a private board, a capacitor at 0.4 mm from its pin gave its site to a resistor and ended at
+   4.1 mm. One part at a time cannot reorder two: each one's site is taken by the other. On a private board,
    the input capacitor of pin 21 of a QFN stayed on its right, its rail going on to its source, with the inductor and
    the capacitors of pins 22-24 below it; and the capacitor of pin 5 went behind the TCXO, across its track, because
    the sites below crossed the tracks of pins 6 and 7. In `conservative`, a part that complies where it is does not
@@ -994,6 +1008,10 @@ times including reading the board.)
   placed as before. To a connector, or to inputs only, one bidirectional pin is enough (F83).
 - A `near` that names only the IC ("R56 within 1 mm of U1") leaves the resistor beside it, not at its pin: two are 9 and
   11 mm from theirs on a private board. Name the pin (`U1:53`), or drop the rule and see where F83 puts it.
+- A transistor is known by its reference (Q): one called T or TR, or two in a package called U, may still keep the
+  capacitor of an IC (F84).
+- Several dividers read by neighbouring pins 0.5 mm apart are placed one resistor at a time: the first one stands in
+  front of the pins of the others, and those end 5 to 7 mm away. A designer lays them side by side (seen in F84).
 - The resistor of an RC filter (F82) is known by being the only one on the net of its capacitor. With two there, or with
   a second capacitor in series, they are placed by track length.
 - The resistor that sets a pin (F80) is known by being alone on it: one in series with a capacitor, or two in series or
@@ -1143,3 +1161,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F81 | placing the largest private board (279 parts) from scratch took over 20 minutes. More than a quarter of it (up to half, on smaller boards) went into checking in full every site where a part might go, to use the cheapest few, and into computing again what had not changed | only the cheapest sites are checked in full, and what does not change is kept (see [Performance](#performance)); the result is the same, bit by bit |
 | F82 | placed from scratch, the resistors of three of the four RC filters of an ADC went 5, 19 and 20 mm from their capacitors on a private board (the designer: 1.9, 1.1 and 4.9), and one of PRUEBA_INA 14 mm (1.6): only the capacitor had a criterion (F75), and for track length any point of the line is the same for the resistor | the resistor pulls to its capacitor, like the parts that belong at a pin, and the capacitor is placed just before it. Not one to ground, in parallel with the capacitor, nor an LED's |
 | F83 | placed from scratch without their hand-written rules, the seven resistors in series between a processor and a connector went up to 59 mm from their pins on a private board: the pins are bidirectional, and F75 asks for an output. With them at their pins, on a denser board the only capacitor of a supply pin lost its site: without one within 5 mm, it was placed after every resistor | a resistor of up to 120 Ω goes to the only pin that can drive its line (a bidirectional one, with a connector or only inputs at the other end), unless it has a `near`. The first capacitor of the pin a rule names takes its reserve site in its turn |
+| F84 | placed from scratch, the 10 µF of the two inputs of a power multiplexer went to the transistors those come through, 13 and 4 mm from its pins on a private board (the designer: 0.6): the schematic draws them nearer the transistors. On another one, a capacitor well placed gave its site to a resistor, to uncross two tracks, and ended 4.1 mm from its pin | a transistor or a resistor network does not own a capacitor if an IC of its sheet has a supply pin on its net. To uncross two tracks, a capacitor does not end more than 2 mm farther from its pin for a part that is not one |
