@@ -232,6 +232,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
     placed = [h for h in board.footprints if h.ref not in movable]
     exempt = set(overlap_exempt(rules)[0])
     assigned = dict(decoupling_rules(board, rules))          # F48: with what the "near" rules say
+    named = set(assigned)                                    # F83: the capacitors whose pin a rule says
     obst = _Obstacles(placed, exempt)
     raster = Raster(board, exclude=movable, edge=EDGE_MM)   # copper of what is already placed (+ usable area without the edge)
     interior = board.outline.buffer(-EDGE_MM) if board.outline is not None else None
@@ -526,6 +527,16 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                 why[ref] = why[ref].split(";")[0] + f"; does not fit next to the other pin: stays with {assigned[ref]}"
                 r = _place_one(current, current.nets(), pend[ref], ob, interior, assigned, served, restr, raster,
                                claimed=claimed)
+            if r is None and ref in named and not conservative and tuple(assigned[ref].split(":", 1)) not in served:
+                # F83: the first capacitor of the pin a rule names for it, without a site within DECOUPLING_RADIUS - 1,
+                # takes one now where it still decouples it, not after every resistor (a private board: a resistor that
+                # went to its own pin sent it from 5.6 to 6.9 mm). Without a rule, another pin may suit it better
+                nets, h = current.nets(), pend[ref]
+                pins = _target_pins(current, nets, h, _decoupling_of(h, nets, assigned), assigned, served)
+                r = _place_one(current, nets, h, ob, interior, assigned, served, restr, raster, reserve=True)
+                if r is not None:
+                    r = (r[0], _as_reserve(pins, r[0], r[3]), *r[2:]) \
+                        if _pin_distance(current, [k for k, _ in pins], r[0]) <= DECOUPLING_RADIUS else None
             if r is None:
                 rest.append(ref)
                 continue
@@ -588,9 +599,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
             reasons[ref] = _no_site(pins)
             continue
         cand, _, detail, pin, _ = r
-        d = min(math.dist((cand.x, cand.y), t) for _, t in pins)          # like the filter: the centre, to the tip
-        reason = (f"decoupling of {where}: does not fit at ≤ {DECOUPLING_RADIUS - 1:g} mm (centre to pin tip); "
-                  f"as a reserve, {d:.1f} mm from {pin[0]}:{pin[1]}")
+        reason = _as_reserve(pins, cand, pin)
         if ref in why:
             reason = f"where it was: {why[ref]} → {reason}"
         placed.append(cand)
@@ -2146,6 +2155,13 @@ def _the_other_way_round(board: Board, footprints: list[Footprint], i: int, assi
             raster.lift(rm[0])
         raster.put(m)
     return None
+
+
+def _as_reserve(pins: list, h: Footprint, pin: tuple[str, str]) -> str:
+    """Why `h` is where it is: as a reserve (F20) of one of `pins`, those of `_target_pins`."""
+    d = min(math.dist((h.x, h.y), t) for _, t in pins)                    # like the filter: the centre, to the tip
+    return (f"decoupling of {', '.join(f'{k[0]}:{k[1]}' for k, _ in pins)}: does not fit at ≤ "
+            f"{DECOUPLING_RADIUS - 1:g} mm (centre to pin tip); as a reserve, {d:.1f} mm from {pin[0]}:{pin[1]}")
 
 
 def _pin_distance(board: Board, keys: list[tuple[str, str]], h: Footprint) -> float:

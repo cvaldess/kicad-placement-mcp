@@ -36,6 +36,7 @@ WEIGHT = {"pin": 1.5, "rail": 1.0, "signal": 1.0, "power": 0.7, "on_path": 0.5,
 HOME = {"drives": "next to {}, which drives it", "joins": "between the pins it joins, {}",   # F75 (`home_pin`)
         "serves": "next to the pin it serves, {}", "reads": "next to the pin that reads its node, {}",   # F77
         "protects": "where the line it protects comes in, {}",                                           # F79
+        "only": "next to {}, the only pin that can drive its line",                                       # F83
         "filters": "next to the capacitor it makes an RC with, {}",                                      # F82
         "sets": "next to the pin it sets, {}"}                                                           # F80
 BLOCKING = 2.0             # mm of cost if the part itself gets in the way of a path

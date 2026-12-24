@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F82 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F83 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
@@ -373,8 +373,8 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    pad pulls to its pin like a feedback resistor's (weight 3):
    - a resistor of up to 120 Ω in series with a line, at the only pin that drives it, by the types of the pins (output
      or tri-state on one side, none on the other). It ends the line at its source; a 0 Ω one is the place left for it
-     (F80: at first, only from 10 Ω up). Between two bidirectional pins, or a
-     bidirectional pin and a connector, there is no telling which end drives, and it is placed as before;
+     (F80: at first, only from 10 Ω up). Between two bidirectional pins there is no telling which end drives, and it is
+     placed as before. A bidirectional pin and a connector: F83, below;
    - a resistor in series with the gate or base of a transistor, at that pin (F24 is the one from the gate to ground);
    - a capacitor between two pins of one IC, at both: the bootstrap one of a buck, the filter of a differential input;
    - a capacitor to ground on the net of a single IC pin that reads it or hangs from it: the RC filter of an ADC input,
@@ -474,6 +474,35 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    from 10.0 to 0.7 mm, and the signal tracks of the other board are 0.2 % longer. The most crowded one gains: 7 tracks
    left out instead of 10, 1 narrow pass instead of 2, and 2 more crossings. In `conservative` only one resistor
    changes, on two boards that share it: its rule asks for 1 mm, it stays at 1.5 as before, and it is turned.
+   **The only pin that can drive a line** (F83, `verify._only_driver`). The lines of a microcontroller are bidirectional
+   in its symbol, so F75 left out most of the resistors in series between a processor and a connector. On a private
+   board seven of them had a `near` each, written by hand. Placed from scratch without those rules, two went 59 mm from
+   their pins, and none of the seven complied. Now a resistor of up to 120 Ω goes to the pin if that pin is the only
+   bidirectional one on its side and nothing else can drive the line: at the other end there is a connector, or only
+   inputs. A 0 Ω one, only with a connector: between two chips it is a link, and designers put it at either end.
+   - Not if another pin of a chip on the line is an output or does not say what it is, nor with a transistor or a
+     button.
+   - It goes before F82: a series resistor may have a small capacitor of the line at its far end.
+   - If the resistor has any `near`, the rule rules. The parts with a `near` go before the decoupling. When this pulled
+     them to their pins as well, they took the room of the capacitors of the supply pins next to them.
+
+   On 68 boards there are 95 such resistors, on 8 of them: 65 are within 5 mm of the pin and 84 within 10. More than
+   half are on one board, vme-wren, and all 50 are within 9.
+   - On that private board the seven now comply without their rules (score 1858 → 641; with them, 640 → 641).
+   - On a denser one with the same circuit, three without a rule went from 21.5, 18.0 and 5.8 mm to 5.6, 5.3 and 1.4.
+     The seven rules are still needed there: without them the score improves (1286 → 855), but none complies, by 0.2 to
+     3.7 mm.
+   - The price is on a backplane whose designer has four of them by the connectors, 19 to 125 mm from the chip. They now
+     go 2 to 6 mm from it (7 to 11 before), and one more short track is left without room.
+   - The other six comparison boards do not change.
+
+   **A capacitor named by a rule does not go last** (F83). A capacitor without a site within 5 mm of its pin waited, to
+   be placed as a reserve (F20) after every resistor. On that dense board, the only capacitor of a supply pin had a site
+   left at 5.6 mm, by chance. When a resistor went to its own pin it took that site, the capacitor went to 6.9 mm, and
+   beyond 6 it no longer counts as the decoupling of the pin. Now, if a rule says its pin and it is the first one of
+   that pin, it takes its reserve site in its turn, if that is within 6 mm. Doing it for every capacitor, rule or not,
+   gave one more pin its capacitor on a private board, but took another one from 0.7 to 6.9 mm from its pin and a
+   feedback resistor of a converter more than 5 mm from its own. In `conservative` nothing changes.
 2. **Which pin each capacitor decouples** (F13): maximum matching pin ↔ capacitor (augmenting paths, closest first) plus
    swaps that shorten; the rest to their nearest pin. Power pins are `power_in`/`power_out` of ICs (not connectors) and
    all pins of a source (a regulator, or a converter without pin types that touches two power nets). A resistor
@@ -961,8 +990,10 @@ times including reading the board.)
 - Test points move only by rule; they need their own criterion (pairs, "pad on the track").
 - Rules that depend on a track ("next to the RMII track") and routing notes are not modelled.
 - With a thermistor (TH1) in a divider, its resistor is placed by track length (F77). Which pin drives a line is known
-  only by the types of the pins: without them (a KiCad 5 board, or symbols with all their pins bidirectional) a series
-  resistor is placed as before.
+  only by the types of the pins: without them (a KiCad 5 board), or between two bidirectional pins, a series resistor is
+  placed as before. To a connector, or to inputs only, one bidirectional pin is enough (F83).
+- A `near` that names only the IC ("R56 within 1 mm of U1") leaves the resistor beside it, not at its pin: two are 9 and
+  11 mm from theirs on a private board. Name the pin (`U1:53`), or drop the rule and see where F83 puts it.
 - The resistor of an RC filter (F82) is known by being the only one on the net of its capacitor. With two there, or with
   a second capacitor in series, they are placed by track length.
 - The resistor that sets a pin (F80) is known by being alone on it: one in series with a capacitor, or two in series or
@@ -1111,3 +1142,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F80 | the resistor that sets the current limit of a pin went 10 mm from it (the designer: 2.5), as its other pad finds ground anywhere; two 0 Ω in series with the outputs of a PHY went 11.6 and 17.5 mm from them (4.7 and 2.8); and values with the name of a library ("R0402_10K_1%") were read as 0.04 Ω | a resistor to ground alone on the net of an IC pin goes at that pin; the series ones go to their driver from 0 Ω up; those values are read. A part that a "near" of 2 mm or less already puts at a pin is not pulled any harder |
 | F81 | placing the largest private board (279 parts) from scratch took over 20 minutes. More than a quarter of it (up to half, on smaller boards) went into checking in full every site where a part might go, to use the cheapest few, and into computing again what had not changed | only the cheapest sites are checked in full, and what does not change is kept (see [Performance](#performance)); the result is the same, bit by bit |
 | F82 | placed from scratch, the resistors of three of the four RC filters of an ADC went 5, 19 and 20 mm from their capacitors on a private board (the designer: 1.9, 1.1 and 4.9), and one of PRUEBA_INA 14 mm (1.6): only the capacitor had a criterion (F75), and for track length any point of the line is the same for the resistor | the resistor pulls to its capacitor, like the parts that belong at a pin, and the capacitor is placed just before it. Not one to ground, in parallel with the capacitor, nor an LED's |
+| F83 | placed from scratch without their hand-written rules, the seven resistors in series between a processor and a connector went up to 59 mm from their pins on a private board: the pins are bidirectional, and F75 asks for an output. With them at their pins, on a denser board the only capacitor of a supply pin lost its site: without one within 5 mm, it was placed after every resistor | a resistor of up to 120 Ω goes to the only pin that can drive its line (a bidirectional one, with a connector or only inputs at the other end), unless it has a `near`. The first capacitor of the pin a rule names takes its reserve site in its turn |

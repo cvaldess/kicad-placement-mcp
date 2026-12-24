@@ -3899,3 +3899,162 @@ def test_f82_prueba_ina():
     hs = done.by_ref()
     mm = {r: hs[r].pads[1].polygon().distance(hs[c].pads[0].polygon()) for r, c in rc.items()}
     assert not no_room and max(mm.values()) < 2.0, mm
+
+
+# ------------------------------------------------------------------ F83
+
+ONLY = ["1 U1:1 only"]
+OUT_J1 = ("J1", "OUT", "GND", "")
+
+
+@pytest.mark.parametrize("value, kind, far, extra, homes", [
+    ("33", "bidirectional", "OUT", (OUT_J1,), ONLY),                         # a line of a bus that leaves the board
+    ("0R", "bidirectional", "OUT", (OUT_J1,), ONLY),                         # the place left for one
+    ("120", "bidirectional", "OUT", (OUT_J1,), ONLY),
+    ("1k", "bidirectional", "OUT", (OUT_J1,), None),                         # the protection of a pin
+    ("DNP", "bidirectional", "OUT", (OUT_J1,), None),
+    ("33", "input", "OUT", (OUT_J1,), None),
+    ("33", "passive", "OUT", (OUT_J1,), None),                               # it does not say what it is
+    ("33", "open_collector", "OUT", (OUT_J1,), None),
+    ("33", "power_out", "OUT", (OUT_J1,), None),
+    ("33", "output", "OUT", (OUT_J1,), ["1 U1:1 drives"]),                   # F75
+    ("33", "bidirectional", "IN", (), ONLY),                                 # only an input
+    ("0R", "bidirectional", "IN", (), None),                                 # a link: it may go at either end
+    ("33", "bidirectional", "IO", (), None),                                 # either end may drive it
+    ("33", "bidirectional", "IO", (("J1", "IO", "GND", ""),), None),
+    ("33", "bidirectional", "NOWHERE", (), None),
+    ("33", "bidirectional", "IN", (("SW1", "IN", "GND", ""),), None),
+    ("33", "bidirectional", "IN", (("Q1", "IN", "GND", ""),), None),
+    ("33", "bidirectional", "OUT", (OUT_J1, ("J2", "LINE", "GND", "")), None),              # a connector at each end
+    ("33", "bidirectional", "OUT", (OUT_J1, ("TP1", "LINE", "", ""), ("D1", "OUT", "GND", "ESD5Z5.0T1G")), ONLY),
+    ("33", "bidirectional", "OUT", (OUT_J1, ("U3", "OUT", "GND", "USBLC6-2SC6")), ONLY),    # a protection of 6 pads
+    ("33", "bidirectional", "OUT", (OUT_J1, ("D3", "OUT", "GND", "BAT54S")), ONLY),
+    ("33", "bidirectional", "OUT", (OUT_J1, ("RN1", "OUT", "+3V3", "4k7")), ONLY),
+    ("33", "bidirectional", "OUT", (OUT_J1, ("U3", "OUT", "GND", "")), None),               # a pin without a type
+    ("33", "bidirectional", "OUT", (OUT_J1, ("C1", "OUT", "GND", "10p")), ONLY),            # before F82
+])
+def test_f83_the_only_pin_that_can_drive_the_line(value, kind, far, extra, homes):
+    """OUT reaches nothing but what `extra` has on it, IN an input of U2 and IO a bidirectional pin."""
+    def part(ref, a, z, at, v):
+        h = _r(ref, a, z, 26, at, v)
+        more = 4 if ref in ("U3", "D3", "RN1") else 0
+        return replace(h, pads=h.pads + [replace(h.pads[0], number=str(3 + k), net="", y=at + 1 + k)
+                                         for k in range(more)])
+
+    b = _f75_board(_r("R1", "LINE", far, 20, 30, value),
+                   *(part(r, p, q, 24 + 3 * i, v) for i, (r, p, q, v) in enumerate(extra)),
+                   types=(kind, "input", "input", "input"), far=("input", "bidirectional"))
+    b = replace(b, footprints=[replace(h, pads=[replace(q, net={"OUT": "IN", "X": "IO"}.get(q.net, q.net))
+                                                for q in h.pads]) if h.ref == "U2" else h for h in b.footprints])
+    assert _f75_homes(b).get("R1") == homes
+
+
+@pytest.mark.parametrize("line, far, homes", [
+    ({"U1:1": "bidirectional"}, {}, ONLY),
+    ({"U1:1": "bidirectional", "U2:1": "bidirectional"}, {}, None),                  # two on the same side
+    ({"U1:1": "bidirectional"}, {"U2:1": "open_collector"}, None),                   # an interrupt
+    ({"U1:1": "bidirectional"}, {"U2:1": "power_out"}, None),
+    ({"U1:1": "bidirectional"}, {"U2:1": "tri_state", "U2:2": "tri_state"}, None),   # two chips drive it in turns
+    ({"U1:1": "bidirectional"}, {"U2:1": "input", "U2:2": "input"}, ONLY),
+])
+@pytest.mark.parametrize("turned", [False, True])
+def test_f83_what_else_drives_it(line, far, homes, turned):
+    """A line from U1 to a connector, with other pins on it; the resistor, either way round."""
+    ends = ("OUT", "LINE") if turned else ("LINE", "OUT")
+    b = _f75_board(_r("R1", *ends, 20, 30, "33"), _r("J1", "OUT", "GND", 26, 24, ""))
+    at = {**{k: ("LINE", t) for k, t in line.items()}, **{k: ("OUT", t) for k, t in far.items()}}
+    pads = lambda h: [replace(q, net=at[k][0], pin_type=at[k][1]) if (k := f"{h.ref}:{q.number}") in at
+                      else replace(q, net="") if q.net != "GND" else q for q in h.pads]
+    b = replace(b, footprints=[replace(h, pads=pads(h)) if h.ref in ("U1", "U2") else h for h in b.footprints])
+    assert _f75_homes(b).get("R1") == (homes and [homes[0].replace("1", "2", 1) if turned else homes[0]])
+
+
+def _f83_line(at, value="33"):
+    """The bidirectional pin 1 of U1 and a connector 28 mm away, with a resistor between them."""
+    b = _f75_board(_r("R1", "LINE", "OUT", *at, value), _r("J1", "OUT", "GND", 37, 30, ""),
+                   types=("bidirectional", "input", "input", "input"))
+    return replace(b, footprints=[h for h in b.footprints if h.ref != "U2"])
+
+
+def test_f83_a_near_rules():
+    """A rule on the resistor is what counts, whatever it names: the parts with a "near" go before the decoupling, and
+    at their pins they took the room of its capacitors on a private board."""
+    b = _f83_line((20, 30))
+    near = lambda a, z, mm: {"constraints": [{"type": "near", "a": a, "b": z, "max": mm}]}
+    for rules in (near("R1", "U1", 1), near("U1", "R1", 5), near("R1", "U1:1", 5), near("R1", "J1", 3)):
+        assert not _f75_homes(b, rules)
+    assert _f75_homes(b, near("J1", "U1", 40)) == {"R1": ONLY}
+
+
+def test_f83_it_goes_to_its_pin():
+    """F83 (a private board): of the resistors in series between the pins of a processor and its connectors, placed
+    without rules, one went 59 mm from its pin. Here it went 5.4 mm from it; now 0.6."""
+    from kicad_placement.place import place
+    done, placed, no_room = place(_f83_line((28, 8)), {})
+    hs = done.by_ref()
+    assert not no_room and hs["R1"].pads[0].polygon().distance(hs["U1"].pads[0].polygon()) < 1.2
+    assert [c.reason for c in placed] == ["next to U1:1, the only pin that can drive its line"]
+
+
+@pytest.mark.parametrize("at, moves", [((12.0, 16.0), False), ((15.5, 25.0), True)])
+def test_f83_conservative(at, moves):
+    from kicad_placement.place import place
+    done, _, _ = place(_f83_line(at), {}, movable={"R1"}, conservative=True)
+    r1 = done.by_ref()["R1"]
+    assert ((r1.x, r1.y, r1.angle) != (*at, 0)) == moves
+
+
+def _f83_aisle(start=11.3):
+    """U1 with its supply pin and a bidirectional one facing an aisle for one part, that starts 5 mm from them: only its
+    first site is still within 6 mm of the supply pin."""
+    def pin(n, net, x, y, kind):
+        return Pad(n, net, x, y, 1.0, 0.5, 0, "rect", "smd", ("F.Cu",), pin_type=kind)
+
+    def wall(ref, x0, y0, x1, y1):
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        return Footprint(ref, "", "Block", x, y, 0, "F",
+                         [Pad("1", "", x, y, 0.4, 0.4, 0, "rect", "smd", ("F.Cu",))], box(x0, y0, x1, y1))
+
+    u1 = Footprint("U1", "", "SOT-23-5", 5, 20, 0, "F",
+                   [pin("1", "VDD", 6.6, 20, "power_in"), pin("2", "SIG", 6.6, 21, "bidirectional"),
+                    *(pin(str(i), "GND", 3.4, 16 + i, "power_in") for i in (3, 4, 5))], box(2.9, 18, 7.1, 22))
+    walls = [wall("M1", 0.6, 0.6, 20, 17.9), wall("M2", 0.6, 22.1, 20, 39.4), wall("M3", 7.3, 18, start, 22),
+             wall("M4", start, 17.9, 20, 19.55), wall("M5", start, 20.45, 20, 22.1), wall("M6", 0.6, 17.9, 2.8, 22.1)]
+    return Board("f83", "0", [u1, *walls, _r("J1", "OUT", "GND", 37, 20.5, ""), _r("C1", "VDD", "GND", 30, 10, "100n"),
+                              _r("R1", "SIG", "OUT", 30, 14, "33")], box(0, 0, 40, 40))
+
+
+def test_f83_the_capacitor_of_a_rule_does_not_go_last():
+    """A capacitor without a site within 5 mm of its pin went after every resistor, as a reserve. On a private board,
+    the only one of a supply pin had a site left at 5.6 mm by chance, until a resistor went to its own pin (F83) and
+    took it: 6.9 mm, and the pin without decoupling. With its pin said by a rule, it takes that site in its turn. Not
+    without a rule: on another private board, that took a capacitor of another pin from 0.7 to 6.9 mm."""
+    from kicad_placement.place import place
+    b, rules = _f83_aisle(), {"decoupling": {"C1": "U1:1"}}
+    done, placed, no_room = place(b, rules, movable={"C1", "R1"})
+    hs, why = done.by_ref(), {c.ref: c.reason for c in placed}
+    assert not no_room and verify(done, rules).no_decoupling == [] and hs["C1"].x < hs["R1"].x
+    assert why["C1"] == "decoupling of U1:1: does not fit at ≤ 5 mm (centre to pin tip); as a reserve, 5.4 mm from U1:1"
+    done, _, _ = place(b, {}, movable={"C1", "R1"})
+    assert done.by_ref()["R1"].x < done.by_ref()["C1"].x
+
+
+def test_f83_only_the_first_capacitor_of_the_pin():
+    """A second one waits for the resistors, as before: here the wall before U1 is a large capacitor of that pin."""
+    from kicad_placement.place import place
+    b = _f83_aisle()
+    c2 = replace(_r("C2", "VDD", "GND", 9.3, 20, "10u"), courtyard=box(7.3, 18, 11.3, 22))
+    b = replace(b, footprints=[c2 if h.ref == "M3" else h for h in b.footprints])
+    done, _, _ = place(b, {"decoupling": {"C1": "U1:1", "C2": "U1:1"}}, movable={"C1", "R1"})
+    assert done.by_ref()["R1"].x < done.by_ref()["C1"].x
+
+
+def test_f83_nor_where_it_would_not_decouple_its_pin():
+    """With the aisle 1 mm farther, its first site is 6.9 mm from the pin: it waits. In `conservative` it stays where it
+    was, as before."""
+    from kicad_placement.place import place
+    rules = {"decoupling": {"C1": "U1:1"}}
+    done, _, _ = place(_f83_aisle(12.3), rules, movable={"C1", "R1"})
+    assert done.by_ref()["R1"].x < done.by_ref()["C1"].x
+    done, _, _ = place(_f83_aisle(), rules, movable={"C1", "R1"}, conservative=True)
+    assert (done.by_ref()["C1"].x, done.by_ref()["C1"].y) == (30, 10)

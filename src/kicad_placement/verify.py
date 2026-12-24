@@ -1485,6 +1485,8 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     - "drives": a resistor of up to SERIES_OHMS in series with a line, at the only pin that drives it, also a 0 Ω one,
       the place left for it (F80). The types of the pins say which: with two bidirectional ends (or without types) there
       is no telling, and none is chosen;
+    - "only": the same with no output on the line, at the only pin that can drive it: a bidirectional one with a
+      connector or only inputs at the other end (F83, `_only_driver`);
     - "sets": the resistor that sets a pin from ground, alone on its net (F80, `_setter`);
     - "filters": the resistor of an RC, at its capacitor, not at a pin (F82, `_filter_of`);
     - "joins": a capacitor between two pins of one IC (a bootstrap one, the filter of a differential input);
@@ -1512,7 +1514,7 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
             ic, q = out[0]
             if q.pin_type in DRIVES and ic.size >= 3 and not is_connector(ic):
                 return ((p.number, ic.ref, q.number, "drives"),)
-        return _filter_of(h, nets)
+        return _only_driver(h, nets) or _filter_of(h, nets)
     if h.ref[:1] == "R" and h.ref[1:2].isdigit() and len(h.pads) == 2:
         return _reader(h, nets) or _setter(h, nets) or _filter_of(h, nets)
     if len(h.pads) == 2 and is_protection(h):
@@ -1641,6 +1643,36 @@ def _setter(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     return ()
 
 
+def _only_driver(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
+    """F83: the only pin that can drive the line that resistor `h`, of up to SERIES_OHMS, is in series with, when no
+    output says it: one bidirectional pin of an IC, alone on its side, with a connector or only inputs on the other. A
+    0 Ω one between a pin and an input is a link that may be left out, and goes with either."""
+    value = ohms(h.value)
+    if value is None or value > SERIES_OHMS:
+        return ()
+    sides = []
+    for p in h.pads:
+        ics, comes, inputs = [], False, 0
+        for x, q in nets.get(p.net, []):
+            if x.ref == h.ref or is_protection(x):
+                continue
+            if _comes_in(x):
+                comes = True
+            elif x.ref[:1] == "Q" or _BUTTON.match(x.ref):
+                return ()
+            elif q.pin_type == "bidirectional":
+                ics.append((x, q))
+            elif q.pin_type == "input":
+                inputs += 1
+            elif x.size >= 3 and not is_resistor_array(x) and x.ref[:1] != "D":
+                return ()                  # an output, or a pin that does not say what it is
+        sides.append((p, ics, comes, inputs))
+    for (p, ics, comes, _), (_, others, far, inputs) in (sides, sides[::-1]):
+        if len(ics) == 1 and not comes and not others and (far or (inputs and value > 0)):
+            return ((p.number, ics[0][0].ref, ics[0][1].number, "only"),)
+    return ()
+
+
 def _filter_of(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     """F82: the capacitor to ground that resistor `h`, of FILTER_OHMS or more, makes an RC with: the filter of a line,
     or the delay of a reset pin from a supply. `h` is the only resistor on that node, and no pin drives or feeds it.
@@ -1686,8 +1718,9 @@ def mark_homes(board: Board, rules: dict | None = None) -> Board:
     """F75: each part that goes at a pin learns which one from the whole board (`Footprint.homes`, `_homes`), as the
     placer works with partial ones. Not a part of a matching network (M9), nor one that a "near" ties to something else
     or a "decoupling" rule to a pin: the rules rule. Nor one that a "near" already puts at a pin, by its number and
-    within AT_PIN (F80): pulling harder than that took the room of its neighbours. A pair (F64) goes where its two parts
-    would, if they agree."""
+    within AT_PIN (F80): pulling harder than that took the room of its neighbours. Nor an "only" one with any "near"
+    (F83): those go before the decoupling, and at the pins they took the room of its capacitors. A pair (F64) goes where
+    its two parts would, if they agree."""
     nets = board.nets()
     network = {r for c in rf_chains(board, nets) for r in (x.ref for x in c.parts())}
     tied: dict[str, set[str]] = {}
@@ -1704,6 +1737,8 @@ def mark_homes(board: Board, rules: dict | None = None) -> Board:
         if ref in network or ref in fixed or ref in pinned:
             return ()
         homes = _homes(h, nets)
+        if ref in tied and any(x[3] == "only" for x in homes):
+            return ()
         return homes if tied.get(ref, set()) <= {ic for _, ic, _, _ in homes} else ()
 
     out = []
