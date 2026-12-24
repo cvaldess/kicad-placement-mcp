@@ -291,7 +291,7 @@ wheels = [
 
 [[package]]
 name = "kicad-placement-mcp"
-version = "0.1.0a25"
+version = "0.1.0a26"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "kicad-python" },
@@ -300,21 +300,21 @@ dependencies = [
     { name = "pillow" },
     { name = "shapely" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7c/e6/4b14b0281a3965d41a31ba3ca3fb771b78e755166f1306f8a1cab6fd2534/kicad_placement_mcp-0.1.0a25.tar.gz", hash = "sha256:f4092fb98747a54b261352503ed266b7c353ba0c148a385522301a588b67382a", size = 321073, upload-time = "2026-12-24T03:02:17.036Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e7/e3/4f7b9c5323d9e218c7a6d64fa1be0bc07696d05b7f8a82d73c570d2dba1c/kicad_placement_mcp-0.1.0a26.tar.gz", hash = "sha256:75323033240a36e60fa8291a677b3f4122c0211353d163cb2eb7b9a9b3071633", size = 326719, upload-time = "2026-12-24T19:39:36.111Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9b/88/7650b79a5b30c74ec226b465b240c41bf26142f2d36e73f0d1b6c624af27/kicad_placement_mcp-0.1.0a25-py3-none-any.whl", hash = "sha256:5ecc5ae7fbdd48ce579fa21f29c672e4133a0bf9605f028e759db0688cff7bcd", size = 221367, upload-time = "2026-12-24T03:02:15.874Z" },
+    { url = "https://files.pythonhosted.org/packages/76/9f/9f46edabc8510b3511e1a7acb7e12174d768f7a9850a610dc53d24ac2095/kicad_placement_mcp-0.1.0a26-py3-none-any.whl", hash = "sha256:6384f1789ccabaf3f7d3cb9dd5d6de531a35b498b3ba6143d28f332681c25bbd", size = 222853, upload-time = "2026-12-24T19:39:34.917Z" },
 ]
 
 [[package]]
 name = "kicad-placement-plugin"
-version = "0.1.0a25"
+version = "0.1.0a26"
 source = { virtual = "." }
 dependencies = [
     { name = "kicad-placement-mcp" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "kicad-placement-mcp", specifier = "==0.1.0a25" }]
+requires-dist = [{ name = "kicad-placement-mcp", specifier = "==0.1.0a26" }]
 
 [[package]]
 name = "kicad-python"
