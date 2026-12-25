@@ -734,14 +734,32 @@ def _switch_node(net: str, nets) -> bool:
 
 def switched_outputs(net: str, nets) -> list[tuple[Footprint, Pad]]:
     """Inductor pads on `net` whose other pad is an IC's switch node: a buck's output (F19: the inductor behind the
-    buck's SW). That is where its output capacitors go, even though it is not an IC pin."""
+    buck's SW). That is where its output capacitors go, even though it is not an IC pin.
+    F86: also when the switch node looks like a supply, by the type of the pin (SW as power_out) or by its name (5V_SW):
+    there, the mark of the inductor tells (`mark_switch`). Not if the converter feeds its own IC (a supply pin of it on
+    `net`, not a tap): the load is inside, and the capacitors go at its pins (F55)."""
     out = []
-    for hh, p in nets.get(net, []):
+    members = nets.get(net, [])
+    for hh, p in members:
         if _is_inductor(hh) and rf_choke(hh, nets) is None:
             other = hh.pads[1] if hh.pads[0] is p else hh.pads[0]
-            if other.net != net and _switch_node(other.net, nets):
+            if other.net != net and (_switch_node(other.net, nets) or _output_pad(hh, p) and not any(
+                    x.ref == hh.loop[0] and q.pin_type in ("power_in", "power_out") and q.number not in x.taps
+                    for x, q in members)):
                 out.append((hh, p))
     return out
+
+
+def _output_pad(h: Footprint, p: Pad) -> bool:
+    """F86: is `p` the pad of a converter's inductor away from its switch node (`mark_switch`)?"""
+    return bool(h.loop and h.switch_pads) and p.number not in h.switch_pads
+
+
+def converter_output(net: str, nets) -> bool:
+    """F86: `net` is the output of a converter, whatever its name: the pad of its inductor away from the switch node.
+    Named after the part (U4_VOUT, on to the rail through a 0 Ω), it did not count as a supply, and its output
+    capacitors were placed last, as plain parts. Only the placer asks: `measure` and `orient` see it as before."""
+    return any(_output_pad(hh, p) for hh, p in nets.get(net, []))
 
 
 def is_switcher(h: Footprint, nets) -> bool:
@@ -804,6 +822,9 @@ def mark_switch(board: Board) -> Board:
     out = {h.ref: h for h in board.footprints}
     for h in board.footprints:
         if not _is_inductor(h) or h.switch_pads is not None:
+            continue
+        if is_ferrite(h):                       # F86: a bead on a supply is no converter, even with L as its reference
+            out[h.ref] = replace(h, switch_pads=())
             continue
         sws = [(p, s) for p in h.pads if (s := switch_pin(h, p, nets)) is not None]
         out[h.ref] = replace(h, switch_pads=tuple(p.number for p, _ in sws))
@@ -979,9 +1000,13 @@ def rf_choke(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
 
 
 def is_ferrite(h: Footprint) -> bool:
-    """A ferrite bead: FB1, or an impedance at a frequency as its value ("600R@100MHz", "120Ω @ 100 MHz")."""
-    return len(h.pads) == 2 and ((h.ref[:2] == "FB" and h.ref[2:3].isdigit())
+    """A ferrite bead: FB1, or an impedance at a frequency as its value ("600R@100MHz", "120Ω @ 100 MHz"), or the part
+    number of a series of beads (F86: L1, a BLM21PG121SN)."""
+    return len(h.pads) == 2 and ((h.ref[:2] == "FB" and h.ref[2:3].isdigit()) or _BEADS.match(h.value) is not None
                                  or re.search(r"\d\s*(R|Ω|ohm)\s*@", h.value, re.I) is not None)
+
+
+_BEADS = re.compile(r"\s*(BLM\d|MPZ\d|MMZ\d|FBM[HJ]\d)", re.I)          # Murata, TDK (two), Taiyo Yuden
 
 
 FILTER_R_MAX = 100.0       # Ω: up to this, a resistor in series with a supply, feeding one IC's power pin, filters it (F56)
@@ -1308,7 +1333,9 @@ def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tu
     thick = is_bulk(h)
     every = _power_pins(net, nets, h) + rf_feeds(net, nets)          # M5: the choke of an RF stage, a consumer
     if thick:
-        every = every + switched_outputs(net, nets)
+        outputs = switched_outputs(net, nets)
+        senses = {x.loop[0] for x, p in outputs if _output_pad(x, p)}     # F86: a pin that only senses it is no place
+        every = [x for x in every if x[0].ref not in senses or x[1].pin_type in ("power_in", "power_out")] + outputs
     every = every + [x for x in tap_outputs(net, nets) if all(x[1] is not y[1] for y in every)]     # F49
     if not every:       # without an IC or buck on the net it is not decoupling: a normal passive, even if the schematic
         return [], []   # draws it next to a connector (BY1515: C19, an input one, goes with its "near" to D3, not 5 mm from J6:1)
@@ -1317,7 +1344,8 @@ def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tu
     if thick:
         owner, _ = schematic_owner(board, h, net, nets)
         if owner:
-            theirs = [x for x in every if x[0].ref == owner] \
+            theirs = [x for x in every if _output_pad(*x) and x[0].loop[0] == owner] \
+                or [x for x in every if x[0].ref == owner] \
                 or [x for x in tap_outputs(net, nets) if x[0].loop[0] == owner] \
                 or [(hh, p) for hh, p in nets.get(net, []) if hh.ref == owner and p.number not in hh.taps]   # F49
             return theirs, theirs

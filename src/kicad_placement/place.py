@@ -46,9 +46,9 @@ from .pairs import (beside as beside_each_other, find as find_pairs, flipped, jo
                     separated, sites as pair_sites, split, tied_by_rules, unjoined)
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
                      tie_shapes, gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
-                     fb_pin, gate_pin, pins_without_decoupling, decoupling_net, outside_zone, applicable,
-                     mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line, tee_margin,
-                     rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
+                     fb_pin, gate_pin, pins_without_decoupling, decoupling_net, converter_output, outside_zone,
+                     applicable, mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line,
+                     tee_margin, rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
                      Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing, switch_pin, mark_switch, mark_homes,
                      home_pin, decoupling_rules, loop_return, filter_feed, is_bridge, own_nets, separations,
                      separation, part_geom, _constraint, _mst)
@@ -1471,7 +1471,8 @@ def _no_site(pins) -> str:
 
 def _decoupling_of(h: Footprint, all_nets: dict, assigned: dict | None = None) -> str | None:
     """The net of `h` if it is a decoupling capacitor: a capacitor between ground and a power net, a reset net (F22), or
-    any net if the rules tie it to a pin ("decoupling": before, on a signal net, it was ignored without a word)."""
+    any net if the rules tie it to a pin ("decoupling": before, on a signal net, it was ignored without a word).
+    F86: also the output of a converter, by its inductor and not by its name, for a bulk capacitor."""
     if len(h.pads) != 2:
         return None
     a, b = h.pads
@@ -1482,7 +1483,9 @@ def _decoupling_of(h: Footprint, all_nets: dict, assigned: dict | None = None) -
         return None
     if assigned and h.ref in assigned:
         return pv.net
-    return pv.net if not h.not_decoupling and decoupling_net(pv.net, all_nets) else None   # F34
+    if h.not_decoupling:                                                                    # F34
+        return None
+    return pv.net if decoupling_net(pv.net, all_nets) or (is_bulk(h) and converter_output(pv.net, all_nets)) else None
 
 
 def _waits(pend: dict, assigned: dict) -> dict[str, str]:

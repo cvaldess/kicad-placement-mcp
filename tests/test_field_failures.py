@@ -4368,3 +4368,151 @@ def test_f85_a_row_of_pins_and_the_farthest_eight():
                  (16 - 2 * int(n) - k, y, 0)) for n, y in ys.items() for k in (0, 1)]
     got, = _f85_groups(Board("x", "", [u1, *rs], box(0, 0, 40, 40)), movable=[h.ref for h in rs])
     assert got == ([f"R{k}" for k in range(10, 2, -1)], [f"U1:{n}" for n in "12345"])
+
+
+def _f86_board(net="BUCK_OUT", sw="SW", kind="output", *more):
+    """U1, a buck at (20, 20), its GND, SW and VIN on the left as on a SOT-23-6 (pins 1 to 3), FB on the right (4);
+    `more`: other pins of it. L1 (4.7 µH) from `sw`, a pin of type `kind`, to `net`, its output, with C2 and C3 (22 µF)
+    and C4 (100 nF) on it; R1 (0 Ω) takes it on to +5V, where U2 is; C1 (10 µF) on VIN; R2 and R3, the divider of FB.
+    The passives start in a pile below the board."""
+    size = (1.0, 0.6)
+    u1 = Footprint("U1", "BUCK", "SOT", 20, 20, 0.0, "F",
+                   [_pin("1", "GND", 18.7, 19.05, "power_in", *size), _pin("2", sw, 18.7, 20, kind, *size),
+                    _pin("3", "VIN", 18.7, 20.95, "power_in", *size), _pin("4", "FB", 21.3, 20.95, "input", *size),
+                    *more], box(17.9, 18.3, 22.1, 21.7))
+    u2 = Footprint("U2", "LOAD", "SOT", 34, 8, 0.0, "F",
+                   [_pin("1", "+5V", 33, 8, "power_in"), _pin("2", "GND", 35, 8, "power_in"),
+                    _pin("3", "X", 34, 9, "input")], box(32, 7, 36, 10))
+    big = {"size": (1.0, 1.3), "pitch": 1.9}
+    parts = [u1, u2, _two("L1", "4u7", 5, (sw, net), (1.2, 3.0), 3.2, y=46),
+             _two("C1", "10u", 10, ("VIN", "GND"), **big), _two("C2", "22u", 14, (net, "GND"), **big),
+             _two("C3", "22u", 18, (net, "GND"), **big), _two("C4", "100n", 22, (net, "GND")),
+             _two("R2", "52k3", 28, (net, "FB")), _two("R3", "10k", 31, ("FB", "GND"))]
+    if net != "+5V":
+        parts.insert(-2, _two("R1", "0R", 25, (net, "+5V")))
+    return Board("x", "", parts, box(0, 0, 40, 50))
+
+
+def test_f86_the_output_of_a_converter_needs_no_power_name():
+    """F86 (a private board: two bucks whose outputs, U3_VOUT and U4_VOUT, go on to the rail through a 0 Ω). A net was a
+    supply by its name or by a power pin on it, and these have neither: their 22 µF were placed last, as plain parts,
+    their ground 7.8 and 13.2 mm from the converter's. The output of a converter is the pad of its inductor away from
+    the switch node, whatever its name: its bulk capacitors go there, the first one right after the inductor (F49)."""
+    from kicad_placement.place import place
+    done, placed, no_room = place(_f86_board(), {})
+    order = [c.ref for c in placed]
+    why = {c.ref: c.reason for c in placed}
+    assert no_room == [] and why["C2"].startswith("decoupling of L1:2") and why["C3"].startswith("decoupling of L1:2")
+    assert order.index("C1") < order.index("L1") < min(order.index("C2"), order.index("C3"))
+    assert max(order.index("C2"), order.index("C3")) < min(order.index(r) for r in ("C4", "R1", "R2", "R3"))
+    rep = verify(done)
+    (loop,) = rep.loops
+    assert loop["output"] in ("C2", "C3") and loop["output_mm"] <= 2.6                       # 3.45 mm before
+    s = rep.summary()
+    assert (s["overlaps"], s["decoupling_blocked"]) == (0, 0)
+
+
+def test_f86_only_the_bulk_capacitors_of_a_converters_output():
+    """F86: not the 100 nF (the inductor is no pin that needs it: a plain part, as before), nor a capacitor on the
+    switch node (a snubber), nor one behind an inductor that no converter drives (a filter), nor one a "near" ties to
+    something else (F34); and never without the inductor on the board, which is where they go."""
+    from dataclasses import replace as rep
+    from kicad_placement.place import _decoupling_of
+    from kicad_placement.verify import converter_output, mark_not_decoupling, mark_switch
+    b = _f86_board()
+    snubber = _two("C5", "1u", 34, ("SW", "GND"))
+    lc = [_two("L2", "4u7", 5, ("+5V", "AFTER"), (1.2, 3.0), 3.2, y=40), _two("C6", "22u", 14, ("AFTER", "GND"), y=40)]
+    b = mark_switch(rep(b, footprints=b.footprints + lc))
+    b = rep(b, footprints=b.footprints + [snubber])                          # after: on the switch node, it hides it
+    nets, hs = b.nets(), b.by_ref()
+    assert hs["L1"].switch_pads == ("1",) and hs["L2"].switch_pads == ()
+    assert [n for n in ("BUCK_OUT", "SW", "AFTER", "+5V", "GND") if converter_output(n, nets)] == ["BUCK_OUT"]
+    assert {c: _decoupling_of(hs[c], nets) for c in ("C2", "C3", "C4", "C5", "C6")} == \
+        {"C2": "BUCK_OUT", "C3": "BUCK_OUT", "C4": None, "C5": None, "C6": None}
+    near = mark_not_decoupling(b, {"constraints": [{"type": "near", "a": "C3", "b": "R1", "max": 1.0}]})
+    assert _decoupling_of(near.by_ref()["C3"], near.nets()) is None
+    alone = rep(b, footprints=[h for h in b.footprints if h.ref != "L1"])
+    assert _decoupling_of(hs["C2"], alone.nets()) is None
+    rf = [_two("L3", "4n7", 5, ("RFO", "RF1"), y=36), _two("C7", "DNP", 14, ("RF1", "GND"), y=36)]     # a matching
+    u1 = b.by_ref()["U1"]                                                                            # network, no buck
+    u1 = rep(u1, pads=[*u1.pads, _pin("5", "RFO", 21.3, 19.05, "output", 1.0, 0.6)])
+    match = mark_switch(rep(b, footprints=[u1, *(h for h in b.footprints if h.ref != "U1"), *rf]))
+    assert _decoupling_of(match.by_ref()["C7"], match.nets()) is None
+
+
+def _f86_pads(board, ref="C2", net="+5V"):
+    from kicad_placement.verify import decoupling_pads, mark_switch
+    b = mark_switch(board)
+    return [f"{h.ref}:{p.number}" for h, p in decoupling_pads(b, b.by_ref()[ref], net, b.nets())[0]]
+
+
+@pytest.mark.parametrize("sw, kind", [("SW", "output"), ("SW", "power_out"), ("5V_SW", "passive")])
+def test_f86_a_switch_node_that_looks_like_a_supply(sw, kind):
+    """F86: many symbols draw SW as power_out, and some schematics call its net 5V_SW: it was taken for a supply, not
+    for a switch node, the output was no converter's, and its bulk capacitors went to the load. The mark of the inductor
+    (F47) tells. On nine such converters of finished boards, eight have them about 1 mm from the inductor."""
+    from kicad_placement.place import place
+    b = _f86_board("+5V", sw, kind)
+    assert _f86_pads(b) == ["L1:2"] and _f86_pads(b, "C4") == ["U2:1"]                       # the 100 nF, to the load
+    done, placed, no_room = place(b, {})
+    why = {c.ref: c.reason for c in placed}
+    (loop,) = verify(done).loops
+    assert no_room == [] and why["C2"].startswith("decoupling of L1:2") and loop["output_mm"] <= 3.5
+
+
+def test_f86_not_when_the_load_is_inside():
+    """F86: a microcontroller's own converter, SW as power_out, back to its core supply (power_in): the load is inside,
+    and the capacitors go at its pin, as with a radio's DC/DC (F55). On a small board, at the inductor, six more parts
+    were left without room. A pin that only senses the output is no load."""
+    assert _f86_pads(_f86_board("VCORE", "SW", "power_out", _pin("5", "VCORE", 21.3, 19.05, "power_in", 1.0, 0.6)),
+                     net="VCORE") == ["U1:5"]
+    sense = _pin("5", "+5V", 21.3, 19.05, "input", 1.0, 0.6)
+    assert _f86_pads(_f86_board("+5V", "SW", "power_out", sense)) == ["L1:2"]
+    supply = _pin("5", "+5V", 21.3, 19.05, "power_in", 1.0, 0.6)                # SW as an output: both, as before F86
+    assert _f86_pads(_f86_board("+5V", "SW", "output", supply)) == ["U1:5", "L1:2"]
+
+
+def test_f86_the_outputs_of_a_pmic_and_of_a_buck_grounded_below():
+    """F86: the pin where a PMIC senses an output of its own is no load either (a tap, F49), with its SW pins as
+    power_out: the output is still the inductor's. Without marks, only a switch node that does not look like a supply
+    is seen: a board not marked yet, or a converter with its ground only on the pad below it (F49)."""
+    from kicad_placement.verify import converter_output, mark_switch, switched_outputs
+    outputs = lambda b, net: [f"{h.ref}:{p.number}" for h, p in switched_outputs(net, b.nets())]
+    b = _f49_board()
+    typed = [replace(q, pin_type="power_out") if q.net in ("SW1", "SW2") else q for q in b.by_ref()["U1"].pads]
+    b = mark_switch(replace(b, footprints=[replace(h, pads=typed) if h.ref == "U1" else h for h in b.footprints]))
+    assert b.by_ref()["U1"].taps == ("1", "7") and (outputs(b, "V1"), outputs(b, "V2")) == (["L1:2"], ["L2:2"])
+    assert outputs(_f86_board("+5V"), "+5V") == ["L1:2"] and outputs(_f86_board("+5V", "5V_SW"), "+5V") == []
+    for kind, seen in (("output", ["L1:2"]), ("power_out", [])):
+        b = _f86_board("+5V", "SW", kind, _pin("5", "EN", 21.3, 19.05, "input", 1.0, 0.6))
+        below = [replace(q, x=20.0, y=20.0) if q.net == "GND" else q for q in b.by_ref()["U1"].pads]
+        b = mark_switch(replace(b, footprints=[replace(h, pads=below) if h.ref == "U1" else h for h in b.footprints]))
+        assert b.by_ref()["L1"].loop is None and not converter_output("+5V", b.nets()) and outputs(b, "+5V") == seen
+
+
+def test_f86_the_owner_is_the_converter(monkeypatch):
+    """F86: the schematic draws an output capacitor nearest the pin where the converter senses its output: its owner is
+    the converter, and it went to that pin. It goes to the converter's inductor on that net."""
+    from kicad_placement import schematic
+    from kicad_placement.verify import schematic_owner
+    b = _f86_board("+5V", "5V_SW", "passive", _pin("5", "+5V", 21.3, 19.05, "passive", 1.0, 0.6))
+    at = {"C2": 0, "U1": 10, "L1": 40, "U2": 90}
+    monkeypatch.setattr(schematic, "pins",
+                        lambda b, h: {p.number: (at[h.ref], 0.0) for p in h.pads} if h.ref in at else None)
+    assert schematic_owner(b, b.by_ref()["C2"], "+5V", b.nets()) == ("U1", "")
+    assert _f86_pads(b) == ["L1:2"]
+    at.update(U1=90, U2=10)
+    assert _f86_pads(b) == ["U2:1"]                                                         # drawn at the load: its own
+
+
+@pytest.mark.parametrize("value, bead", [("BLM21PG121SN", True), ("MPZ1608S221A", True), ("MMZ1005", True),
+                                         ("FBMH3216HM221NT", True), ("4u7", False), ("XGL4020-102M", False)])
+def test_f86_a_bead_is_no_converter(value, bead):
+    """F86: a ferrite bead with L as its reference (L1, a BLM21PG121SN, from a module's supply pin to +5V) is no
+    converter's inductor: its other side is not an output for the capacitors to go to."""
+    from kicad_placement.verify import is_ferrite, mark_switch
+    b = _f86_board("+5V", "VSYS", "power_out")
+    b = replace(b, footprints=[replace(h, value=value) if h.ref == "L1" else h for h in b.footprints])
+    l1 = mark_switch(b).by_ref()["L1"]
+    assert is_ferrite(l1) is bead and l1.switch_pads == (() if bead else ("1",)) and (l1.loop is None) is bead
+    assert _f86_pads(b) == (["U2:1"] if bead else ["L1:2"])

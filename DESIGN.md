@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F85 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F86 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
@@ -321,6 +321,17 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    and the seventh stays at 3.2 mm; one buck's switch node went from 2.1 to 4 mm, its input capacitor having taken the
    inductor's site (its loop, 3.25 → 1.07 mm); two output capacitors went from 2.7 mm of their converter's ground to
    0.6–0.8 mm. Four boards stay identical; no score gets worse by more than 1 point.
+   **The output of a converter** (F86). Which net is one is told by the inductor, not by names: it is the net on the
+   pad away from the switch node, as marked on the whole board (`mark_switch`). Before, a net counted as a supply by
+   its name or by a power pin on it. Two bucks of a private board have outputs called U3_VOUT and U4_VOUT, on to the
+   rail through a 0 Ω: their 22 µF were placed last, as plain parts, their ground 7.8 and 13.2 mm from the
+   converter's. Now 4.1 and 3.7 (the designer: 6.2 and 9.5), and the score is the same. Only bulk capacitors: a 100 nF
+   there has no pin to serve. The other way round, a switch node may look like a supply, because the symbol draws SW as
+   `power_out` or the net is called 5V_SW. Then the converter was not seen, and its bulk capacitors went to the load.
+   On nine such converters of finished boards, eight have them about 1 mm from the inductor. Two exceptions. If the
+   converter's own IC has a supply pin on the output, the load is inside and the capacitors go at that pin (F55): on a
+   small board with a microcontroller of that kind, the inductor's side left six more parts without room. And a ferrite
+   bead with L as its reference (a BLM21…) is no converter's inductor.
    **Single-inductor converters** (F52). The SIMO converter of a LoRa radio (LR20xx) has its inductor from LXA to LXB,
    two switch pins, with its outputs VDCC and VPAX next to them. Its notes ask for the loop LXA → GND_DCC → VBAT as
    small as possible, the inductor at least 1.5 mm from the chip and LXA/LXB on an inner layer; the reference layout
@@ -509,7 +520,8 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    network (RN, or an R_Array/R_Pack footprint) is not an IC, even with 8 pads (F39). An enable pin
    (EN, ON, SHDN, CE…) tied to the supply is not one, unless the schematic types it as power: it takes no capacitor
    (F33). Large capacitors (≥ 1 µF) prefer regulators and converters. A buck converter is recognised by a pin to an
-   inductor whose other pad is a supply; the inductor's output pad is a target for bulk capacitors (F19). The rules
+   inductor whose other pad is a supply; the inductor's output pad is a target for bulk capacitors (F19), whatever the
+   name of the net or the type of the switch pin, and a pin of the converter that only senses it is not (F86). The rules
    can fix any assignment, and a `near` from a capacitor to an IC (a pin of it, or the IC) names its pin: the one of
    its net on that IC nearest to what the rule names (F48; before, the pins were shared out as if the rule did not
    exist, and a capacitor tied by its ground pad to PVSS1 was given another pin 4 mm away). A converter IC's
@@ -531,17 +543,17 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    source. On 4ch-RF-FE this gives what its designer did: 68 pF, 1.2 nF and 1 µF 1.4–2.5 mm from the cold end of each
    43 nH choke (theirs: 1.7–3.2 mm), and the three 10 µF at the regulator. Before, the ladders went 41–58 mm away to
    the regulator, the only IC pin on the rail, and the amplifier was taken for a buck.
-   **Supply ferrites** (F51): a ferrite (FB…, or an impedance at a frequency as its value, 600R@100MHz) one of whose
-   sides holds only power pins of one IC and their capacitors filters that IC's supply. That pad pulls to the pin and
-   its capacitors with a capacitor's weight, and the rail does not pull, as for a choke. Before, both pads pulled to
+   **Supply ferrites** (F51): a ferrite (FB…, an impedance at a frequency as its value, 600R@100MHz, or BLM…) one of
+   whose sides holds only power pins of one IC and their capacitors filters that IC's supply. That pad pulls to the pin
+   and its capacitors with a capacitor's weight, and the rail does not pull, as for a choke. Before, both pads pulled to
    their nets equally, and any point between the capacitors and the rail's source cost the same: on a private board a
-   radio's ferrite went 16 mm from its pin. With a feedback resistor's weight (3) another one took the front of the
-   next pin from its 1 nF: the capacitors keep the front of the pin, and the ferrite goes behind them (0.8–1.35 mm
-   from one). So does a resistor of a supply filter (F56): R…, above 0 Ω (a jumper filters nothing) and up to 100 Ω.
-   On a private board the 2.2 Ω before the VBUS pin of a radio SoC, and its 4.7 µF, stayed 34 mm away, by the PMIC at
-   the other end of the line; now the resistor goes 0.48 mm from that capacitor, at the pin. On PRUEBA_INA the 10 Ω
-   of an op-amp's 10 V filter goes 1.6 mm from its pin (the designer: 3.4; 6 before), and on another private board
-   the one of a TCXO next to its supply pin; no other resistor of the 9 comparison boards counts as one.
+   radio's ferrite went 16 mm from its pin. With a feedback resistor's weight (3) another one took the front of the next
+   pin from its 1 nF: the capacitors keep the front of the pin, and the ferrite goes behind them (0.8–1.35 mm from one).
+   So does a resistor of a supply filter (F56): R…, above 0 Ω (a jumper filters nothing) and up to 100 Ω. On a private
+   board the 2.2 Ω before the VBUS pin of a radio SoC, and its 4.7 µF, stayed 34 mm away, by the PMIC at the other end
+   of the line; now the resistor goes 0.48 mm from that capacitor, at the pin. On PRUEBA_INA the 10 Ω of an op-amp's 10
+   V filter goes 1.6 mm from its pin (the designer: 3.4; 6 before), and on another private board the one of a TCXO next
+   to its supply pin; no other resistor of the 9 comparison boards counts as one.
    **The choke leaves its line as a T** (M7). Its line runs from the pin it feeds, past the series parts on it, to the
    first part that is not one (`verify.rf_line`). The choke's axis is at 45° or more from that line, with the RF pad
    towards the line and the cold pad, and its ladder, away from it: the cold pad must be farther from the line than
@@ -1035,8 +1047,11 @@ times including reading the board.)
 - One side; anchors are not placed; flipping through IPC is untested.
 - The switch node (F47) is measured by its gap only, and a converter's loops (F49) by the gap from each capacitor's
   ground pad to the converter's ground pad: no loop area, one layer, and the ground through the pour.
-- A buck's output net named after the part (U4_VOUT, on to the rail through a 0 Ω) is not a power net: its output
-  capacitors are placed as plain passives, not at the inductor, and F49 does not bind them.
+- The output of a converter (F86) is known by its inductor only when the converter has a ground pin on its rim (F49).
+  With its ground only on the pad below, a net without a supply's name is not seen as one. `measure` and `orient` still
+  take the bulk capacitors of such a net for plain parts: `orient`, run after `place`, may turn one.
+- A ferrite bead with L as its reference is known by four series of part numbers (BLM, MPZ, MMZ, FBMH/FBMJ) or by an
+  impedance at a frequency as its value.
 - The order of the tracks leaving an IC (F44) is judged by angles round it and straight stretches, without obstacles
   and on one layer; the pairs placed again together are those of a crossing, not a whole side. The longer track of a
   supply ferrite between two pins of one IC (F50) is taken to leave by a via, without counting the via or its length
@@ -1174,3 +1189,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F83 | placed from scratch without their hand-written rules, the seven resistors in series between a processor and a connector went up to 59 mm from their pins on a private board: the pins are bidirectional, and F75 asks for an output. With them at their pins, on a denser board the only capacitor of a supply pin lost its site: without one within 5 mm, it was placed after every resistor | a resistor of up to 120 Ω goes to the only pin that can drive its line (a bidirectional one, with a connector or only inputs at the other end), unless it has a `near`. The first capacitor of the pin a rule names takes its reserve site in its turn |
 | F84 | placed from scratch, the 10 µF of the two inputs of a power multiplexer went to the transistors those come through, 13 and 4 mm from its pins on a private board (the designer: 0.6): the schematic draws them nearer the transistors. On another one, a capacitor well placed gave its site to a resistor, to uncross two tracks, and ended 4.1 mm from its pin | a transistor or a resistor network does not own a capacitor if an IC of its sheet has a supply pin on its net. To uncross two tracks, a capacitor does not end more than 2 mm farther from its pin for a part that is not one |
 | F85 | placed from scratch, the resistors of four dividers read by four pins in a row, 0.5 mm apart, were placed one at a time on a private board: the first one stood in front of three of the pins, and the last ones ended up 5 to 7 mm from theirs | when one of them is more than 3 mm from its pin, those of the pins next to each other are placed again at once, if they come nearer with no more tracks that cross or do not fit. Nothing else moves |
+| F86 | placed from scratch, the 22 µF at the output of two bucks went last, as plain parts, their ground 7.8 and 13.2 mm from the converter's on a private board: the net, U4_VOUT, has neither a supply's name nor a power pin. Where the symbol draws SW as a power output, or the net is called 5V_SW, the bulk capacitors went to the load | the output of a converter is the pad of its inductor away from the switch node, whatever the names and the types of the pins: its bulk capacitors go there, the first one right after the inductor. Not if the converter feeds its own IC. A ferrite bead called L1 is no converter |
