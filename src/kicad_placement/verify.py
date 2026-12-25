@@ -1533,6 +1533,7 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
       is no telling, and none is chosen;
     - "only": the same with no output on the line, at the only pin that can drive it: a bidirectional one with a
       connector or only inputs at the other end (F83, `_only_driver`);
+    - "branch": the resistor that takes a branch off a line between ICs, at the one that receives it (F87, `_branch`);
     - "sets": the resistor that sets a pin from ground, alone on its net (F80, `_setter`);
     - "filters": the resistor of an RC, at its capacitor, not at a pin (F82, `_filter_of`);
     - "joins": a capacitor between two pins of one IC (a bootstrap one, the filter of a differential input);
@@ -1552,7 +1553,7 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
         if gates:
             p, ctl = gates[0]
             return ((p.number, ctl[0][0].ref, ctl[0][1].number, "gate"),) if len(gates) == len(ctl) == 1 else ()
-        if at := _reader(h, nets):
+        if at := _reader(h, nets) or _branch(h, nets):
             return at
         value = ohms(h.value)
         (p, out), (_, back) = sorted(drivers, key=lambda d: -len(d[1]))
@@ -1686,6 +1687,39 @@ def _setter(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
         held, pins = _node(p.net, nets)
         if len(held) == len(pins) == 1 and pins[0][1].pin_type not in ("power_in", "power_out"):
             return ((p.number, pins[0][0].ref, pins[0][1].number, "sets"),)
+    return ()
+
+
+def _branch(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
+    """F87: the pin where resistor `h` takes a branch off a line between ICs, to where there is none: a button, an LED, a
+    header, a termination. The branch may be long; the stub, the piece of the line that hangs from it up to the resistor,
+    may not: it goes at the IC that receives the line, the farthest one from the output that drives it. Without an
+    output, at an input or else at the smallest IC: a memory, not its processor. Not on a slow line, with an open output
+    or a capacitor on it, nor in series with a connector (`_only_driver`)."""
+    value = ohms(h.value)
+    if value is None or 0 < value < 1:                                # not a value, or it senses a current
+        return ()
+
+    def ics(net):                                                     # (a supervisor or an oscillator may have 3 pads)
+        return [(x, q) for x, q in nets.get(net, []) if x.ref != h.ref and x.ref[:1] not in "DQTLK" and not _comes_in(x)
+                and not _BUTTON.match(x.ref) and not is_protection(x)
+                and (_is_ic(x) or x.ref[:1] in "UXY" and x.size >= 3)]
+
+    for p, far in (h.pads, h.pads[::-1]):
+        line = ics(p.net)
+        if len({x.ref for x, _ in line}) < 2 or ics(far.net):
+            continue
+        if any(q.pin_type in OPEN_OUTPUTS or _is_capacitor(x) for x, q in nets[p.net]) or \
+                value <= SERIES_OHMS and any(_comes_in(x) for x, _ in nets.get(far.net, [])):
+            return ()
+        source = [(x, q) for x, q in line if q.pin_type in DRIVES or x.ref[:1] in "XY"]
+        ends = [(x, q) for x, q in line if q.pin_type == "input"] or [t for t in line if t not in source]
+        if len(source) == 1 and ends:
+            x, q = max(ends, key=lambda t: math.dist((t[1].x, t[1].y), (source[0][1].x, source[0][1].y)))
+            return ((p.number, x.ref, q.number, "branch"),)
+        least = min((x.size for x, _ in ends), default=0)
+        ends = [(x, q) for x, q in ends if x.size == least]
+        return ((p.number, ends[0][0].ref, ends[0][1].number, "branch"),) if len({x.ref for x, _ in ends}) == 1 else ()
     return ()
 
 

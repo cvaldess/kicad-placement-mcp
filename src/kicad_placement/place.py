@@ -2251,9 +2251,9 @@ def _node_saves(nets, before: Footprint, after: Footprint) -> float:
     """F77: mm of track that the weak node of a resistor saves with it at `after` (inf if it is on none). Each of its
     resistors pulls to the pin on its own, but the track goes from one to the next: in `conservative`, one of two side
     by side moved 4.6 mm nearer the pin on a private board, and the node was as long as before. F82: the resistor of an
-    RC, likewise."""
+    RC, likewise. F87: and that of a branch, that is as well halfway along its line as at the end."""
     for n, _, _, why in before.homes:
-        if why in ("reads", "filters"):
+        if why in ("reads", "filters", "branch"):
             a, c = (next(p for p in h.pads if p.number == n) for h in (before, after))
             rest = [(q.x, q.y) for x, q in nets.get(a.net, []) if x.ref != before.ref and x.ref[:2] != "TP"]
             return _mst(rest + [(a.x, a.y)]) - _mst(rest + [(c.x, c.y)])

@@ -78,6 +78,15 @@ to 7 mm away. So when one of them is more than READ_FAR mm from its pin, they fo
 looked for around its pin, or where it is now. Nothing else moves: with the loose parts around lifted too, a capacitor
 went from 1.2 to 2.5 mm from its pin for a resistor. A way serves if they come nearer to their pins, by READ_GAIN mm
 in all, and the tracks that cross, do not fit in their pass or are left out are no more than before, all together.
+
+F88: the search for a track left out lifts other parts than the one for a broken rule, and may find what that one did
+not. It threw it away if the track was left out as before: on a private board, a way with the two capacitors of a pin
+0.9 mm nearer to it, in all, and nothing worse. So the last of those searches (`stay`), if it frees no track, may keep a
+way that leaves the parts nearer to the rules they break. And what moves in the searches after that for the rules may
+leave room for a part that broke one: at the end each of those is looked at again, on its own, and moves if it leaves
+no more tracks out. Both only to meet one more, or for NEARER mm in all: a few hundredths off a rule that cannot be met
+move parts for nothing (F54). In all, and measured once they end: 0.02 mm of one part may be what leaves room for the
+next, or for a track.
 """
 from __future__ import annotations
 
@@ -129,6 +138,7 @@ LAID_MAX = 6           # parts of its group
 LAID_GROUPS = 12       # groups tried at most
 LAID_BEAM, LAID_FINE = 40, 10    # combinations whose tracks are laid at each step, and at the end on the fine grid
 ROUGH = 0.05           # mm of the grid for those tracks in the first ones; the ways found are measured on `joint.GRID`
+NEARER = 0.1           # mm that the parts have to come nearer to their rules, if they meet none more, to move for that (F88)
 READ_FAR = 3.0         # mm from the pin that reads its node: a resistor farther is placed again with those beside it (F85)
 READ_NEXT = 1.0        # mm between the pins of two of them, each one to the next
 READ_REACH = (4.0, 8.0)          # mm around its pin where each is looked for: or as far as it is now, up to the second
@@ -665,6 +675,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
     own, kept = filtered(board, board.nets()), {GRID: {}, ROUGH: {}}              # F62
     tried, unfit = set(), set()
     was = {h.ref: (h.x, h.y) for h in board.footprints if h.ref in aside}
+    freed = False                                              # F88: whether the last search that moved something freed a track
 
     def search(group: list[str], at, pins: set[str], why: str, for_pass: bool = False,
                around: bool = False, laid: bool = False, shut: bool = False, alone: bool = False,
@@ -677,7 +688,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
         all of them, each may also stay where it is (F67); `far`: for the first of these pads that have to go farther and
         are shut in, (part, which of its pads) (F69); `farther`: with the loose parts farther away and `_among` too (F78);
         `reads`: the resistors of `_readers`, each around its pin (F85)."""
-        nonlocal footprints
+        nonlocal footprints, freed
         key = frozenset(group), around, laid, shut, nudge, far[:1], farther, reads
         if (key, stay) in tried or stay and key not in unfit:
             return False
@@ -689,7 +700,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
             return [h.ref for h in footprints if h.ref in movable and h.ref not in group and not nears[h.ref]
                     and (h.body(0).distance(at) <= times * LOOSE_REACH
                          or any(h.body(0).distance(hs[v].body(0)) <= times * LOOSE_NEXT for v in group))]
-        loose = [] if reads else lifted(1.0)
+        loose = [] if reads or alone else lifted(1.0)
         if farther:
             among = [r for r in _among(hs, pins, assigned) if r in movable and r not in group and not nears[r]]
             if not among and lifted(LOOSE_FARTHER) == loose:
@@ -705,7 +716,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
         while True:
             g = _Group(board, footprints, group, loose, sorted(beside - set(group) - set(loose)), assigned, raster, interior,
                        exempt, served, restr_of, rules, (ties, own, kept), far)
-            best = g.solve(for_pass, around, laid, hot if shut else None, nudge, stay, reads)
+            best = g.solve(for_pass, around, laid, hot if shut else None, nudge, stay, alone and not laid, reads)
             if best is not None or not g.nowhere:
                 break
             group = [r for r in group if r not in g.nowhere]   # F67: those stay where they are, and the others go on
@@ -715,6 +726,9 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
             if not g.fits:
                 unfit.add(key)
             return False
+        freed = laid and not g.nearer
+        if g.nearer:
+            why = f"nearer to their rules; {why}"
         by = {h.ref: h for h in best}
         footprints = [by[h.ref] for h in footprints]
         after = replace(board, footprints=footprints)
@@ -736,6 +750,38 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
             mates = ", ".join(r for r in group if r != ref)
             d.reason = f"{before}{reason} (placed {f'together with {mates}' if mates else 'again'}: {why})"
         return True
+
+    def measured() -> tuple[list[Link], list, int]:
+        """F62: the short tracks, laid; F69: the pads shut in that have to go farther; and how many are left out, all told."""
+        current = replace(board, footprints=footprints)
+        todo = lay(current, links(current, assigned, ties, own), kept=kept[GRID], vias=True)
+        farther = shut_in(current, todo, kept[GRID])
+        return todo, farther, sum(1 + SHUT_IN * len(q.shut) for q in todo if q.mm is None) + SHUT_IN * len(farther)
+
+    def missed() -> tuple[int, float]:
+        """How many "near" the parts placed break, and by how many mm in all."""
+        current = replace(board, footprints=footprints)
+        each = [_shortfall(current, h, nears[h.ref]) for h in footprints if h.ref in movable]
+        return sum(n for n, _ in each), sum(mm for _, mm in each)
+
+    def as_now(out: int) -> tuple:
+        """To come back to it: tracks left out, the parts, what is told of them, how much the rules are missed by."""
+        return out, footprints, {ref: replace(d) for ref, d in done.items()}, missed()
+
+    def worth(now: tuple, then: tuple) -> bool:
+        """F88: whether the rules are met better: one more, or NEARER mm in all."""
+        return now[3][0] < then[3][0] or now[3][1] <= then[3][1] - NEARER
+
+    def back(to: tuple):
+        """The parts, and what is told of them, as they were in `to` (the caller holds the same objects)."""
+        nonlocal footprints
+        for h, was in zip(footprints, to[1]):
+            if h is not was:
+                raster.lift(h)
+                raster.put(was)
+        for ref, d in to[2].items():
+            vars(done[ref]).update(vars(d))
+        footprints = to[1]
 
     # F61: first those that break a rule, so that no track is made shorter with one still broken; and the wide group, if
     # the other did not fix it. F78: then `farther`, only for a rule broken. F67: `stay`, after all the others
@@ -767,19 +813,19 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
             break
     left, moved, settled = [LAID_GROUPS] * 2, True, _settled(replace(board, footprints=footprints))
     chokes, hot = _chokes(board), _hot(replace(board, footprints=footprints))
-    best: tuple = (math.inf,)
+    best, start = (math.inf,), None
     while moved:                                               # F62
         current, moved = replace(board, footprints=footprints), False
-        todo = lay(current, links(current, assigned, ties, own), kept=kept[GRID], vias=True)
+        todo, farther, out = measured()
         # F65: first the ends shut in, that cannot take a via; if nothing else frees them, what is settled gives a little
         shut = sorted((q for q in todo if q.shut), key=lambda q: -len(q.shut))
         # F69: and at the end the pads shut in that have to go farther, each with where they all are, itself first. What
         # frees a track may shut in one of those, to be freed next: if it is not, the best way it went through stays
-        farther = shut_in(current, todo, kept[GRID])
         at = [(q.a[0].ref, next(i for i, p in enumerate(q.a[0].pads) if p is q.a[1])) for q in farther]
-        out = sum(1 + SHUT_IN * len(q.shut) for q in todo if q.mm is None) + SHUT_IN * len(farther)
         if out <= best[0]:
-            best = out, footprints, {ref: replace(d) for ref, d in done.items()}
+            best = as_now(out)
+        if start is None or freed:                             # F88: what brought the parts here was worth it
+            start = best
         for q, fixed, far in [(q, fixed, ()) for fixed in (settled, chokes) for q in shut] \
                 + [(q, settled, ()) for q in todo if not q.shut] \
                 + [(q, fixed, (k, *(x for x in at if x != k))) for fixed in (settled, chokes) for q, k in zip(farther, at)]:
@@ -805,9 +851,26 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
                 moved = again() or again(nudge=True) or again(stay=True)
             if moved:
                 break
-    for ref, d in best[2].items():                             # (the caller holds the same objects)
-        vars(done[ref]).update(vars(d))
-    return replace(result, footprints=best[1])
+    if not worth(best, start):                                 # F88
+        best = start
+    back(best)                                                 # (the last ways tried may not be the best one)
+    tried.clear()                                              # (what one of them did not find then, it may now)
+    unfit.clear()
+    before = best
+    for x in sorted(movable):                                  # F88: what moved last may have left room for one of these
+        current, h = replace(board, footprints=footprints), next(h for h in footprints if h.ref == x)
+        broken = [r for r in nears[x] if _shortfall(current, h, [r])[0]]
+        if not broken or (geo := P._other_geom(current, broken[0][2])) is None:
+            continue
+        how = [x], geo.centroid, {r[2] for r in nears[x]}, f"{x} broke a rule, and now there is room"
+        if search(*how, alone=True) or search(*how, alone=True, stay=True):
+            if (out := measured()[2]) > best[0]:
+                back(best)
+            else:
+                best = as_now(out)
+    if not worth(best, before):
+        back(before)
+    return replace(result, footprints=footprints)
 
 
 class _Group:
@@ -834,6 +897,7 @@ class _Group:
         self.far = [k for k, g in zip(far, at) if self.zone.intersects(g)]
         self.seen: dict[tuple, bool] = {}                      # which points are in the zone (`within`)
         self.fits, self.nowhere = False, set()                 # F67: whether any way was found, and the parts without a site
+        self.nearer = False                                    # F88: the way chosen frees no track, only meets its rules better
         nets = board.nets()
         self.nets = {p.net for h in self.was.values() for p in h.pads if p.net}
         self.others = [q for q in links(replace(board, footprints=self.rest), assigned, self.ties, self.own,
@@ -937,16 +1001,17 @@ class _Group:
 
     def solve(self, for_pass: bool = False, around: bool = False, laid: bool = False,
               hot: dict | None = None, nudge: bool = False, stay: bool = False,
-              reads: bool = False) -> list[Footprint] | None:
+              alone: bool = False, reads: bool = False) -> list[Footprint] | None:
         """The board's footprints with the group placed, or None if no way improves it. The raster is left up to date.
         `for_pass` (F59): a track that crosses another needs another layer just as one that does not fit in its pass, so
         a way with more of the two than before opens nothing (on a private board, 6 crossings for a detour of 1.15 mm).
         `around` (F61): it is for a track that goes round something, so a way that frees one may cost more. `laid` (F62):
-        for one that has no way beside the others, so it has to free one; `hot` (F65): nor room for a via at one end, and
-        what `_hot` measured before the first of those searches; `nudge`: with the parts only a little aside. `reads`
-        (F85): for resistors far from the pins that read them, so they have to come nearer; and, as `for_pass`, with no
-        more tracks that cross or do not fit."""
-        self.vias, self.hot = laid, hot                        # F65: a rule is not left broken for a via: they come after
+        for one that has no way beside the others, so it has to free one, or with `stay` too leave the parts nearer to
+        their rules (F88); `hot` (F65): nor room for a via at one end, and what `_hot` measured before the first of those
+        searches; `nudge`: with the parts only a little aside. `alone` (F88): for one part that broke a rule, at the end:
+        no more tracks may be left out. `reads` (F85): for resistors far from the pins that read them, so they have to come
+        nearer; and, as `for_pass`, with no more tracks that cross or do not fit."""
+        self.vias, self.hot = laid or alone, hot               # F65: a rule is not left broken for a via: they come after
         mends = not (for_pass or around or laid)               # F78
         now, stuck0, _, tight, _, out0, lost0 = self.total(self.footprints, self.refs)
         n, mm = self.broken(self.footprints)
@@ -961,14 +1026,16 @@ class _Group:
             (cost, stuck, worse, tight, _, out, lost), (bn, bmm) = self.total(fps, self.refs), self.broken(fps)
             more = sum(max(0, z - a) for z, a in zip(lost, lost0))        # F78: blocked or without a route, not a detour
             may = stuck0 + n - bn if mends and not more else stuck0       # one more detour for each rule mended
-            rank = (worse + bn + more, bn, cost) if mends else (worse, bn, cost)
+            nearer = laid and stay and out == out0 and bmm < mm - 1e-3    # F88: frees none, but meets its rules better
+            rank = (nearer, worse + bn + more if mends else worse, bn, cost)
             if (cost < now - P.MIN_GAIN or around and stuck < stuck0) and stuck <= may \
-                    and (not laid or out < out0) and bn <= n and bmm <= mm + 1e-9 \
+                    and (not laid or out < out0 or nearer) and (not alone or out <= out0) and bn <= n and bmm <= mm + 1e-9 \
                     and (best is None or rank < best[0]) \
                     and (not for_pass and not reads or len(tight) + out + self.crossings(fps) <= most) \
                     and (not reads or self.away(fps) <= away) \
                     and self.gives(fps):
-                self.best = best = (rank, fps)
+                self.best, self.nearer = (rank, fps), nearer
+                best = self.best
         for h in (best[1] if best else self.footprints):
             if h.ref in self.was:
                 self.raster.put(h)

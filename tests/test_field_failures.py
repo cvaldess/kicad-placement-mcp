@@ -4516,3 +4516,350 @@ def test_f86_a_bead_is_no_converter(value, bead):
     l1 = mark_switch(b).by_ref()["L1"]
     assert is_ferrite(l1) is bead and l1.switch_pads == (() if bead else ("1",)) and (l1.loop is None) is bead
     assert _f86_pads(b) == (["U2:1"] if bead else ["L1:2"])
+
+
+# ------------------------------------------------------------------ F87
+
+def _f87_board(value="1k", kinds=("output", "input"), extra=(), at=(20, 30), pads=(8, 8), refs=("U1", "U2")):
+    """Pin 1 of U1 and pin 1 of U2, 23 mm away, on LINE; R1 from LINE to FAR. `extra`: more parts, (ref, net, net, how
+    many pads, type of the first one, value); `pads`, how many U1 and U2 have; `refs`, how they are called."""
+    b = _f75_board(_r("R1", "LINE", "FAR", *at, value), types=(kinds[0], "passive", "passive", "passive"),
+                   far=(kinds[1], "passive"))
+    nets = {"U1:1": "LINE", "U2:1": "LINE"}
+    ics = [replace(h, ref=ref, pads=[replace(q, net=nets.get(f"{h.ref}:{q.number}", "GND" if q.number == "5" else ""))
+                                     for q in h.pads[:n]])
+           for h, n, ref in zip(b.footprints, pads, refs)]
+    more = []
+    for i, (ref, a, z, n, kind, v) in enumerate(extra):
+        h = _r(ref, a, z, 14 + 5 * i, 36, v)
+        first = replace(h.pads[0], pin_type=kind)
+        more.append(replace(h, pads=[first, h.pads[1]] + [replace(first, number=str(3 + k), net="", y=first.y - 1 - k)
+                                                          for k in range(n - 2)]))
+    return replace(b, footprints=[h for h in (*ics, b.by_ref()["R1"], *more) if len(h.pads)])
+
+
+SW1 = ("SW1", "FAR", "GND", 2, "passive", "")
+BRANCH_1, BRANCH_2 = ["1 U1:1 branch"], ["1 U2:1 branch"]
+
+
+@pytest.mark.parametrize("value, kinds, pads, homes", [
+    ("1k", ("output", "input"), (8, 8), BRANCH_2),                    # at the pin that receives the line
+    ("1k", ("input", "output"), (8, 8), BRANCH_1),
+    ("1k", ("tri_state", "bidirectional"), (8, 6), BRANCH_2),
+    ("1k", ("bidirectional", "input"), (6, 8), BRANCH_2),             # no output: at the input
+    ("1k", ("bidirectional", "bidirectional"), (8, 6), BRANCH_2),     # nor inputs: at the smallest
+    ("1k", ("passive", "passive"), (6, 8), BRANCH_1),
+    ("1k", ("bidirectional", "bidirectional"), (8, 8), None),         # no telling which
+    ("1k", ("output", "output"), (8, 6), None),
+    ("1k", ("bidirectional", "open_collector"), (8, 6), None),        # a slow line
+    ("0R", ("output", "input"), (8, 8), BRANCH_2),
+    ("33", ("output", "input"), (8, 8), BRANCH_2),                    # not in series with its driver: a branch
+    ("R010", ("bidirectional", "input"), (8, 8), None),               # it senses a current
+    ("DNP", ("output", "input"), (8, 8), None),
+    ("1k", ("output", "input"), (8, 0), None),                        # one IC: no line to hang from
+])
+@pytest.mark.parametrize("turned", [False, True])
+def test_f87_the_branch_of_a_button(value, kinds, pads, homes, turned):
+    b = _f87_board(value, kinds, (SW1,), pads=pads)
+    if turned:
+        b = replace(b, footprints=[replace(h, pads=[replace(h.pads[0], net="FAR"), replace(h.pads[1], net="LINE")])
+                                   if h.ref == "R1" else h for h in b.footprints])
+        homes = homes and [homes[0].replace("1", "2", 1)]
+    assert _f75_homes(b).get("R1") == homes
+
+
+@pytest.mark.parametrize("value, extra, homes", [
+    ("1k", (("D1", "FAR", "GND", 2, "passive", "LED"),), BRANCH_2),
+    ("1k", (("Q1", "FAR", "GND", 3, "passive", ""),), BRANCH_2),                         # the collector of a transistor
+    ("49R9", (("C1", "FAR", "GND", 2, "passive", "100n"),), BRANCH_2),                   # the termination of the line
+    ("1k", (("J1", "FAR", "GND", 6, "passive", ""),), BRANCH_2),                         # a header
+    ("120", (("J1", "FAR", "GND", 6, "passive", ""),), ["1 U1:1 drives"]),       # in series: at its driver
+    ("120", (("P3", "FAR", "GND", 6, "passive", ""),), ["1 U1:1 drives"]),
+    ("1k", (("P3", "FAR", "GND", 6, "passive", ""),), BRANCH_2),
+    ("1k", (("U3", "FAR", "GND", 6, "input", ""),), None),                               # the line goes on to an IC
+    ("1k", (("U3", "FAR", "GND", 3, "output", ""),), None),                              # a supervisor of 3 pads
+    ("1k", (("Y1", "FAR", "GND", 4, "output", ""),), None),                              # an oscillator
+    ("1k", (SW1, ("U3", "FAR", "GND", 6, "passive", "USBLC6-2SC6")), BRANCH_2),          # with its protection
+    ("1k", (SW1, ("C1", "FAR", "GND", 2, "passive", "100n")), BRANCH_2),                 # with its debounce capacitor
+    ("1k", (SW1, ("C1", "LINE", "GND", 2, "passive", "100n")), None),                    # a slow line
+    ("1k", (SW1, ("Q1", "LINE", "GND", 3, "open_collector", "")), None),                 # another one
+    ("1k", (SW1, ("R2", "LINE", "+3V3", 2, "passive", "10k"), ("TP1", "LINE", "", 2, "passive", "")), BRANCH_2),
+    ("1k", (SW1, ("U3", "LINE", "GND", 8, "input", "")), BRANCH_2),                      # the farthest from the output
+])
+def test_f87_where_the_branch_goes(value, extra, homes):
+    assert _f75_homes(_f87_board(value, extra=extra)).get("R1") == homes
+
+
+@pytest.mark.parametrize("ref, pads, kind, homes", [
+    ("U2", 8, "passive", BRANCH_1), ("Y2", 4, "passive", BRANCH_1),                      # an oscillator drives its line
+    ("U2", 4, "output", BRANCH_1), ("P2", 8, "passive", None), ("J2", 8, "passive", None),
+    ("T2", 8, "passive", None), ("L2", 8, "passive", None), ("D2", 8, "passive", None), ("Q2", 8, "passive", None),
+    ("SW2", 8, "passive", None), ("X2", 2, "passive", None),
+])
+def test_f87_what_is_at_the_other_end_of_the_line(ref, pads, kind, homes):
+    """A line needs an IC at each end, or a supervisor or an oscillator of 3 or 4 pads; not a connector, a transformer, a
+    choke or a double transistor, nor a crystal."""
+    b = _f87_board(kinds=("bidirectional" if kind != "output" else "input", kind), extra=(SW1,), pads=(6, pads),
+                   refs=("U1", ref))
+    assert _f75_homes(b).get("R1") == homes
+
+
+def test_f87_a_pull_up_is_no_branch():
+    b = _f87_board("10k")
+    b = replace(b, footprints=[replace(h, pads=[h.pads[0], replace(h.pads[1], net="+3V3")]) if h.ref == "R1" else h
+                               for h in b.footprints])
+    assert not _f75_homes(b)
+
+
+def _f87_far_button(at):
+    """The button 20 mm from the line, below U1."""
+    b = _f87_board(extra=(SW1,), at=at)
+    return replace(b, footprints=[h.move_to(6, 37, 0) if h.ref == "SW1" else h for h in b.footprints])
+
+
+def test_f87_it_goes_to_the_line():
+    """F87 (a private board): the 1 kΩ of the BOOT button hangs from a line of the Ethernet PHY that is a strap of the
+    processor too. For track length any place between them is the same: it went to the button, and left a stub of
+    49 mm on a 50 MHz line (the designer: 4.9)."""
+    from kicad_placement.place import place
+    done, placed, no_room = place(_f87_far_button((14, 30)), {}, movable={"R1"})
+    hs = done.by_ref()
+    assert not no_room and hs["R1"].pads[0].polygon().distance(hs["U2"].pads[0].polygon()) < 1.2
+    assert [c.reason for c in placed] == ["at the line it branches from, by U2:1"]
+
+
+@pytest.mark.parametrize("at, moves", [((10.0, 33.0), True), ((20.0, 16.5), False), ((28.0, 14.5), False)])
+def test_f87_conservative(at, moves):
+    """At the button it moves; halfway along the line it leaves no stub, however far the pin is, and stays."""
+    from kicad_placement.place import place
+    done, _, _ = place(_f87_far_button(at), {}, movable={"R1"}, conservative=True)
+    r1 = done.by_ref()["R1"]
+    assert ((r1.x, r1.y, r1.angle) != (*at, 0)) == moves
+
+
+# ------------------------------------------------------------------ F88
+
+def _f88_left_out():
+    """Four capacitors at pins 0.4 mm apart, with rules that do not all fit, and a resistor whose track is left out."""
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin("1", "S1", 17.6, 19.2, "bidirectional", 0.8, 0.2)]
+                   + [_pin(str(i), f"V{i}", 17.6, 18.8 + 0.4 * i, "power_in", 0.8, 0.2) for i in range(2, 6)]
+                   + [_pin("20", "GND", 22.4, 20.0, "power_in", 0.8, 0.2),
+                      _pin("21", "IO", 22.4, 20.4, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    j1 = Footprint("J1", "CONN", "", 14, 20, 0.0, "F",
+                   [_pin("1", "X1", 14, 20, "passive", 0.8, 0.3), _pin("9", "GND", 14, 24, "passive", 0.8, 0.3)],
+                   box(13.4, 17.0, 14.6, 24.5))
+    parts = [_small(ref, value, nets, 0.48, (0.56, 0.62), (0.91, 0.46), (30, 24 + 2 * i, 0)) for i, (ref, value, nets) in
+             enumerate([("R1", "33", ("S1", "X1"))] + [(f"C{k}", "100n", (f"V{k}", "GND")) for k in range(2, 6)], 1)]
+    return Board("x", "", [u1, j1, *parts], box(0, 0, 40, 40), clearances={"Default": 0.15}), \
+        {"anchors": ["J1"], "constraints": [{"type": "near", "a": f"C{k}:1", "b": f"U1:{k}", "max": 0.5}
+                                            for k in range(2, 6)]}
+
+
+def test_f88_a_way_that_frees_no_track_but_meets_the_rules_better(monkeypatch):
+    """F88 (one of 240 random boards): four capacitors at 0.5 mm from pins 0.4 mm apart, and a track left out. The search
+    for that track frees it in no way, but it lifts the parts around it, and finds how to leave them nearer to their
+    rules: it was thrown away. On its own, without the searches for the broken rules, it leaves one broken instead of
+    two, and by 0.11 mm instead of 1.38."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    solve = together._Group.solve
+
+    def last(self, for_pass, around, laid, hot, nudge, stay, *more):
+        return solve(self, for_pass, around, laid, hot, nudge, stay, *more) if laid and stay else None
+    board, rules = _f88_left_out()
+    monkeypatch.setattr(together._Group, "solve", lambda self, *a, **k: None)
+    before, _, _ = place(board, rules)
+    monkeypatch.setattr(together._Group, "solve", last)
+    done, placed, no_room = place(board, rules)
+    was, s = verify(before, rules).summary(), verify(done, rules).summary()
+    assert no_room == [] and (was["constraints_broken"], s["constraints_broken"]) == (2, 1)
+    assert was["constraints_excess_mm"] > 1.3 and s["constraints_excess_mm"] < 0.2
+    assert was["tracks_left_out"] == s["tracks_left_out"] == 1
+    assert (s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"], s["tight_passes"]) == (0,) * 4
+    assert any("nearer to their rules; " in c.reason for c in placed)
+
+
+@pytest.mark.parametrize("ways, moved", [((0.03,), 0), ((0.3,), 0.3), ((0.03, None), 0.03), ((None, 0.03), 0),
+                                         ((0.03, None, 0.03), 0.03), ((0.03, 0.03, 0.03, 0.03), 0.12)])
+def test_f88_a_few_hundredths_are_not_worth_it_unless_a_track_is_freed(monkeypatch, ways, moved):
+    """F88: the searches for tracks left out leave a capacitor these mm nearer to its pin, or free a track (None). A few
+    hundredths are not worth moving it, unless in the room they leave a later search frees a track: on a private board,
+    asking for 0.1 mm there and then lost that track, and left the rules worse than before."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    board, rules = _f88_left_out()
+    monkeypatch.setattr(together._Group, "solve", lambda self, *a, **k: None)
+    before, _, _ = place(board, rules)
+    calls, hs = [], before.by_ref()
+    gap = {f"C{k}": hs[f"C{k}"].pads[0].polygon().distance(hs["U1"].pads[k - 1].polygon()) for k in range(2, 6)}
+    far = max(gap, key=gap.get)
+    (x, y), (px, py) = ((q.x, q.y) for q in (hs[far].pads[0], hs["U1"].pads[int(far[1]) - 1]))
+    in_the_way = together._in_the_way
+
+    def fewer(*how):                                           # one part less each time: no group is searched twice
+        g = in_the_way(*how)
+        return g and (([far] + sorted({"R1", *gap} - {far}))[:5 - len(calls)], *g[1:])
+
+    def last(self, for_pass, around, laid, hot, nudge, stay, *more):
+        if not laid or not stay or len(calls) == len(ways):
+            return None
+        mm = ways[len(calls)]
+        calls.append(mm)
+        self.nearer, d = mm is not None, (mm or 0) / math.dist((x, y), (px, py))
+        was = next(h for h in self.footprints if h.ref == far)
+        new = was.move_to(was.x + d * (px - x), was.y + d * (py - y), was.angle)
+        self.raster.lift(was)
+        self.raster.put(new)
+        return [new if h is was else h for h in self.footprints]
+    monkeypatch.setattr(together._Group, "solve", last)
+    monkeypatch.setattr(together, "_in_the_way", fewer)
+    done, _, _ = place(board, rules)
+    assert tuple(calls) == ways
+    assert math.dist(*((b.by_ref()[far].x, b.by_ref()[far].y) for b in (before, done))) == pytest.approx(moved, abs=0.002)
+
+
+def _f88_board(only=""):
+    """Four parts at pins 0.5 mm apart, three of them (or `only` one) with a rule: 0.3 mm is less than two in a row allow."""
+    u1 = Footprint("U1", "IC", "QFN", 20, 20, 0.0, "F",
+                   [_pin("1", "S1", 17.6, 19.25, "bidirectional", 0.8, 0.2),
+                    _pin("2", "V2", 17.6, 19.75, "power_in", 0.8, 0.2),
+                    _pin("3", "V3", 17.6, 20.25, "power_in", 0.8, 0.2),
+                    _pin("4", "S4", 17.6, 20.75, "bidirectional", 0.8, 0.2),
+                    _pin("20", "GND", 22.4, 20.0, "power_in", 0.8, 0.2),
+                    _pin("21", "IO", 22.4, 20.4, "bidirectional", 0.8, 0.2)], box(17.0, 17.0, 23.0, 23.0))
+    j1 = Footprint("J1", "CONN", "", 14, 20, 0.0, "F",
+                   [_pin("1", "X1", 14, 19.6, "passive", 0.8, 0.3), _pin("2", "X4", 14, 20.4, "passive", 0.8, 0.3),
+                    _pin("9", "GND", 14, 24, "passive", 0.8, 0.3)], box(13.4, 17.0, 14.6, 24.5))
+    parts = [_small(ref, value, nets, 0.48, (0.56, 0.62), (0.91, 0.46), (30, 24 + 2 * i, 0)) for i, (ref, value, nets) in
+             enumerate([("R1", "33", ("S1", "X1")), ("C2", "100n", ("V2", "GND")), ("C3", "100n", ("V3", "GND")),
+                        ("R4", "33", ("S4", "X4"))], 1)]
+    return Board("x", "", [u1, j1, *parts], box(0, 0, 40, 40), clearances={"Default": 0.15}), \
+        {"anchors": ["J1"], "constraints": [{"type": "near", "a": f"{ref}:1", "b": f"U1:{ref[1]}", "max": mm}
+                                            for ref, mm in (("C2", 0.8), ("C3", 0.3), ("R4", 0.3)) if only in ref]}
+
+
+def _f88_place(monkeypatch, at_the_end, only=""):
+    """`place` with only the searches for one part at the end, by `at_the_end(solve, group, the rest)`."""
+    from kicad_placement import together
+    from kicad_placement.place import place
+    solve = together._Group.solve
+
+    def last(self, *how):
+        assert not how[6] or len(self.group) == 1 and self.loose == []
+        return at_the_end(solve, self, *how) if how[6] else None
+    with monkeypatch.context() as m:
+        m.setattr(together._Group, "solve", last)
+        board, rules = _f88_board(only)
+        done, placed, no_room = place(board, rules)
+    assert no_room == []
+    return verify(done, rules).summary(), {h.ref: (h.x, h.y, h.angle) for h in done.footprints}, \
+        {c.ref: c.reason for c in placed}
+
+
+def test_f88_the_parts_that_break_a_rule_are_looked_at_again_at_the_end(monkeypatch):
+    """F88 (another of those boards): nothing looked again at the parts that broke a rule once the others were settled.
+    On its own, that turns C3, 0.02 mm nearer to its pin, and in the room it leaves R4 goes from 1.06 mm of its pin to
+    0.38. No part that meets its rule moves."""
+    was, before, _ = _f88_place(monkeypatch, lambda *a: None)
+    s, after, why = _f88_place(monkeypatch, lambda solve, group, *how: solve(group, *how))
+    assert was["constraints_excess_mm"] > 0.8 and s["constraints_excess_mm"] < 0.2
+    assert {ref for ref in after if after[ref] != before[ref]} == {"C3", "R4"}
+    assert "R4 broke a rule, and now there is room" in why["R4"]
+    assert (s["tracks_left_out"], s["overlaps"], s["decoupling_blocked"], s["fanout_crossings"]) == (0,) * 4
+
+
+def test_f88_a_part_already_looked_at_on_its_own_is_looked_at_again(monkeypatch):
+    """F88: a search is not made twice, but what was there the first time may have moved."""
+    from kicad_placement import together
+    expected = _f88_place(monkeypatch, lambda solve, group, *how: solve(group, *how))
+    asked = []
+    passes = [{"track": "C3:1 → U1:3", "between": ["C2:1", "R4:1"]}]                    # (it asks for them once)
+    monkeypatch.setattr(together, "tight_passes", lambda *a: [passes.pop()] if passes else [])
+    monkeypatch.setattr(together, "_in_the_pass",
+                        lambda *a: asked.append(1) or (["C3"], box(17.5, 20, 17.7, 20.5), {"U1:3"}))
+    assert _f88_place(monkeypatch, lambda solve, group, *how: solve(group, *how)) == expected and asked
+
+
+def test_f88_at_the_end_nothing_moves_for_a_few_hundredths(monkeypatch):
+    """F88: with a rule for C3 alone, those 0.02 mm would be all there is to gain, and it would still break it."""
+    asked = []
+
+    def as_always(solve, group, *how):
+        asked.append(solve(group, *how))
+        return asked[-1]
+    before = _f88_place(monkeypatch, lambda *a: None, only="C3")
+    assert _f88_place(monkeypatch, as_always, only="C3") == before
+    assert any(asked) and before[0]["constraints_broken"] == 1
+
+
+@pytest.mark.parametrize("ref, other, dx, dy", [("C3", "R4", 0, -0.3), ("R4", "C3", 0.15, 0)])        # C3 goes first
+def test_f88_at_the_end_a_part_that_leaves_more_tracks_out_goes_back(monkeypatch, ref, other, dx, dy):
+    """F88: each search sees only the tracks around its part. If it leaves more tracks out on the board, all is as it
+    was: the parts, what is told of them, and what the next searches see. Here `other` comes nearer to its pin."""
+    seen = []
+
+    def put(group, was, x, y):
+        moved = was.move_to(x, y, was.angle)
+        group.raster.lift(was)
+        group.raster.put(moved)
+        return [moved if h is was else h for h in group.footprints]
+
+    def run(bad):
+        def at_the_end(solve, group, *how):
+            hs = {h.ref: h for h in group.footprints}
+            seen.append((group.group, group.raster.lab.copy(), how[5]))
+            if group.group == [other]:
+                return put(group, hs[other], hs[other].x + dx, hs[other].y + dy)
+            return put(group, hs[ref], hs["C2"].x, hs["C2"].y) if bad else None            # on the pads of another one
+        return _f88_place(monkeypatch, at_the_end)
+    expected, before = run(False), seen[-1]
+    assert [stay for g, _, stay in seen if g == [ref]] == [False, True]                    # (the second, F67's)
+    assert run(True) == expected
+    assert seen[-1][0] == before[0] == ["R4"] and (seen[-1][1] == before[1]).all()
+    assert "now there is room" in expected[2][other] and "now there is room" not in expected[2][ref]
+
+
+FREES, NEARER = (99.0, 0, 1.4), (50.0, 1, 0.5)                 # cost, tracks left out, mm its rules are missed by
+
+
+@pytest.mark.parametrize("ways, stay, chosen, nearer", [
+    ((NEARER,), True, NEARER, True),
+    ((NEARER,), False, None, False),                           # only in the last search: another one may free the track
+    ((FREES, NEARER), True, FREES, False), ((NEARER, FREES), True, FREES, False),               # to free it goes first
+    (((50.0, 2, 0.5),), True, None, False),                    # one more left out
+    (((50.0, 1, 1.4),), True, None, False),                    # no nearer: the parts do not move for that
+    (((50.0, 1, 1.38),), True, (50.0, 1, 1.38), True),         # (if it was not worth it in all, they go back later)
+    (((101.0, 1, 0.5),), True, None, False),                   # it costs more
+    ((NEARER, (49.0, 1, 0.6)), True, (49.0, 1, 0.6), True),
+])
+def test_f88_which_way_is_kept(ways, stay, chosen, nearer):
+    assert _f88_solve(ways, laid=True, stay=stay) == (chosen, nearer)
+
+
+@pytest.mark.parametrize("ways, chosen", [
+    ((NEARER,), NEARER), ((FREES,), FREES),
+    (((50.0, 1, 1.39),), (50.0, 1, 1.39)),                     # (here too)
+    (((50.0, 2, 0.5),), None),                                 # one more left out
+    (((50.0, 2, 0.5), (60.0, 1, 0.6)), (60.0, 1, 0.6)),
+    (((50.0, 1, 1.5),), None),                                 # farther
+    (((101.0, 1, 0.5),), None),                                # it costs more
+])
+def test_f88_which_way_is_kept_for_a_part_at_the_end(ways, chosen):
+    for stay in (False, True):
+        assert _f88_solve(ways, alone=True, stay=stay) == (chosen, False)
+    assert _f88_solve(((50.0, 2, 0.5),)) == ((50.0, 2, 0.5), False)       # the searches before that do not look at it
+
+
+def _f88_solve(ways, **how):
+    """The way chosen of these, and whether it is told as one nearer to its rules."""
+    from kicad_placement import together
+    g = object.__new__(together._Group)
+    before = (100.0, 1, 1.4)
+    g.footprints, g.refs, g.was, g.nearer = [SimpleNamespace(ref=before)], [], {}, False
+    g.total = lambda fps, refs: (fps[0].ref[0], 0, 0, [], set(), fps[0].ref[1], (0, 0))
+    g.broken = lambda fps: (2, fps[0].ref[2])
+    g.ways = lambda *a: [[SimpleNamespace(ref=w)] for w in ways]
+    best = g.solve(**how)
+    assert g.vias == (how.get("laid") or how.get("alone") or False)
+    return best and best[0].ref, g.nearer

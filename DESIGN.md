@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F86 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F88 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
@@ -507,6 +507,23 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
      go 2 to 6 mm from it (7 to 11 before), and one more short track is left without room.
    - The other six comparison boards do not change.
 
+   **A branch off a line** (F87, `verify._branch`). A strap pin is often a fast line too: the 1 kΩ of a BOOT button
+   hangs from a data line of the Ethernet PHY, or from the chip select of a flash memory. By track length the resistor
+   can be anywhere between the button and the line. On a private board it went to the button, and left a stub of 49 mm
+   on a 50 MHz line (the designer: 4.9). What comes after the resistor may be long, what comes before may not. So a
+   resistor that takes a branch off a line between ICs, to where there is none (a button, an LED, a transistor, a
+   header, a termination), goes at the IC that receives the line, with the weight of F75.
+   - If one output drives the line, that is the farthest IC from it. If none does, the one with an input, or else the
+     smallest: a memory and not its processor. Between two alike there is no telling, and it is placed as before.
+   - Not on a slow line, with an open output or a capacitor on it: there the stub does not matter.
+   - Not in series with a connector (F75, F83), nor one that measures a current (less than 1 Ω).
+   - In `conservative` it moves only if the line gets shorter by it: halfway along the line it leaves no stub either.
+
+   Of 68 boards, 7 have such a resistor, 9 in all: the designers put six of them within 5 mm of that pin. The two
+   farthest are on old demos of KiCad, on lines that are not fast. Two were the terminations of a DDR4 clock, taken
+   before for series resistors of its driver, 28 mm away. On the two comparison boards that have one, it goes from 49 to
+   2.5 mm. The other seven do not change, nor does any in `conservative`.
+
    **A capacitor named by a rule does not go last** (F83). A capacitor without a site within 5 mm of its pin waited, to
    be placed as a reserve (F20) after every resistor. On that dense board, the only capacitor of a supply pin had a site
    left at 5.6 mm, by chance. When a resistor went to its own pin it took that site, the capacitor went to 6.9 mm, and
@@ -790,6 +807,27 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    change. On 60 harder ones, with capacitors without rules on the pins between, the rules broken went from 107 to 96
    with the first change, and to 92 with both. It takes about 20 % longer on the first ones and up to half as much again
    on the others, since the second search is made only where a rule stays broken.
+   **Nearer to the rules, though no track is freed** (F88): with the resistor of F87 beside the PHY, two capacitors that
+   a rule ties to a supply pin ended up farther from it. The resistor had taken the place of another one among those
+   lifted in the search for a broken rule, and the one that stayed was in their way. The search for a track left out
+   (F62) comes later and lifts other parts. It found how to put the two back, for less cost and with nothing worse, and
+   threw it away because that track was left out all the same. Now the last of those searches, if it frees no track,
+   keeps a way that leaves the parts nearer to the rules they break. And nothing looked again at a part that broke a
+   rule once the others were settled. Now, at the end, each of them is looked at again on its own, and moves if that
+   leaves no more tracks out.
+   - Both only to meet one rule more, or to come 0.1 mm nearer in all. A few hundredths off a rule that cannot be met
+     moved parts for nothing on 76 of 240 random boards like those of F67. In a test it took one into the tolerance of
+     an isolation barrier (3.996 mm with a reserve of 4), as in F54.
+   - In all, and measured once the searches end: one part that turned to be 0.02 mm nearer left room for the next, which
+     went from 1.06 to 0.38 mm of its pin. Asking each part for 0.1 mm lost more than half of the gain.
+   - A step that leaves room to free a track is worth it too. On a second private board, asking for 0.1 mm there and then
+     lost the track that the next search freed, and the rules ended up missed by 12.27 mm instead of 11.42 (11.56 before
+     F87).
+
+   On that board the rules are missed by 5.80 mm in all, instead of 6.79 (5.95 before F87), and the decoupling
+   capacitors are 1.79 mm from their pins on average, instead of 1.88. On the random boards, what the rules are missed
+   by, all together, went from 116.1 to 113.6 mm: 15 boards end nearer to their rules, and none has more rules broken,
+   crossings or tracks left out.
    **Dividers read by pins next to each other** (F85): a pin that reads a divider wants its two resistors close (F77).
    Where several pins in a row read one each, those resistors compete for the same few millimetres, and the group
    search did not see it, since no rule names them. On a private board, a power multiplexer reads four dividers with
@@ -893,10 +931,10 @@ For placements done by hand: it starts from the current one.
   never stays (F26).
 - A feedback-pin resistor that complied does not move away from its pin (F8).
 - A part that belongs at a pin (F75, F77) has to gain three times as much to move, as the cost counts that pin three
-  times. Without that, four capacitors 2.3 mm from their pins moved to 0.6 on a finished board. For a resistor of a
-  weak node (F77) or of an RC filter (F82) that gain has to come from the track of the node, all of it: each one pulls
-  to the pin on its own, but the track goes from one to the next. On a private board one of two side by side moved 4.6
-  mm nearer the pin, and the node was as long as before.
+  times. Without that, four capacitors 2.3 mm from their pins moved to 0.6 on a finished board. For a resistor of a weak
+  node (F77), of an RC filter (F82) or of a branch (F87) that gain has to come from the track of the node, all of it:
+  each one pulls to the pin on its own, but the track goes from one to the next. On a private board one of two side by
+  side moved 4.6 mm nearer the pin, and the node was as long as before.
 - A part does not move to a site where it breaks more "near" and "separate" rules than where it was (F76), however much
   nearer it gets to one it cannot meet.
 - The two series parts of a differential pair that are side by side (F64) stay so: they move together or not at all.
@@ -1037,6 +1075,9 @@ times including reading the board.)
   resistors stay 5 to 9 mm from their pins, as on two private boards.
 - The resistor of an RC filter (F82) is known by being the only one on the net of its capacitor. With two there, or with
   a second capacitor in series, they are placed by track length.
+- A branch (F87) is measured to the pin of the IC, not to the nearest point of the line: with room only a few mm from
+  the pin, it may not be the shortest stub. A pull-up at one end of a line is not moved: the line is laid up to there
+  anyway.
 - The resistor that sets a pin (F80) is known by being alone on it: one in series with a capacitor, or two in series or
   in parallel, are placed by track length.
 - A protection (F79) is known by its name only: one called by a part number of its own ("D5V0L1B2") is placed by track
@@ -1190,3 +1231,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F84 | placed from scratch, the 10 µF of the two inputs of a power multiplexer went to the transistors those come through, 13 and 4 mm from its pins on a private board (the designer: 0.6): the schematic draws them nearer the transistors. On another one, a capacitor well placed gave its site to a resistor, to uncross two tracks, and ended 4.1 mm from its pin | a transistor or a resistor network does not own a capacitor if an IC of its sheet has a supply pin on its net. To uncross two tracks, a capacitor does not end more than 2 mm farther from its pin for a part that is not one |
 | F85 | placed from scratch, the resistors of four dividers read by four pins in a row, 0.5 mm apart, were placed one at a time on a private board: the first one stood in front of three of the pins, and the last ones ended up 5 to 7 mm from theirs | when one of them is more than 3 mm from its pin, those of the pins next to each other are placed again at once, if they come nearer with no more tracks that cross or do not fit. Nothing else moves |
 | F86 | placed from scratch, the 22 µF at the output of two bucks went last, as plain parts, their ground 7.8 and 13.2 mm from the converter's on a private board: the net, U4_VOUT, has neither a supply's name nor a power pin. Where the symbol draws SW as a power output, or the net is called 5V_SW, the bulk capacitors went to the load | the output of a converter is the pad of its inductor away from the switch node, whatever the names and the types of the pins: its bulk capacitors go there, the first one right after the inductor. Not if the converter feeds its own IC. A ferrite bead called L1 is no converter |
+| F87 | placed from scratch, the 1 kΩ of a BOOT button went to the button, and left a stub of 49 mm on the line it hangs from, a 50 MHz one of the Ethernet PHY, on a private board (the designer: 4.9): for track length, any point between the two is the same | a resistor that takes a branch off a line between ICs, to where there is none, goes at the IC that receives the line. Not on a slow line (an open output or a capacitor on it), nor if there is no telling which IC receives it |
+| F88 | with that resistor there, two capacitors tied to a supply pin of the PHY ended up farther from it. A later search, for a track left out, found how to put them back with nothing worse, and threw it away because it did not free that track | the last search for a track left out, if it frees none, keeps a way that leaves the parts nearer to the rules they break. At the end, each part that breaks a rule is looked at again on its own, and moves if that leaves no more tracks out. Both only to meet one more, or to come 0.1 mm nearer in all |
