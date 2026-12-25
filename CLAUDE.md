@@ -19,10 +19,12 @@ Read [DESIGN.md](DESIGN.md) first: decisions, what real boards taught the tool, 
   the whole computation in `tests/test_shortcuts.py`.
 - A wrong placement reported by a user is a failure to reproduce with a test, not something to fix by hand on their
   board.
+- Every change that a user can notice adds its entry to [CHANGELOG.md](CHANGELOG.md), under *Unreleased*, in the same
+  commit. A board that is not public is "a private board".
 
 ## Writing documentation
 
-Applies to the README, DESIGN, CONTRIBUTING, `docs/`, issue forms, release notes and the package descriptions
+Applies to the README, DESIGN, CONTRIBUTING, CHANGELOG, `docs/`, issue forms, release notes and the package descriptions
 (`pyproject.toml`, `server.json`, the GitHub "About").
 
 - Say what it is and what it does for the reader before how it works. The one-line summary is "Agent-assisted
@@ -37,6 +39,8 @@ Applies to the README, DESIGN, CONTRIBUTING, `docs/`, issue forms, release notes
 
 ## Releasing
 
+- In `CHANGELOG.md`, turn *Unreleased* into the new version with its date, open an empty *Unreleased* above it, and update
+  the links at the end. That section is the text of the GitHub release.
 - Bump the version in `pyproject.toml` **and** in `server.json` (its `version` and both package versions), then create
   a GitHub release `vX.Y.Z` (alphas and betas as pre-releases).
 - If the tag does not match those versions, `publish.yml` stops before publishing anything.

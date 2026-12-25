@@ -33,6 +33,7 @@ test = ["pytest>=8"]
 [project.urls]
 Homepage = "https://github.com/cvaldess/kicad-placement-mcp"
 Issues = "https://github.com/cvaldess/kicad-placement-mcp/issues"
+Changelog = "https://github.com/cvaldess/kicad-placement-mcp/blob/master/CHANGELOG.md"
 
 [project.scripts]
 kicad-placement = "kicad_placement.cli:main"

@@ -24,7 +24,8 @@ it is how every criterion in [DESIGN.md](DESIGN.md) came to be.
 4. Performance: measure with `cProfile` before optimising, and show that results are identical afterwards.
 5. Keep the rules of [CLAUDE.md](CLAUDE.md): no `import pcbnew`, never write a `.kicad_pcb` directly, nothing that
    relaxes a tolerance to make a test pass.
-6. `python -m pytest -q` must pass. Tests that need KiCad run in Docker and are skipped without the image.
+6. If a user can notice the change, add a line to [CHANGELOG.md](CHANGELOG.md), under *Unreleased*.
+7. `python -m pytest -q` must pass. Tests that need KiCad run in Docker and are skipped without the image.
 
 Code, comments and commit messages are in English. By contributing you agree that your contribution is licensed under
 GPL-3.0-or-later.

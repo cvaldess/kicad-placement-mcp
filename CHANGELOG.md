@@ -1,0 +1,282 @@
+# Changelog
+
+What changes for users in each version, newest first.
+
+The [README](README.md) explains the commands, options and rules named here. The numbers such as F85 are the entries of
+[DESIGN.md](DESIGN.md#field-failures), with the case behind each change and its measurements.
+
+All versions so far are alphas. The same board may be placed differently by a new version, and options may change.
+
+## [Unreleased]
+
+### Changed
+
+- **The output capacitors of a converter go next to its inductor.** The output is now known by the inductor, not by
+  the name of the net or the pin types of the symbol. On a private board placed from scratch, the ground of these
+  capacitors was 7.8 and 13.2 mm from the ground of their converters. Now it is at 4.1 and 3.7 mm (F86).
+- **A resistor that takes a branch off a line goes to the IC that receives the line.** The resistor of a boot button used
+  to go next to the button, and left a stub of 49 mm on a fast line. Now the stub is 2.4 mm. It does not apply to slow
+  lines, nor when the tool cannot tell which IC receives the line (F87).
+- **Parts that break a distance rule are looked at again at the end**, when the others are already in place. They move
+  only if one more rule is met, or if they come at least 0.1 mm nearer in all. On 240 random boards, 15 end up closer to
+  their rules and none farther. On one private board, this added a crossing between two tracks (F88).
+
+### Fixed
+
+- A ferrite bead with a reference such as `L1` is no longer taken for the inductor of a converter (F86).
+
+## [0.1.0a27] - 2026-12-24
+
+### Changed
+
+- A bulk capacitor goes to the IC that takes the supply, not to the transistor the supply comes through (F84).
+- A capacitor moves at most 2 mm farther from its pin to uncross two tracks (F84).
+- Dividers read by neighbouring pins are placed together, so the first one no longer blocks the others (F85).
+
+## [0.1.0a26] - 2026-12-24
+
+### Changed
+
+- The resistor of an RC filter goes next to its capacitor (F82).
+- A resistor in series with a line goes to the only pin that can drive it, also when that pin is bidirectional (F83).
+
+## [0.1.0a25] - 2026-12-24
+
+### Changed
+
+- `place` takes 27 to 50% less time from scratch and 42 to 74% less in `conservative`, with the same result (F81).
+
+## [0.1.0a24] - 2026-12-24
+
+### Added
+
+- `measure` lists the ESD and TVS diodes that are far from where their line enters the board (F79).
+
+### Changed
+
+- `place` puts ESD and TVS diodes at their connector (F79).
+- The resistor that sets a pin, such as a current limit, goes at that pin (F80).
+
+### Fixed
+
+- Values written as `R0402_10K_1%` or `R_10k_0402` were misread (F80).
+
+## [0.1.0a23] - 2026-12-23
+
+### Changed
+
+- The resistors of a divider or of a boot pin go next to the pin that reads them (F77).
+- `place` accepts a longer track if that meets one more rule, and looks further before giving up on a rule (F78).
+
+## [0.1.0a22] - 2026-12-23
+
+### Changed
+
+- Series resistors, filter capacitors and capacitors between two pins of a chip go next to their pin (F75).
+- `conservative` no longer moves a part to a site where it breaks more rules than before (F76).
+
+### Fixed
+
+- Net ties were ignored, and `place` could put one on top of another: a short circuit. If you used an earlier version on
+  a board with net ties, run `measure` on it again (F76).
+
+## [0.1.0a21] - 2026-12-23
+
+### Changed
+
+- At the input of a converter, the small capacitor goes nearer the pin than the large one (F72).
+
+### Fixed
+
+- `measure` called some good decoupling capacitors "blocked" (F70, F71).
+- A board without parts, or a rule that names a missing part, gives a warning instead of an error (F73).
+- `place` could put parts on top of a large one that had no site (F74).
+
+## [0.1.0a20] - 2026-12-23
+
+### Changed
+
+- `place` also frees the pads of long nets that have no way out, moving one or two parts by up to 0.3 mm (F69).
+
+## [0.1.0a19] - 2026-12-23
+
+### Added
+
+- `measure` lists the pads that cannot be routed with the parts where they are (F65, F68).
+
+### Changed
+
+- `place` tries small shifts to free those pads and to fit more short tracks (F65, F66).
+- When the rules of neighbouring parts do not all fit, each part gets as close to its rule as it can (F67).
+
+## [0.1.0a18] - 2026-12-22
+
+### Added
+
+- The two series parts of a differential pair are placed side by side (F64, issue #2).
+- `measure` lists the short tracks that do not fit next to the others, and `place` looks for room for them (F62).
+
+### Changed
+
+- **Breaking:** `apply --force` is now two options, `--force-routed` and `--force-mismatched` (F63, issue #1).
+
+### Fixed
+
+- Some tracks were reported as having no route through gaps where one track fits at 45° (F62).
+
+## [0.1.0a17] - 2026-12-22
+
+### Changed
+
+- A decoupling capacitor that meets its `near` rule from behind another part is placed again (F61).
+
+## [0.1.0a16] - 2026-12-22
+
+### Added
+
+- `measure` lists the tracks that leave a chip through a gap where they do not all fit.
+
+### Changed
+
+- Parts whose `near` rules compete are searched together, up to five at once.
+- `place` and `orient` keep the `separate` rules. Before, these were only measured.
+
+### Fixed
+
+- The grid used for local routes lost the edge of some pads, so a track could be given a route where it does not fit.
+
+## [0.1.0a15] - 2026-12-21
+
+### Changed
+
+- Each converter takes its own input and output capacitors, and `measure` reports the size of its loops.
+- A `near` rule from a capacitor to an IC also decides which pin the capacitor decouples.
+- A ferrite that filters the supply of one IC goes next to the pin it feeds.
+
+## [0.1.0a14] - 2026-12-21
+
+### Changed
+
+- The inductor of a converter goes near its switch pin, and the input capacitor is placed before it.
+
+## [0.1.0a13] - 2026-12-21
+
+### Changed
+
+- `measure` counts the tracks that cross as they leave a chip, and `place` avoids them.
+- A capacitor whose route is blocked tries its other rotations where it is.
+
+## [0.1.0a12] - 2026-12-20
+
+### Added
+
+- The matching network between a radio chip and its antenna is laid as a line, in the order of the schematic.
+
+### Fixed
+
+- 0201 parts were never moved, because of the extra pads of their KiCad footprints.
+- Values such as `4n3`, `1p5` and `2u2` are read correctly.
+
+## [0.1.0a11] - 2026-12-17
+
+### Added
+
+- Parts next to an IC turned 45° are turned with it, and `apply` can turn parts to 45°.
+- Each copy of a repeated sheet takes the placement of the first one.
+
+### Changed
+
+- Parts can go in the notches of a courtyard that is not a rectangle.
+- Needs shapely 2.1 and kicad-python 0.9.3, or later.
+
+## [0.1.0a10] - 2026-12-14
+
+### Changed
+
+- The log says which font the preview image uses.
+
+## [0.1.0a9] - 2026-12-11
+
+### Fixed
+
+- The same board and rules give the same proposal, wherever the parts were before (F36).
+
+## [0.1.0a8] - 2026-12-11
+
+### Fixed
+
+- A `decoupling` rule to a pin of a part that `place` also moves could break the `near` rule of another part (F35).
+
+## [0.1.0a7] - 2026-12-11
+
+### Fixed
+
+- The enable pin of a regulator was taken for a supply pin that needs a capacitor (F33).
+- A `near` rule from a capacitor to a part that is not an IC is now kept (F34).
+- The same board and rules give the same placement on every computer.
+
+## [0.1.0a6] - 2026-12-10
+
+### Changed
+
+- Parts just brought from the schematic, still outside the board, are reported in one line as not placed yet (F32).
+
+## [0.1.0a5] - 2026-12-08
+
+### Fixed
+
+- `apply` refuses if a part moved by hand in KiCad would go back to its old place (F31).
+
+## [0.1.0a4] - 2026-12-06
+
+### Added
+
+- The server tells the assistant the format of the rules file, and a wrong key is an error that names it (F29).
+
+### Changed
+
+- The reason given for each part names its `near` rules, with the distance it ended up at (F30).
+
+## [0.1.0a3] - 2026-12-06
+
+### Fixed
+
+- The warning about a capacitor with a doubtful owner says which pin it was placed at, and why (F28).
+
+## [0.1.0a2] - 2026-12-04
+
+Documentation only.
+
+## [0.1.0a1] - 2026-12-04
+
+First public alpha: `measure`, `place`, `orient` and `apply`, as an MCP server for AI assistants and as a command-line
+tool (F1 to F27).
+
+[Unreleased]: https://github.com/cvaldess/kicad-placement-mcp/compare/v0.1.0a27...HEAD
+[0.1.0a27]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a27
+[0.1.0a26]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a26
+[0.1.0a25]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a25
+[0.1.0a24]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a24
+[0.1.0a23]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a23
+[0.1.0a22]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a22
+[0.1.0a21]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a21
+[0.1.0a20]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a20
+[0.1.0a19]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a19
+[0.1.0a18]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a18
+[0.1.0a17]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a17
+[0.1.0a16]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a16
+[0.1.0a15]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a15
+[0.1.0a14]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a14
+[0.1.0a13]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a13
+[0.1.0a12]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a12
+[0.1.0a11]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a11
+[0.1.0a10]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a10
+[0.1.0a9]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a9
+[0.1.0a8]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a8
+[0.1.0a7]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a7
+[0.1.0a6]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a6
+[0.1.0a5]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a5
+[0.1.0a4]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a4
+[0.1.0a3]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a3
+[0.1.0a2]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a2
+[0.1.0a1]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a1
