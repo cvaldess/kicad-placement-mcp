@@ -9,6 +9,12 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ## [Unreleased]
 
+### Changed
+
+- **The resistor that feeds a Zener goes next to it**, and what is in series with it goes next to the resistor, without
+  a rule. On a private board where those nets cross the whole board, the two went over 80 mm away from the Zener. Now they
+  are 4 and 8 mm away. The Zener is recognised by its value, footprint, part number or description (F103).
+
 ## [0.1.0a31] - 2026-12-28
 
 ### Added

@@ -535,8 +535,13 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                 r = _leave_room(current, ref, pend, wanted, placed, ob, interior, assigned, served, restr, raster,
                                 claimed, constraints)
             if r is None:
-                r = _place_one(current, current.nets(), pend[ref], ob, interior, assigned, served, restr, raster,
+                nets = current.nets()
+                seen = _through(pend[ref], set(pend) - {x.ref for x in placed}, nets0, nets)
+                r = _place_one(current, seen, pend[ref], ob, interior, assigned, served, restr, raster,
                                claimed=claimed)
+                if r is not None and seen is not nets:               # F103: told without the net behind
+                    objs, reason = _targets(current, r[0], nets, None)
+                    r = (r[0], reason, _evaluate(_window(current, r[0], objs, raster), r[0], objs)[1], *r[3:])
             if r is None and ref in own:       # does not fit next to the pin without decoupling: next to its own
                 assigned[ref] = own.pop(ref)
                 why[ref] = why[ref].split(";")[0] + f"; does not fit next to the other pin: stays with {assigned[ref]}"
@@ -1565,13 +1570,27 @@ def _order(board: Board, pend: dict, placed: list[Footprint], assigned: dict, ru
             con = sum(1 for p in pend[r].pads if p.net and not is_ground(p.net) and p.net in placed_nets)
             return (is_tied, con, -len(r), r)
         r = max([r for r in rest if waits.get(r) not in rest] or rest, key=key)
-        r = next((c for _, c, _, why in pend[r].homes                    # F82: the capacitor of its RC first
-                  if why == "filters" and c in rest and waits.get(c) not in rest), r)
+        while (c := next((c for _, c, _, why in pend[r].homes            # F82: the capacitor of its RC first; F103: the
+                          if why in ("filters", "zener", "series")       # Zener, its resistor and what is in series
+                          and c in rest and waits.get(c) not in rest), None)) is not None:
+            r = c
         order.append(r)
         rest.remove(r)
         placed_refs.add(r)
         placed_nets |= {p.net for p in pend[r].pads if p.net}
     return order
+
+
+def _through(h: Footprint, pending: set[str], every: dict, nets: dict) -> dict:
+    """F103: `nets`, those of what is placed, as the resistor of a Zener looks at them to choose its site. With the part
+    in series still to be placed, its pad is alone in its net: it goes towards the net behind that part, as if that were
+    a wire. Only where it goes: the pad keeps its own net, or it could step on the copper of the other. `every`: the nets
+    with all the parts."""
+    for p in h.pads:
+        for x, _ in every.get(p.net, []):
+            if x.ref in pending and any(ref == h.ref and why == "series" for _, ref, _, why in x.homes):
+                return {**nets, p.net: nets.get(next(q.net for q in x.pads if q.net != p.net), [])}
+    return nets
 
 
 def _converter_inputs(h: Footprint, nets: dict) -> list[tuple[Footprint, Pad]]:
@@ -2281,9 +2300,10 @@ def _node_saves(nets, before: Footprint, after: Footprint) -> float:
     """F77: mm of track that the weak node of a resistor saves with it at `after` (inf if it is on none). Each of its
     resistors pulls to the pin on its own, but the track goes from one to the next: in `conservative`, one of two side
     by side moved 4.6 mm nearer the pin on a private board, and the node was as long as before. F82: the resistor of an
-    RC, likewise. F87: and that of a branch, that is as well halfway along its line as at the end."""
+    RC, likewise. F87: and that of a branch, that is as well halfway along its line as at the end. F103: and the one
+    that feeds a Zener."""
     for n, _, _, why in before.homes:
-        if why in ("reads", "filters", "branch"):
+        if why in ("reads", "filters", "branch", "zener"):
             a, c = (next(p for p in h.pads if p.number == n) for h in (before, after))
             rest = [(q.x, q.y) for x, q in nets.get(a.net, []) if x.ref != before.ref and x.ref[:2] != "TP"]
             return _mst(rest + [(a.x, a.y)]) - _mst(rest + [(c.x, c.y)])

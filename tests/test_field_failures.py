@@ -5741,3 +5741,123 @@ def test_f102_a_round_pad_drawn_as_an_oval():
 
     pad, where = placed("oval")
     assert _cross(pad) == [] and where == placed("circle")[1]
+
+
+# ------------------------------------------------------------------ F103
+
+def _f103_board(*extra, value="BZX84C5V1", rval="560", series="S", far="VIN", pin="input", d=("CL", "GND")):
+    """U1, whose pin 1 is on CL, 20 mm from J1, where VIN comes in; the Zener D1 on CL; R1 from CL to S and D2 from S to VIN."""
+    u1 = _footprint("U1", 0, 0, [replace(_pad("1", 2, 0, "CL"), pin_type=pin), _pad("2", 2, 1.27, "GND")],
+                    cy=box(-3, -3, 3, 3))
+    j1 = _footprint("J1", 0, 20, [_pad("1", 0, 20, "VIN"), _pad("2", 2.54, 20, "GND")], cy=box(-2, 18, 5, 22))
+    parts = [_r("D1", *d, 20, -8, value), _r("R1", "CL", series, 26, -8, rval), _r("D2", series, far, 32, -8, "1N4148W"),
+             *(_r(r, a, b, 38, -8 + 3 * i, v) for i, (r, a, b, v) in enumerate(extra))]
+    return Board("x", "", [replace(u1, value="MCU"), j1, *parts], box(-15, -15, 45, 30))
+
+
+@pytest.mark.parametrize("name, zener", [
+    ("BZX84C5V1", True), ("MMBZ5231B", True), ("1N4733A", True), ("1N4148W", False), ("1N5819", False), ("1N5408", False),
+    ("1SMA5919BT3G", True), ("MMSZ5V1", True), ("BZT52-C12", True), ("BAV99", False), ("SS14", False), ("SMAJ5.0A", False),
+    ("MM3Z3V3", True), ("ZMM5V6", True), ("Zener 12V", True), ("PZU5.1", True), ("BAT54", False), ("D", False)])
+def test_f103_the_names_of_the_zeners(name, zener):
+    from kicad_placement.verify import is_zener
+    assert is_zener(_r("D1", "CL", "GND", 0, 0, name)) is zener
+    assert is_zener(_r("D1", "CL", "X", 0, 0, name)) is False                     # not to ground: a gate's, for one
+    assert is_zener(_r("R1", "CL", "GND", 0, 0, name)) is False
+
+
+def test_f103_a_zener_by_its_description():
+    from kicad_placement.verify import is_zener
+    d = _r("D1", "CL", "GND", 0, 0, "D")
+    assert is_zener(replace(d, description="Zener diode")) and not is_zener(replace(d, description="LED with Zener diode"))
+    assert not is_zener(replace(d, description="Schottky diode"))
+
+
+@pytest.mark.parametrize("kw, extra, fed", [
+    ({}, (), True),
+    ({"rval": "4R7"}, (), False),                                                   # in series with a supply
+    ({"value": "1N4148W"}, (), False),
+    ({"value": "SMAJ5.0A"}, (), False),                                             # a protection (F79)
+    ({"pin": "output"}, (), False),                                                 # something else feeds the net
+    ({"pin": "power_out"}, (), False),
+    ({"pin": "power_in"}, (), True),                                                # what the Zener supplies
+    ({}, (("R2", "CL", "X", "1k"),), False),
+    ({}, (("R2", "CL", "GND", "10k"),), True),                                      # its load
+    ({}, (("L1", "CL", "X", "10u"),), False),
+    ({}, (("J2", "CL", "GND", ""),), False),
+    ({}, (("C1", "CL", "GND", "1u"), ("D3", "CL", "X", "BAV99"), ("TP1", "CL", "GND", "")), True),
+    ({}, (("D4", "CL", "GND", "BZX84C5V1"),), False),                               # two: which one?
+])
+def test_f103_the_resistor_that_feeds_a_zener(kw, extra, fed):
+    from kicad_placement.verify import mark_homes
+    homes = mark_homes(_f103_board(*extra, **kw), {}).by_ref()["R1"].homes
+    assert any(why == "zener" for *_, why in homes) is fed
+    assert not fed or homes == (("1", "D1", "1", "zener"),)
+
+
+def test_f103_the_zener_its_resistor_and_the_diode_in_series():
+    """On a private board, the nets of the Zener and of the supply cross all the board, and each part went to the nearest
+    point of its own: the resistor and the diode in series over 80 mm from the Zener. The three go one after the other,
+    and the resistor on the side where the supply comes from."""
+    from kicad_placement.place import _order, place
+    from kicad_placement.verify import mark_homes
+    b = mark_homes(_f103_board(), {})
+    fixed = [h for h in b.footprints if h.ref in ("U1", "J1")]
+    assert _order(b, {r: b.by_ref()[r] for r in ("D2", "R1", "D1")}, fixed, {}, {}) == ["D1", "R1", "D2"]
+    done, placed, no_room = place(_f103_board(), {})
+    hs, why = done.by_ref(), {c.ref: c for c in placed}
+    gap = lambda a, i, z, k: hs[a].pads[i].polygon().distance(hs[z].pads[k].polygon())
+    assert no_room == [] and gap("R1", 0, "D1", 0) < 2 and gap("R1", 1, "D2", 0) < 2
+    assert why["R1"].reason == "next to the Zener it feeds, D1:1" and "VIN" not in why["R1"].detail
+    assert why["D2"].reason == "next to the resistor of a Zener, in series with it, R1:2"
+    assert hs["D1"].y < hs["R1"].y < hs["D2"].y < hs["J1"].y
+
+
+@pytest.mark.parametrize("extra, kw, home", [
+    ((), {}, (("1", "R1", "2", "series"),)),
+    ((("C1", "S", "GND", "1n"),), {}, ()),                                          # the node goes somewhere else too
+    ((), {"far": "GND"}, ()),
+    ((), {"far": "S"}, ()),                                                         # shorted: in series with nothing
+    ((), {"value": "1N4148W"}, ()),                                                 # no Zener
+])
+def test_f103_what_is_in_series_with_the_resistor(extra, kw, home):
+    from kicad_placement.verify import mark_homes
+    assert mark_homes(_f103_board(*extra, **kw), {}).by_ref()["D2"].homes == home
+
+
+def test_f103_a_resistor_in_series_with_the_resistor():
+    from kicad_placement.verify import mark_homes
+    b = _f103_board()
+    b = replace(b, footprints=[h if h.ref != "D2" else _r("R2", "S", "VIN", 32, -8, "560") for h in b.footprints])
+    hs = mark_homes(b, {}).by_ref()
+    assert hs["R1"].homes == (("1", "D1", "1", "zener"),) and hs["R2"].homes == (("1", "R1", "2", "series"),)
+
+
+def test_f103_where_the_resistor_goes_with_its_diode_to_place():
+    """With the diode still to be placed, its other side goes towards the net behind it, as if the diode were a wire."""
+    from kicad_placement.place import _through
+    from kicad_placement.verify import mark_homes
+    b = mark_homes(_f103_board(), {})
+    r1, every = b.by_ref()["R1"], b.nets()
+    there = {n: [(h, p) for h, p in m if h.ref in ("U1", "J1", "D1")] for n, m in every.items()}
+    seen = _through(r1, {"R1", "D2"}, every, there)
+    assert [(h.ref, p.number) for h, p in seen["S"]] == [("J1", "1")] and seen["CL"] == there["CL"]
+    assert there["S"] == []
+    assert _through(r1, {"R1"}, every, there) is there                              # D2 is on the board already
+
+
+def test_f103_a_shorted_part_that_the_rules_let_move_does_not_stop_place():
+    from kicad_placement.place import place
+    assert place(_f103_board(far="S"), {"movable": ["D2"]})[2] == []
+
+
+def test_f103_the_resistor_does_not_step_on_the_copper_of_the_net_behind():
+    """On a private board: looking for its site as if its pad were on the supply, the resistor went on a via of it."""
+    from kicad_placement.place import place
+    b = _f103_board()
+    done, _, _ = place(b, {})
+    p = done.by_ref()["R1"].pads[1]
+    b = replace(b, vias=[Via(p.x + 0.7, p.y, 0.6, "VIN")])
+    done, _, no_room = place(b, {})
+    assert no_room == [] and pads_on_vias(done) == []
+    assert done.by_ref()["R1"].pads[0].polygon().distance(done.by_ref()["D1"].pads[0].polygon()) < 2

@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F102 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F103 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
@@ -613,6 +613,32 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    farthest are on old demos of KiCad, on lines that are not fast. Two were the terminations of a DDR4 clock, taken
    before for series resistors of its driver, 28 mm away. On the two comparison boards that have one, it goes from 49 to
    2.5 mm. The other seven do not change, nor does any in `conservative`.
+
+   **The resistor that feeds a Zener** (F103, `verify._zener_of`, `verify._series_of`). A Zener and its resistor work as
+   one part, a shunt regulator or the clamp of a line, but nothing said so: each went to the nearest point of its own
+   nets. On a private board the clamp hangs from two nets that cross the whole board: its resistor and the diode in
+   series with it went over 80 mm from the Zener, between centres (the designer: 7 and 11). Now the resistor's pad pulls
+   to the Zener, and what is alone in series with it, a diode or another passive, to the resistor, both with the weight
+   of F75. It counts for a resistor of 10 Ω or more that is the only one feeding the only Zener of that net.
+   - Not if something else feeds that net: an output, a connector, an inductor, a fuse, or a transistor by other than
+     its gate or base. Resistors to ground on it do not matter.
+   - A Zener is known by its name, as the protections are (F98): in the value, the footprint, the part number or the
+     description, with a pad to ground. The list has 94 % of the 16,190 that JLCPCB sells. An LED with one inside is not
+     one, nor is a protection, that goes where its line comes in (F79).
+   - The order is the Zener, the resistor, and then what is in series with it. While that part waits, the net between
+     the two has nothing placed on it, and that end of the resistor pulled nowhere: beside the Zener, but on the wrong
+     side of it, and the diode after it ended 11 mm from the designer's place. Now the resistor looks through the part
+     that waits, to the net behind it, as if it were a wire (`place._through`). Only where it pulls changes: the pad
+     keeps its own net. With the net behind on the pad itself, on another private board the resistor went 0.04 mm from
+     a via of the supply, as if it could touch it.
+   - The part in series needs its own pull. Anywhere between the resistor and the supply it takes about as much track:
+     on that other board the diode stayed 11 mm from the resistor (cost 8.7, and 9.2 beside the resistor).
+   - If the resistor has a `near` to something else, the rule rules, and it does not look through.
+
+   Of 64 boards, three have such a resistor: their designers put it 0.6, 1.6 and 3.1 mm from its Zener, pad to pad, and
+   the diode in series, on the two that have one, 1.0 and 2.6 mm from the resistor. On the first private board, the
+   resistor and the diode now go 4 and 8 mm from the Zener, between centres, and 2.7 and 2.8 mm from where the designer
+   has them, turned the same way. On the other, the diode goes 0.75 mm from its resistor.
 
    **A capacitor named by a rule does not go last** (F83). A capacitor without a site within 5 mm of its pin waited, to
    be placed as a reserve (F20) after every resistor. On that dense board, the only capacitor of a supply pin had a site
@@ -1293,9 +1319,9 @@ times including reading the board.)
 - The resistor that sets a pin (F80) is known by being alone on it: one in series with a capacitor, or two in series or
   in parallel, are placed by track length.
 - A protection (F79) is known by its name, its part number or its description only: one of a maker that is not in the
-  list, with nothing else that says it (F98), is placed by track length, and a Zener used as one too. That an IC comes
-  before it is judged by the gap to where the line comes in, not by the track. A connector between two boards counts as any
-  other, although no one touches it.
+  list, with nothing else that says it (F98), is placed by track length, and a Zener used as one too (the resistor that
+  feeds it goes to it, F103). That an IC comes before it is judged by the gap to where the line comes in, not by the
+  track. A connector between two boards counts as any other, although no one touches it.
 - A connector (F100) is known by its reference (J, CN, USB, CON, P), its library or the name of its footprint: one called
   X1 whose footprint has only the maker's part number is taken for an IC.
 - The copper that joins the pads of a net tie is taken as the shape around them; one drawn wider than its pads is not
@@ -1471,3 +1497,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F100 | the TVS of a power jack called DC1, on a demo board, was not measured nor taken to it; and on another and on a private one, nine supply pins of the USB connectors, USB701 and USB1, were told as an IC's without a capacitor | a connector is known by the name of its footprint too, whatever its reference, and there is a single definition for the whole tool |
 | F101 | on a private board placed from scratch, the 1 µF of a microcontroller's VREF+ went 15.6 mm away, with room at 1.7: there it covered the exits of six pins, 3 mm of cost each, and two of them were of pins without a net | the pins that KiCad gives an `unconnected-…` net have no exit to keep. That capacitor is now 1.4 mm away, and the mean track to the pin on that board goes from 2.33 to 1.88 mm |
 | F102 | on five of KiCad's demos, routed and with axial resistors, `place` ended in an error: "The ordinate (last) dimension should be 2 or 3, got 0" | the pad 2 of those resistors is an oval as wide as it is tall, so it has no straight part, and the cross that stands for a pad in the quick filter came out empty; its corners were made before looking at that. Such a pad now goes with its real outline, like a round one |
+| F103 | on a private board placed from scratch, the resistor of a Zener clamp and the diode in series with it went over 80 mm from the Zener (the designer: 7 and 11): their two nets cross the whole board, and nothing said that the three work together | the resistor that feeds a Zener goes to it, and what is in series with it, to the resistor, which until then looks through it to the net behind. The two are now 2.7 and 2.8 mm from the designer's place, without a rule |

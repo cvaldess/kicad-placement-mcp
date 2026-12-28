@@ -1757,6 +1757,8 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     - "branch": the resistor that takes a branch off a line between ICs, at the one that receives it (F87, `_branch`);
     - "sets": the resistor that sets a pin from ground, alone on its net (F80, `_setter`);
     - "filters": the resistor of an RC, at its capacitor, not at a pin (F82, `_filter_of`);
+    - "zener": the resistor that feeds a Zener, at it (F103, `_zener_of`);
+    - "series": what is in series with that resistor, on its other side, at it (F103, `_series_of`);
     - "joins": a capacitor between two pins of one IC (a bootstrap one, the filter of a differential input);
     - "serves": a capacitor to ground on the net of a single IC pin that reads it or hangs from it (the RC filter of an
       ADC input, a soft-start pin). Not with a connector, a transistor, a crystal, an inductor (but the one that
@@ -1782,12 +1784,14 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
             ic, q = out[0]
             if q.pin_type in DRIVES and ic.size >= 3 and not is_connector(ic):
                 return ((p.number, ic.ref, q.number, "drives"),)
-        return _only_driver(h, nets) or _filter_of(h, nets)
+        return _only_driver(h, nets) or _zener_of(h, nets) or _filter_of(h, nets) or _series_of(h, nets)
     if h.ref[:1] == "R" and h.ref[1:2].isdigit() and len(h.pads) == 2:
-        return _reader(h, nets) or _setter(h, nets) or _filter_of(h, nets)
+        return _reader(h, nets) or _setter(h, nets) or _zener_of(h, nets) or _filter_of(h, nets) or _series_of(h, nets)
     if len(h.pads) == 2 and is_protection(h):
         lines = [(p, _entry(p.net, nets)) for p in h.pads if not is_ground(p.net)]
         return tuple((p.number, at[0][0].ref, at[0][1].number, "protects") for p, at in lines if at) if len(lines) == 1 else ()
+    if at := _series_of(h, nets):
+        return at
     if not _is_capacitor(h):
         return ()
     if (ic := _joined(h, nets)) is not None:
@@ -2081,6 +2085,62 @@ def _filter_of(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
             _, ref, number = min(caps)
             found.append((p.number, ref, number, "filters"))
     return tuple(found)
+
+
+# F103: the families of Zeners of the parts catalogues, as those of the protections (`_PROTECTION`): 94 % of JLCPCB's.
+_ZENER = re.compile(
+    r"ZENER|(^|[^A-Z0-9])[A-Z]{0,2}("
+    r"BZ[BDGMQTVXY]\d|1N(47[2-6]|46[1-9]|52[2-7]|53[4-8]|59[1-5])\d|"
+    r"1N(528[01]|533[3-9]|7(4[6-9]|5\d)|9(5[7-9]|[6-8]\d|9[0-2]))(?!\d)|"
+    r"\d?SM[A-Z]{1,2}(47[2-6]|53[3-8]|59[1-5])\d|Z\dSM[ABC]|SM[AB]\dZ\d|SM[ABF]?Z\d|(MM|LM?|CM|G)SZ\d|MBZ5[23]\d\d|"
+    r"M\dZB?\d|AZ23|\dEZ\d|DL(47|52)\d\d|DZ\d|HPZR|PD\dZ|NZ[89]F|NZ[HX]\d|"
+    r"(CD|DD|ED|FD|GD|KD|PD|TD|UD|TF|UF|YF|GL|PL|RL|MT|PT)ZX?[A-Z]*-?\d|"
+    r"PZU\d|DFLZ|TZ[MQSX]|TCZM|TCLLZ|Z(M|MM|MY|PD|PY)\d)", re.I)
+
+
+def is_zener(h: Footprint) -> bool:
+    """F103: a Zener to ground, by the name of the part or of its footprint, its part number or its description. Not an
+    LED with one inside, nor a protection, that goes where its line comes in (F79)."""
+    return (re.match(r"(D|CR|ZD|DZ|Z|VD)\d", h.ref) is not None and any(is_ground(p.net) for p in h.pads)
+            and "LED" not in h.description.upper() and not is_protection(h)
+            and any(_ZENER.search(x) for x in (h.value, h.library.rsplit(":", 1)[-1], h.part, h.description)))
+
+
+def _zener_of(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
+    """F103: the Zener that resistor `h`, of FILTER_OHMS or more, feeds: a shunt regulator, or the clamp of a line. It is
+    the only resistor on that net, but for those to ground, and nothing else may feed it: an output, a connector, an
+    inductor, a fuse, or a transistor by other than its gate or base."""
+    if (ohms(h.value) or 0.0) < FILTER_OHMS or any(is_ground(p.net) for p in h.pads):
+        return ()
+    found = []
+    for p in h.pads:
+        zeners, alone = [], True
+        for x, q in nets.get(p.net, []) if p.net else []:
+            if x.ref == h.ref:
+                continue
+            if is_zener(x):
+                zeners.append((x, q))
+            elif (x.ref[:1] in ("R", "L", "F") and not any(is_ground(y.net) for y in x.pads)) or _comes_in(x) or \
+                    q.pin_type in DRIVES + ("power_out",) or \
+                    (x.ref[:1] == "Q" and not (q.function and _CONTROL.match(q.function))):
+                alone = False
+        if len(zeners) == 1 and alone:
+            found.append((p.number, zeners[0][0].ref, zeners[0][1].number, "zener"))
+    return tuple(found) if len(found) == 1 else ()
+
+
+def _series_of(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
+    """F103: the resistor of a Zener that `h`, a diode or another passive, is in series with: the two alone on the net
+    between them. Anywhere on the way to the supply it takes as much track, but the three are one regulator. Not with
+    its two pads on one net: it is in series with nothing."""
+    if len(h.pads) != 2 or not h.ref.startswith(PASSIVE_PREFIXES) or is_connector(h) or \
+            any(not p.net or is_ground(p.net) for p in h.pads) or h.pads[0].net == h.pads[1].net:
+        return ()
+    for p in h.pads:
+        others = [(x, q) for x, q in nets.get(p.net, []) if x.ref != h.ref]
+        if len(others) == 1 and others[0][0].ref[:1] == "R" and _zener_of(others[0][0], nets):
+            return ((p.number, others[0][0].ref, others[0][1].number, "series"),)
+    return ()
 
 
 def _joined(h: Footprint, nets) -> Footprint | None:

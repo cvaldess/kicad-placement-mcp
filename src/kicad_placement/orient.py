@@ -38,6 +38,8 @@ HOME = {"drives": "next to {}, which drives it", "joins": "between the pins it j
         "protects": "where the line it protects comes in, {}",                                           # F79
         "only": "next to {}, the only pin that can drive its line",                                       # F83
         "filters": "next to the capacitor it makes an RC with, {}",                                      # F82
+        "zener": "next to the Zener it feeds, {}",                                                       # F103
+        "series": "next to the resistor of a Zener, in series with it, {}",                              # F103
         "branch": "at the line it branches from, by {}",                                               # F87
         "sets": "next to the pin it sets, {}"}                                                           # F80
 BLOCKING = 2.0             # mm of cost if the part itself gets in the way of a path
