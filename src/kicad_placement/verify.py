@@ -7,7 +7,6 @@ import re
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from typing import NamedTuple
-from pathlib import Path
 
 from shapely.geometry import box
 from shapely.ops import unary_union
@@ -164,18 +163,10 @@ def routed_warning(board: Board) -> list[str]:
 
 
 def dru_warnings(board: Board, rules: dict | None) -> list[str]:
-    """Large clearance rules of the .kicad_dru (isolation) that no constraint covers with `"dru"`."""
-    rules = rules or {}
-    covered: set[str] = set()
-    for r in rules.get("constraints", []):
-        d = r.get("dru")
-        covered |= {d} if isinstance(d, str) else set(d or [])
-    where = f"placement/{Path(board.path).stem}.rules.json" if board.path else "the rules file"
-    # F29: the exact form, with "min" filled in; "a barrier with dru" was read as a key "barrier" with a field "dru"
-    return [f"the .kicad_dru has \"{n}\" (clearance {v:g} mm) and the rules do not cover it: add to \"constraints\" "
-            f"in {where} {{\"type\": \"barrier\", \"dru\": \"{n}\", \"min\": {v:g}, \"nets\": [...], "
-            f"\"footprints\": [...]}}, with the nets and footprints (or net \"classes\") of one side of the rule's "
-            "condition" for n, v in board.dru_clearances.items() if n not in covered]
+    """Isolation clearances of the .kicad_dru that no constraint covers, when their condition does not tell the "barrier" to
+    write. The others are questions (F94)."""
+    from .dru import gaps, missing
+    return [missing(board, g) for g in gaps(board, rules) if not g.sides]
 
 
 # ------------------------------------------------------------------ overlaps

@@ -326,6 +326,7 @@ class Board:
     zones: list[Zone] = field(default_factory=list)
     keepouts: list[Keepout] = field(default_factory=list)          # rule areas with keepout (F18)
     dru_clearances: dict[str, float] = field(default_factory=dict) # clearance rules ≥ 1 mm in the .kicad_dru (name → mm)
+    dru_conditions: dict[str, str] = field(default_factory=dict)   # the condition of each one (dru.py)
     vias: list[Via] = field(default_factory=list)
     tracks: list[Track] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)              # from the reader (e.g. doubtful outline)

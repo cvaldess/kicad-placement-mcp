@@ -687,17 +687,20 @@ def test_f29_rules_written_blind_are_an_error(tmp_path):
 
 @missing_by
 def test_f29_refusal_gives_the_exact_form(tmp_path):
-    """F29: "translated into a "barrier" with "dru"" was read as a key "barrier" with a field "dru". The refusal (and the
-    warning of `measure`) now gives the constraint as it is written, with the clearance already in "min"."""
+    """F29: "translated into a "barrier" with "dru"" was read as a key "barrier" with a field "dru". The refusal gives the
+    constraint as it is written, since F94 whole, and `measure` asks with it."""
     from kicad_placement import mcp_server as m
     board, _ = _by_without_rules(tmp_path)
     with pytest.raises(ValueError) as e:
         actions.place(board)
     for text in ('add to "constraints" in placement/BY1515_NUCLEO.rules.json',
-                 '{"type": "barrier", "dru": "barrera_tc", "min": 3.6, "nets": [...], "footprints": [...]}',
-                 '"dru": "barrera_by", "min": 3.6'):
+                 '{"type": "barrier", "dru": "barrera_tc", "min": 3.6, "nets": ["/GND_TC", "/+5V_TC", ',
+                 '"footprints": ["U2", "U4", "U5"]}',
+                 '{"type": "barrier", "dru": "barrera_by", "min": 3.6, "nets": ["/BY_MICRO", "/BY_R12"]}'):
         assert text in str(e.value)
-    assert sum('"type": "barrier"' in a for a in m.measure(str(board))["warnings"]) == 2
+    out = m.measure(str(board))
+    assert [q["dru"] for q in out["questions"][:2]] == [["barrera_tc"], ["barrera_by"]]
+    assert not any("barrera" in a for a in out["warnings"])
 
 
 def test_f29_the_server_gives_the_format():
@@ -5131,7 +5134,7 @@ def test_f92_those_that_move_a_part_the_most_go_first(monkeypatch):
 def test_f92_every_answer_on_a_public_board_closes_its_question():
     from kicad_placement.rules import check
     board = read_board(BY)
-    qs = ask(board, {}, [], scratch=True)
+    qs = [q for q in ask(board, {}, [], scratch=True) if q["about"] != "barrier"]          # (those, in test_dru.py)
     assert len(qs) >= 3 and all(len(q["answers"]) > 1 for q in qs)
     for q in qs:
         for a in q["answers"]:

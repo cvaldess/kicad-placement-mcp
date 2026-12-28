@@ -1,10 +1,10 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F93 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F94 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
-in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
-in private tests on the boards where it appeared.
+in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
+[tests/test_dru.py](tests/test_dru.py)) or in private tests on the boards where it appeared.
 Board names below are the two public boards in [tests/data](tests/data) (BY1515_NUCLEO and PRUEBA_INA); the other
 cases come from private boards and are described without them, except F37–F40 and M5–M8, found placing the
 passives of [4ch-RF-FE](https://github.com/JohnnyGOX17/4ch-RF-FE), a public RF board (MIT) not included here. F41,
@@ -980,7 +980,8 @@ protections' were nowhere. The assistant had to work out the rule from the sente
   asks 77 questions and `place` from scratch would ask 131. Every answer, written as a rule, closes its question and is a rule
   that can be applied.
 
-An isolation clearance of the `.kicad_dru` without its `barrier` is still a warning, and `place` still refuses (below).
+An isolation clearance of the `.kicad_dru` without its `barrier` is a question too, the first one, and `place` refuses until
+it is answered (F94, [below](#from-the-kicad_dru-to-the-barrier)).
 
 ### Adding the rule of an answer
 
@@ -1013,16 +1014,42 @@ it is the `barrera_tc` rule of the `.kicad_dru` (3.6 mm between the thermocouple
 did not know.
 
 - Constraint `barrier`: `{"type": "barrier", "dru": "barrera_tc", "min": 3.6, "nets": […], "footprints": […],
-  "classes": […]}`. The assistant translates it from the `.kicad_dru` condition (the syntax varies too much for a
-  general interpreter to pay off).
+  "classes": […]}`. The tool proposes it from the condition of the `.kicad_dru` (F94, below).
 - The domain's region is the outline of its copper zones. Pads of a domain part go inside it; pads of a foreign part at
   ≥ `min` from it; copper at ≥ `min` from the other domain's pads. Measured with pads, not courtyards. Bridges (parts
   with pads on both sides: isolators, isolated converters) do not count.
 - With both planes drawn and a moat between them (F23): a foreign part next to the barrier has each pad centre inside
   its plane; a domain part has its centres inside its plane and its pads at ≥ `min` from the foreign one. Without any
   zone (a board placed from scratch), new sites keep `min + margin` (1 mm by default) from the other side's copper.
-- `measure` warns, and `place` refuses unless forced (M2), if the `.kicad_dru` has a clearance ≥ 1 mm that no `barrier`
-  covers. The message gives the constraint to add, with `min` already filled in (F29).
+- `place` refuses unless forced (M2) if the `.kicad_dru` has a clearance ≥ 1 mm that no `barrier` covers. `measure` asks for
+  the `barrier`, or warns if the condition does not tell it. The message gives the constraint to add, with `min` already
+  filled in (F29).
+
+### From the `.kicad_dru` to the barrier
+
+Only the name and the distance of each clearance used to be read, and the assistant translated the condition. Now it is read
+too (F94, [dru.py](src/kicad_placement/dru.py)). What it does not understand counts as "it could be", so with a doubt `place`
+goes on refusing.
+
+- **Read as KiCad 10 does**, tried with its DRC on copies of a public board. It is not always what it looks like. A and B are
+  interchangeable, so there is no need to write the condition both ways. `||` goes before `&&`. `==` takes wildcards and
+  ignores case, while `memberOfFootprint` and `hasNetclass` take wildcards but not another case. A net with a net class is in
+  `Default` as well. On 60 random conditions, the pairs of pads that the tool finds are those of the DRC.
+- **What does not depend on where the parts are needs no barrier**: one of the two items has to be a zone, whose fill keeps
+  away on its own, or both have to be pads of the same part.
+- **The sides come from what the condition says that an item is**: its nets, classes and footprints. What it says that an item
+  is not is the other side, or an exception. Each side is made into a barrier and checked with the pads of the board, by
+  pairs: it has to keep apart all that the condition does.
+- **All the sides that do are answers**, first the one that asks the least in excess, and its `note` says of whom. A barrier
+  cannot make exceptions: `B.NetClass != 'HV_LOW'` lets that class come nearer, and the barrier does not. If no side is
+  enough, the best one is offered, and the note says what is missing: the nets of a side apart from each other.
+- **In an `||` about the same item, all its parts go in the side**, even one that changes nothing today. After a change in a net
+  class the barrier would fall short, and nothing would say so.
+- **Measured** on 65 boards without their rules: 12 clearances on 8 of them. Four need no barrier, and the other eight are seven
+  questions, as two of them are the same one with A and B swapped. The sides are those written by hand on BY1515 and on a
+  private board. All the answers can be added, close their question, and let `place` run.
+- **Not looked at**: a later rule of the `.kicad_dru` that takes precedence over an earlier one, and whether a rule is only
+  about tracks. In both cases it asks for a barrier that may not be needed.
 
 ## Apply
 
@@ -1301,3 +1328,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F91 | the README said that an ambiguous match is told, and `measure` never did: `decoupling_ambiguous` was always 0. The doubt was only looked for in capacitors without a pin, and since the matching (F13) all have one. On 64 boards, 36 capacitors on 9 of them have a pin of another IC less than 1 mm farther than their own, or even nearer | a question (F92) has its two pins and the distance to each, and the report has them in `other` and `other_mm`. A `decoupling` rule, or a `near` to the IC, settles it. After `place`, a pin is in doubt only if it was read from where the capacitor was, not if the placer chose it. The doubt changes no placement: the pin of the matching is still taken |
 | F92 | what the board does not tell was said in sentences: the assistant had to work out the rule from them, some were only said by `place`, and the protections whose line goes to several connectors were not told. Once the assistant knew that the choice of the tool was right, there was no way to close the doubt | `questions` in `measure`, `place` and `orient`: the candidates, the pin taken, the distances and the rule to write for each answer. `settled` closes one without a rule. Placements do not change |
 | F93 | the assistant had to edit the rules file by hand to write the rule of an answer: it could take away or change what was there, and a wrong pin only came out in the next `measure`, as a warning | `add_rules`: checks the rules against the board and against the ones in the file, and adds them all or none, with the reason of each. What was in the file stays as it was |
+| F94 | `place` refused for a clearance of the `.kicad_dru` between a net and a zone, which does not depend on where the parts are: there was no sensible barrier to write, only `force`. For the ones that do, the assistant had to translate the condition | the condition is read as KiCad does. What cannot depend on the placement is left out, and the rest are questions with the barrier written and checked on the pads of the board. In doubt, `place` still refuses |

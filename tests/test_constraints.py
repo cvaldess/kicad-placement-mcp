@@ -75,11 +75,11 @@ def test_barrier_region_and_copper():
 
 
 def test_dru_clearance_warning():
-    from kicad_placement.kicad_pcb import dru_clearances
+    from kicad_placement.dru import clearances
     text = ('(version 1)\n# a comment (with an unclosed parenthesis\n'
             '(rule "isolated"\n\t(condition "A.NetName == \'X\'")\n\t(constraint clearance (min 3.6mm)))\n'
             '(rule "fine" (condition "A.Type == \'Pad\'") (constraint clearance (min 0.15mm)))')
-    assert dru_clearances(text) == {"isolated": 3.6}
+    assert clearances(text) == ({"isolated": 3.6}, {"isolated": "A.NetName == 'X'"})
     p = _board()
     p.dru_clearances = {"isolated": 3.6}
     assert len(verify(p, {}).warnings) == 1

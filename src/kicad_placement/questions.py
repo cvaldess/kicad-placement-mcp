@@ -13,6 +13,13 @@ answers. Parts with the same net and the same candidates share a question, but e
 goes away with its rule, or with the part in "settled" if what the tool does is right.
 
 They change no placement. Nor are they asked when the board answers (`_answered`), unless `place` starts from scratch.
+
+An isolation clearance of the .kicad_dru without its "barrier" is another question (F94, dru.py), and `place` refuses until it
+has one. It has no parts: it names the rules of the .kicad_dru, and each answer is a side to keep apart from the rest:
+
+    {"about": "barrier", "refs": [], "dru": ["iso"], "question": "which side does iso (3.6 mm) of the .kicad_dru keep …?",
+     "answers": [{"to": "nets /GND_ISO; footprints U2", "rule": {"constraints": [{"type": "barrier", "dru": "iso", …}]},
+                  "note": "stricter than the .kicad_dru with net /LOW"}, …]}
 """
 from __future__ import annotations
 
@@ -20,6 +27,7 @@ import math
 from typing import NamedTuple
 
 from . import schematic
+from .dru import gaps, says
 from .model import Board, Footprint, Pad, is_ground
 from .verify import (DECOUPLING_RADIUS, _entries, _expand, _is_capacitor, applicable, assign_decoupling, by_ref,
                      decoupling_pads, decoupling_rules, is_bulk, is_protection, mark_not_decoupling, mark_switch,
@@ -61,7 +69,16 @@ def ask(board: Board, rules: dict | None, decoupling: list[dict], taken: dict[st
         groups.setdefault((d.about, d.net, frozenset(x.ref for x, _ in d.pins)
                            if d.about == "decoupling" else frozenset((x.ref, p.number) for x, p in d.pins)), []).append(d)
     out = [_question(board, g) for g in groups.values()]
-    return sorted(out, key=lambda q: -q["moves_mm"])
+    return _barriers(board, rules) + sorted(out, key=lambda q: -q["moves_mm"])
+
+
+def _barriers(board: Board, rules: dict) -> list[dict]:
+    """F94: the isolation clearances of the .kicad_dru without their "barrier". They go first: `place` refuses without it."""
+    return [{"about": "barrier", "refs": [], "dru": g.names,
+             "question": f"which side {'does' if len(g.names) == 1 else 'do'} {_and(g.names)} ({g.mm:g} mm) of the .kicad_dru "
+                         "keep apart from the rest?",
+             "answers": [{"to": says(s.rule), "rule": {"constraints": [s.rule]}} | ({"note": s.note} if s.note else {})
+                         for s in g.sides]} for g in gaps(board, rules) if g.sides]
 
 
 def _pins(board: Board, decoupling: list[dict]):
@@ -177,6 +194,8 @@ def _and(names: list[str]) -> str:
 def line(q: dict) -> str:
     """A question in one line, for the command line."""
     def of(a: dict) -> str:
+        if q["about"] == "barrier":
+            return a["to"] + (f" ({a['note']})" if "note" in a else "")
         mm = [x for x in a["mm"].values() if x is not None]
         drawn = [x for x in a["schematic_mm"].values() if x is not None]
         said = [f"{min(mm):g} mm away" if min(mm) == max(mm) else f"{min(mm):g} to {max(mm):g} mm away"] if mm else []

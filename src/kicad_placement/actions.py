@@ -59,10 +59,10 @@ def place(board_path, rules: dict | None = None, movable: set[str] | None = None
     and how much it moves; `changed` and `unchanged` sum it up.
     """
     from .place import place as _place
-    from .verify import dru_warnings
+    from .dru import gaps, missing
     board = read_board(board_path)
-    if not force and (missing := dru_warnings(board, rules)):
-        raise ValueError("not placing: " + "; ".join(missing) + " (or force)")
+    if not force and (found := gaps(board, rules)):
+        raise ValueError("not placing: " + "; ".join(missing(board, g) for g in found) + " (or force)")
     asg: dict = {}
     extra: dict = {}
     new, placed, no_room = _place(board, rules, movable, conservative=conservative, threshold=threshold, assignment=asg,

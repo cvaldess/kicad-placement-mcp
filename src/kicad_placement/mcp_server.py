@@ -36,12 +36,15 @@ add the rule of what they say with `add_rules`, with the reason. Ask the user on
 question may have different answers. If what the tool took is right, or no answer fits, put the part in "settled" with the
 reason. `place` from scratch may ask more than `measure`, as it does not look at where the parts were: add those rules too
 and run it again.
+A question about a "barrier" is an isolation clearance of the .kicad_dru that the rules do not have. `place` refuses until
+one of its answers is added, and "settled" does not close it. Each answer is a side to keep apart from the rest, and one is
+enough. Tell the user its `note`, if it has one: where the barrier and the clearance are not the same.
 The board's rules (anchors, decoupling, constraints, isolation barriers) go in placement/<board>.rules.json (format below).
 `add_rules` adds "decoupling", "settled" and "constraints" to it. Anchors, exemptions and any change to a rule that is
 there are edited in the file, if the user agrees. If `warnings` says the .kicad_dru has a clearance the rules do not cover,
-add the "barrier" before trusting the placer. Any placement the user considers wrong is a failure of the tool or of the
-rules: help the user report it (https://github.com/cvaldess/kicad-placement-mcp/issues) instead of fixing it by hand on the
-board.
+its condition does not tell the sides: fill in the "barrier" it gives and add it before `place`. Any placement the user
+considers wrong is a failure of the tool or of the rules: help the user report it
+(https://github.com/cvaldess/kicad-placement-mcp/issues) instead of fixing it by hand on the board.
 
 """ + FORMAT
 

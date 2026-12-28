@@ -2,8 +2,8 @@
 
 In the rules: {"type": "barrier", "dru": "barrier_tc", "min": 3.6, "nets": [...], "footprints": [...], "classes": [...],
 "margin": 1.0} (`nets` accepts wildcards; `footprints`: all their pads belong to the domain; `classes`: net classes;
-`margin`, optional, see below). Claude translates it from the .kicad_dru condition; `dru` says which rule there it covers
-(if one is missing, `measure` warns).
+`margin`, optional, see below). `dru` says which rule of the .kicad_dru it covers. If one is missing, `measure` asks for it
+with the barrier written from the condition (F94, dru.py).
 
 For placing, what the designer would see in KiCad (BY1515: the placer put R14, C4, C3 and R13 inside the strip):
 - Domain region = outline of its copper zones on the part's side (on BY1515, the GND_TC zone). The pads of a foreign

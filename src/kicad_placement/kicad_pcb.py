@@ -39,7 +39,8 @@ def read_board(path: str | Path) -> Board:
         (board.track, board.min_track), (board.via, board.min_via) = _sizes(pro)
     dru = path.with_suffix(".kicad_dru")
     if dru.exists():
-        board.dru_clearances = dru_clearances(dru.read_text(encoding="utf-8"))
+        from .dru import clearances
+        board.dru_clearances, board.dru_conditions = clearances(dru.read_text(encoding="utf-8"))
     from .copper import mark_own_routing
     mark_own_routing(board)                         # with the positions as read: whatever moves later keeps it
     return board
@@ -129,34 +130,6 @@ def _keepout(n: sx.Node) -> Keepout | None:
     if not forbids or pol is None:
         return None
     return Keepout(str(sx.value(n, "name", "")), layers, pol, forbids)
-
-
-def dru_clearances(text: str, min_mm: float = 1.0) -> dict[str, float]:
-    """Rules of the .kicad_dru with `(constraint clearance (min X))` ≥ `min_mm`: the ones separating domains
-    (isolation). Only the name and the clearance are read: Claude translates the condition into a "barrier" constraint
-    with `"dru": name`."""
-    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
-    root = sx.parse("(dru " + "\n".join(lines) + ")")
-    out = {}
-    for r in sx.children(root, "rule"):
-        for c in sx.children(r, "constraint"):
-            m = sx.child(c, "min")
-            if len(c) > 1 and c[1] == "clearance" and m is not None and (v := _mm(m[1])) is not None and v >= min_mm:
-                out[r[1]] = v
-    return out
-
-
-def _mm(v: str) -> float | None:
-    for suf, k in (("mm", 1.0), ("mil", 0.0254), ("in", 25.4), ("um", 0.001)):
-        if v.endswith(suf):
-            try:
-                return float(v[: -len(suf)]) * k
-            except ValueError:
-                return None
-    try:
-        return float(v)
-    except ValueError:
-        return None
 
 
 # ------------------------------------------------------------------ footprints

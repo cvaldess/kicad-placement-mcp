@@ -9,6 +9,25 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ## [Unreleased]
 
+### Added
+
+- **The tool writes the rule that an isolation clearance needs.** When the board's custom rules (its `.kicad_dru` file)
+  keep two parts of the circuit 1 mm or more apart, the placer needs a `barrier` in the rules file. Now `measure` asks
+  which side to keep apart from the rest, and each answer has its `barrier`, ready for `add_rules`. It also says where
+  the `barrier` is stricter than the clearance. Until now it was a warning, and the assistant had to work out the nets and
+  the footprints from the condition of the custom rule (F94).
+
+### Changed
+
+- Those warnings are now `questions`, the first ones in the list. A warning is left only when the condition does not tell
+  the two sides. When `place` refuses, its message has the `barrier` written too (F94).
+
+### Fixed
+
+- **`place` no longer refuses because of a clearance that does not depend on where the parts are**, such as the one
+  between a net and a copper zone, or between two pads of the same part. There was no sensible `barrier` to write for it,
+  and the only way out was to force it (F94).
+
 ## [0.1.0a29] - 2026-12-28
 
 ### Added
