@@ -276,6 +276,26 @@ def unplaced(board: Board, h: Footprint) -> bool:
     return not board.outline.intersects(shape)
 
 
+MOSTLY_OUT = 0.75        # with more than this part of the anchors outside, it is the outline that is in doubt (F95)
+
+
+def off_board(board: Board) -> set[str]:
+    """F95: the parts that lie entirely outside the board, also those the placer does not move: not placed yet. None if
+    that is most of the ICs and connectors: then the outline read may not be the board's (F5). The passives do not count
+    for that: right after updating the PCB from the schematic, all of them are outside."""
+    from .place import is_movable
+    if board.outline is None:
+        return set()
+    ins, out, anchors = set(), set(), [0, 0]
+    for h in board.footprints:
+        if h.pads:
+            shape = h.courtyard if h.courtyard is not None else unary_union([p.polygon() for p in h.pads])
+            off = not board.outline.intersects(shape)
+            (out if off else ins).add(h.ref)
+            anchors[off] += not (h.twins or is_movable(h, {}))       # (a pair placed as one part, F64)
+    return out - ins if anchors[1] <= MOSTLY_OUT * sum(anchors) else set()
+
+
 def edge(board: Board, minimum: float, exempt: set[str]) -> list[dict]:
     """Copper closer than `minimum` to the edge (like KiCad's "copper to edge"); for passives, also a courtyard outside
     the board: the same criterion the placer uses (F9). Connectors stick out on purpose.
@@ -886,12 +906,12 @@ def mark_switch(board: Board) -> Board:
 
 def switch_nodes(board: Board) -> list[dict]:
     """F47: each converter's switch node, pin → inductor pad, with the gap between their copper in mm (what the
-    datasheets ask to keep as short as possible)."""
-    nets = board.nets()
+    datasheets ask to keep as short as possible). Not those of an IC not placed yet (F95)."""
+    nets, off = board.nets(), off_board(board)
     out = []
     for h in board.footprints:
         for p in h.pads:
-            if (sw := switch_pin(h, p, nets)) is not None:
+            if (sw := switch_pin(h, p, nets)) is not None and sw[0].ref not in off:
                 ic, q = sw
                 out.append({"ic": ic.ref, "pin": q.number, "inductor": h.ref, "pad": p.number,
                             "mm": round(p.polygon().distance(q.polygon()), 2)})
@@ -951,8 +971,9 @@ def converter_loops(board: Board) -> list[dict]:
     output one (the nearest to the input pin and to the inductor's output, within DECOUPLING_RADIUS) to the IC's ground
     pad nearest its switch pin. The input loop carries the switched current (TI, Nordic: as short as possible, the
     capacitor's ground right at PGND/PVSS); converters sharing an input pin get one capacitor each.
-    → [{ic, pin (switch), inductor, ground, input, input_mm, output, output_mm}]: mm between copper, None if none."""
-    nets = board.nets()
+    → [{ic, pin (switch), inductor, ground, input, input_mm, output, output_mm}]: mm between copper, None if none. Not
+    those of an IC not placed yet (F95)."""
+    nets, off = board.nets(), off_board(board)
     hs = board.by_ref()
     caps = [c for c in board.footprints if _is_capacitor(c) and is_ground(c.pads[0].net) != is_ground(c.pads[1].net)]
 
@@ -974,7 +995,7 @@ def converter_loops(board: Board) -> list[dict]:
         ic = hs.get(h.loop[0])
         g = next((q for q in ic.pads if q.number == h.loop[1]), None) if ic else None
         sw = switch_pin(h, next(p for p in h.pads if p.number == h.switch_pads[0]), nets)
-        if g is None or sw is None:
+        if g is None or sw is None or ic.ref in off:
             continue
         ins = [i for i, gg, s in ic.returns if gg == g.number and s == sw[1].number] \
             or [i for i, gg, _ in ic.returns if gg == g.number]

@@ -56,7 +56,7 @@ def outline_warning(board: Board) -> list[str]:
     footprints of `board` as they are: in `place`, the "after" no longer counts the ones that were outside."""
     if board.outline is None:
         return []
-    from .verify import by_ref, unplaced
+    from .verify import by_ref, off_board, unplaced
     zone = board.outline.buffer(1.0)
     loose = by_ref(h.ref for h in board.footprints if unplaced(board, h))
     outside = by_ref(h.ref for h in board.footprints
@@ -65,7 +65,8 @@ def outline_warning(board: Board) -> list[str]:
     if loose:
         out.append(f"not placed yet: {len(loose)} two-pad part{'s lie' if len(loose) > 1 else ' lies'} entirely outside "
                    f"the board ({_some(loose)}), as KiCad leaves new parts after updating the PCB from the schematic; "
-                   "`place` places them")
+                   + ("`place` places those that go with something on the board" if off_board(board) - set(loose)   # F95
+                      else "`place` places them"))
     if outside:
         out.append(f"doubtful outline: {len(outside)} footprints lie outside the Edge.Cuts read ({_some(outside)}); "
                    "the edge check is not reliable")

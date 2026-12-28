@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F94 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F95 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
@@ -137,6 +137,9 @@ usually goes wrong: the orientation of the passives and the decoupling.
 - Parts not placed yet (F32): after updating the PCB from the schematic, KiCad leaves the new parts outside the board.
   The two-pad parts lying entirely outside get their own warning and one problem line, so the other problems still
   fit in the list. The "doubtful outline" warning is left for anchors outside, or parts only partly outside.
+  The switch node and the loops of a converter are not measured while its IC is outside (F95): on a private board the
+  longest switch node after `place`, 43 mm, was of one of those, and hid the others. `verify.off_board` says what is
+  not placed yet.
 - Pads on vias or tracks of other nets, at the net-class clearance (F3, F25). A part's own routing does not count:
   what leaves its pads along tracks of its net up to the first branch or another part's pad, with the vias on the way.
 - Parts in keepout areas drawn in KiCad (F18): `footprints` forbids the courtyard on its side, `pads` the copper.
@@ -284,6 +287,19 @@ rotation that blocked the +3V3_TC rail with its own ground pad. The user saw it 
 ## Placement (`place`)
 
 Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
+
+**Anchors not placed yet** (F95, [waiting.py](src/kicad_placement/waiting.py)). One that lies entirely outside the board
+is left out of the placement, as if it did not exist. A part goes on the board only if something on it needs it. The rest
+wait where they are, inside or outside, and the report says for what ("U6 is not placed yet").
+- What a part goes to is what the placer would bind it to: a `decoupling` rule, the pin of a switch node, a feedback
+  node or a gate, or the pins it may decouple. If nothing binds it, its neighbours count: those on its signal nets, and
+  on the net with the fewest parts. With one of them on the board, or a `near` rule to something on it, it enters.
+- The small capacitors of a supply are all alike. Those already on the board take its pins first. One still outside
+  enters only for a pin that is left; if there is none, it is for the IC to come.
+- A connector outside does not hold a part that also goes with others on the board.
+- It is not done if more than three quarters of the anchors are outside: then the outline may not be the board's (F5).
+  The passives do not count for that, as all of them are outside after the first update from the schematic.
+- `conservative` does not need it: what is outside looks for a site only next to where it is, and stays.
 
 1. **Order**: the chokes of RF stages first (M5); then the input capacitor of each converter (and, if its inductor
    joins two switch pins, the capacitors of the outputs next to them: F52), then the inductors of their switch nodes
@@ -1329,3 +1345,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F92 | what the board does not tell was said in sentences: the assistant had to work out the rule from them, some were only said by `place`, and the protections whose line goes to several connectors were not told. Once the assistant knew that the choice of the tool was right, there was no way to close the doubt | `questions` in `measure`, `place` and `orient`: the candidates, the pin taken, the distances and the rule to write for each answer. `settled` closes one without a rule. Placements do not change |
 | F93 | the assistant had to edit the rules file by hand to write the rule of an answer: it could take away or change what was there, and a wrong pin only came out in the next `measure`, as a warning | `add_rules`: checks the rules against the board and against the ones in the file, and adds them all or none, with the reason of each. What was in the file stays as it was |
 | F94 | `place` refused for a clearance of the `.kicad_dru` between a net and a zone, which does not depend on where the parts are: there was no sensible barrier to write, only `force`. For the ones that do, the assistant had to translate the condition | the condition is read as KiCad does. What cannot depend on the placement is left out, and the rest are questions with the barrier written and checked on the pads of the board. In doubt, `place` still refuses |
+| F95 | with some ICs still outside the board, `place` from scratch took their parts to the point of the edge nearest to them, up to 94 mm from the pin they were "next to". Those ICs also took capacitors from the ones on the board: seven 100 nF of a microcontroller went to the memory outside, found no room there, and ended at another memory, most of them about 20 mm from their pins | an anchor not placed yet draws no part. What goes only with it stays where it is and is listed in `waiting`, with the reason. On that board, 27 parts wait, the seven capacitors are at the microcontroller's pins, and the mean decoupling route goes from 13.85 to 1.21 mm. Its converters are not measured either |

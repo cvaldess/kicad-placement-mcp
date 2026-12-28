@@ -27,6 +27,12 @@ All versions so far are alphas. The same board may be placed differently by a ne
 - **`place` no longer refuses because of a clearance that does not depend on where the parts are**, such as the one
   between a net and a copper zone, or between two pads of the same part. There was no sensible `barrier` to write for it,
   and the only way out was to force it (F94).
+- **`place` from scratch no longer places parts around an IC or a connector that is still outside the board.** Its parts
+  went to the edge of the board, up to 94 mm from the pin they were said to be next to, and it took capacitors from the
+  ICs already placed. Now the parts that go only with it stay where they are, in a new list, `waiting`, with the reason:
+  "U6 is not placed yet". The ones that go with something on the board are placed as before (F95).
+- `measure` and `place` no longer count the switch node and the loops of a converter whose IC is still outside the board.
+  They hid those of the other converters (F95).
 
 ## [0.1.0a29] - 2026-12-28
 

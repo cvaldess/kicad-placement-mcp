@@ -51,7 +51,7 @@ from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _coun
                      tee_margin, rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
                      Track, FAN_RADIUS, FAN_BEHIND, FAN_NEIGHBOURS, crossing, switch_pin, mark_switch, mark_homes,
                      home_pin, decoupling_rules, loop_return, filter_feed, is_bridge, own_nets, separations,
-                     separation, part_geom, _constraint, _mst)
+                     separation, part_geom, _constraint, _mst, by_ref)
 
 PREFIXES = PASSIVE_PREFIXES
 STEP = 0.25                # mm of the candidate grid
@@ -128,7 +128,8 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
           assignment: dict | None = None, report: dict | None = None) -> tuple[Board, list[Placed], list[str]]:
     """`assignment`: if a dict is given, it is filled with the pin each capacitor was worked with, to measure the result
     with the same one (F16: otherwise, the measurement afterwards recomputes it and may share them out differently).
-    `report`: if a dict is given, it is filled with `no_room` (ref → why).
+    `report`: if a dict is given, it is filled with `no_room` (ref → why) and `waiting` (F95: those that go with a part
+    not placed yet, and which).
 
     F64: the two series parts of a differential pair (`pairs.find`) are placed as one, side by side; if one of them does
     not move, the other goes beside it. A pair that so has no room, or breaks a rule it meets one at a time, is placed
@@ -209,6 +210,7 @@ def _place_paired(board: Board, rules: dict, movable: set[str], pairs: list, opt
     twin = {x.a: (x.a, x.b) for x in both}
     rep["no_room"] = {r: unjoined(rep["no_room"][a], both) for a in no_room for r in twin.get(a, (a,))}
     no_room = list(rep["no_room"])
+    rep["waiting"] = {r: why for a, why in rep["waiting"].items() for r in twin.get(a, (a,))}
     ill = {}
     for x in both:
         moved = any(out[r] is not hs[r] for r in (x.a, x.b))
@@ -233,11 +235,20 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
     next to it."""
     beside = beside or {}
     board = mark_homes(mark_switch(mark_not_decoupling(board, rules)), rules)   # F34, F47, F75
+    from .waiting import says, set_aside, waiting              # (it imports this module)
+    off, later = (set(), {}) if conservative else waiting(board, movable, rules)
+    absent, ties = [], decoupling_rules(board, rules)          # F48: with what the "near" rules say
+    barriers = barriers_of(board, rules, reserve=True)         # new sites: no planes yet, with the reserve (F23)
+    still_barriers = barriers_of(board, rules)                 # what is already there, like `measure`
+    if off:                                                    # F95: what is not placed yet draws no part
+        board, absent = set_aside(board, off, later)
+        movable, rules = set(movable) - later.keys(), applicable(board, rules)[0]
     threshold = (CONSERVATIVE_THRESHOLD if conservative else MIN_GAIN) if threshold is None else threshold
     pend = {h.ref: h for h in board.footprints if h.ref in movable}
     placed = [h for h in board.footprints if h.ref not in movable]
     exempt = set(overlap_exempt(rules)[0])
-    assigned = dict(decoupling_rules(board, rules))          # F48: with what the "near" rules say
+    here = {h.ref for h in board.footprints}
+    assigned = {c: pin for c, pin in ties.items() if not off or c in here and pin.partition(":")[0] in here}
     named = set(assigned)                                    # F83: the capacitors whose pin a rule says
     obst = _Obstacles(placed, exempt)
     raster = Raster(board, exclude=movable, edge=EDGE_MM)   # copper of what is already placed (+ usable area without the edge)
@@ -245,14 +256,12 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
     served: set[tuple[str, str]] = set()
     # F37: what does not move already decouples its pin, measured without what moves (4ch-RF-FE with only the passives
     # of channel 0 movable: C38 went to a pin of channel 2, 120 mm away, which had its own capacitor 2.4 mm away)
-    for ref, pin in assign_decoupling(replace(board, footprints=placed),
+    for ref, pin in assign_decoupling(replace(board, footprints=[h for h in placed if h.ref not in later]),
                                       {r: v for r, v in assigned.items() if r not in pend}).items():
         if ref not in pend:
             served.add(tuple(pin.split(":", 1)))
             assigned.setdefault(ref, pin)
     done: dict[str, Placed] = {}
-    barriers = barriers_of(board, rules, reserve=True)      # new sites: no planes yet, with the reserve (F23)
-    still_barriers = barriers_of(board, rules)              # what is already there, like `measure`
     vias = BoardCopper(board)                               # vias and tracks already there (F25)
     with_vias = [("via", vias)] if vias else []
     with_keepouts = [("keepout", a) for a in board.keepouts if a.forbids & {"footprints", "pads"}]   # F18: KiCad's
@@ -975,8 +984,9 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
     result = _replicate(board, result, done, pend, rotate, assigned, rules, exempt, interior,
                         lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
     if assignment is not None:
-        assignment.update(assigned)
+        assignment.update({**ties, **assigned})
     if report is not None:
+        report["waiting"] = {r: says(later[r]) for r in by_ref(later)}
         report["no_room"] = {r: reasons.get(r, "") + ("; it stays where it was, and the others go round it" if r in home else "")
                              for r in no_room}
     if listing:
@@ -988,7 +998,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
         for c in listing:                      # F30: the "near" that bound the site, measured where it ended up
             if note := _near_note(result, hs[c.ref], rules):
                 c.reason += f"; {note}"
-    return result, listing, no_room
+    return replace(result, footprints=result.footprints + absent), listing, no_room
 
 
 # ------------------------------------------------------------------ turning in place (F43)

@@ -89,7 +89,7 @@ def place(board_path, rules: dict | None = None, movable: set[str] | None = None
                      "d_mm": round(d, 3) if d >= 1e-3 else 0.0, "d_deg": round(rot, 1) if rot >= 0.01 else 0.0})
     still = [f["ref"] for f in rows if f["d_mm"] == 0.0 and f["d_deg"] == 0.0]
     res = {"placed": rows, "no_room": no_room, "no_room_why": extra.get("no_room", {}),
-           "conservative": conservative,
+           "waiting": extra.get("waiting", {}), "conservative": conservative,
            "changed": len(rows) - len(still), "unchanged": still,
            "summary": {**_before_after(before, after.summary()),
                        "local_cost": {k: round(sum(c.cost[k] for c in placed if c.cost), 1)

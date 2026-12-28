@@ -153,8 +153,10 @@ def place(board: str, rules: str | None = None, movable: str | None = None, cons
     way out to a pad that has none: for hand placements.
     force: place even if the .kicad_dru has an isolation clearance the rules do not cover (by default it refuses).
     It may take a few minutes on large boards.
-    Returns the parts that change (with how much they move), those that stay, those with no room, the before/after
-    summary, the problems left, the questions and the paths; the JSON is the proposal that `apply` reads.
+    Returns the parts that change (with how much they move), those that stay, those with no room, those waiting (from
+    scratch, what goes with an IC or a connector still outside the board stays where it is until the user places that
+    one), the before/after summary, the problems left, the questions and the paths; the JSON is the proposal that
+    `apply` reads.
     """
     with _clear_errors():
         p = _board(board)
@@ -166,6 +168,7 @@ def place(board: str, rules: str | None = None, movable: str | None = None, cons
                    for c in res["placed"] if c["ref"] not in res["unchanged"]]
         return {"board": str(p), "rules": r_path, "changed": changed, "unchanged": res["unchanged"],
                 "no_room": [f"{r}: {res['no_room_why'].get(r) or 'no room'}" for r in res["no_room"]],
+                "waiting": [f"{r}: {why}" for r, why in res["waiting"].items()],
                 "summary": res["summary"], "problems": actions.problems(after), "warnings": after.warnings,
                 **_questions(after),
                 "proposal": str(j), "png": str(png)}

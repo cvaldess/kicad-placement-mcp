@@ -5156,3 +5156,140 @@ def test_f92_the_command_line_says_them(capsys):
     assert main(["measure", str(BY), "--rules", str(RULES_BY)]) == 0
     err = capsys.readouterr().err
     assert "question: which part does C8 (100nF) go with on +3V3_TC? U3:16 (2.4 mm away, " in err
+
+
+# ------------------------------------------------------------------ F95
+
+def _f95_place(*args, **options):
+    from kicad_placement.place import place
+    return place(*args, **options)
+
+
+def _f95_board(buck=(80.0, 15.0), more=()):
+    """U1, a microcontroller on a board of 50 × 30, and U2, a buck, and U3, a memory, still outside, as all the passives.
+    C1 to C3 on the supply of the two pins of U1 and the one of U3; R1 pulls up a line of U1."""
+    def ic(ref, x, y, pads):
+        return Footprint(ref, "", "", x, y, 0.0, "F", [replace(_pad(n, x + dx, y + dy, net, w=0.6, h=0.6), pin_type=kind)
+                                                       for n, dx, dy, net, kind in pads], box(x - 3, y - 3, x + 3, y + 3))
+    u1 = ic("U1", 25.0, 15.0, [("1", -2.5, -2, "+3V3", "power_in"), ("2", -2.5, 0, "GND", "power_in"), ("3", -2.5, 2, "SDA", "bidirectional"),
+                               ("4", 2.5, 2, "EN", "output"), ("5", 2.5, 0, "GND", "power_in"), ("6", 2.5, -2, "+3V3", "power_in")])
+    u2 = ic("U2", *buck, [("1", -2.5, -1, "+5V", "power_in"), ("2", -2.5, 1, "GND", "power_in"), ("3", 2.5, 1, "FB", "input"),
+                          ("4", 2.5, -1, "SW", "power_out"), ("5", 0, 2.5, "ILIM", "input")])
+    u3 = ic("U3", 95.0, 15.0, [("1", -2.5, 0, "+3V3", "power_in"), ("2", 2.5, 0, "GND", "power_in"), ("3", 0, 2.5, "SDA", "bidirectional")])
+    parts = [("C1", "100n", ("+3V3", "GND")), ("C2", "100n", ("+3V3", "GND")), ("C3", "100n", ("+3V3", "GND")),
+             ("C4", "22u", ("VOUT", "GND")), ("L1", "2.2u", ("SW", "VOUT")), ("R1", "4k7", ("+3V3", "SDA")),
+             ("R2", "10k", ("ILIM", "X")), ("R3", "10k", ("X", "GND")), *more]
+    return Board("f95", "0", [u1, u2, u3] + [_two(r, v, 5 + 4 * k, nets, y=60) for k, (r, v, nets) in enumerate(parts)],
+                 box(0, 0, 50, 30))
+
+
+def test_f95_what_goes_with_an_ic_not_placed_yet_waits_for_it():
+    """On a private board with U6, a converter, still outside, its inductor, its capacitors and its resistors were placed
+    at the edge of the board, up to 94 mm from it, "next to the switch pin U6:7"; and the ICs outside took capacitors
+    that were for the ones on the board. A resistor goes with those next to it, too: R3, by R2, with U2."""
+    from kicad_placement.verify import off_board
+    board = _f95_board()
+    assert off_board(board) == {h.ref for h in board.footprints} - {"U1"}
+    rep, asg = {}, {}
+    result, listing, no_room = _f95_place(board, report=rep, assignment=asg)
+    assert no_room == [] and rep["waiting"] == {"C3": "U3 is not placed yet"} | dict.fromkeys(("C4", "L1", "R2", "R3"),
+                                                                                              "U2 is not placed yet")
+    was, now = board.by_ref(), result.by_ref()
+    assert sorted(now) == sorted(was)
+    assert {r for r in was if (was[r].x, was[r].y) != (now[r].x, now[r].y)} == {c.ref for c in listing} == {"C1", "C2", "R1"}
+    assert {asg["C1"], asg["C2"]} == {"U1:1", "U1:6"} and off_board(result) == {"U2", "U3", "C3", "C4", "L1", "R2", "R3"}
+
+
+def test_f95_with_its_ic_on_the_board_it_enters():
+    rep = {}
+    result, listing, no_room = _f95_place(_f95_board(buck=(40.0, 15.0)), report=rep)
+    assert rep["waiting"] == {"C3": "U3 is not placed yet"} and no_room == [] and len(listing) == 7
+
+
+def test_f95_a_part_tied_to_one_on_the_board_enters():
+    """A "near" to a part that is there decides, and a "decoupling" to one that is not."""
+    rep, asg = {}, {}
+    rules = {"constraints": [{"type": "near", "a": "R2", "b": "U1", "max": 5}], "decoupling": {"C1": "U3:1"}}
+    result, listing, _ = _f95_place(_f95_board(), rules, report=rep, assignment=asg)
+    assert {c.ref for c in listing} == {"C2", "C3", "R1", "R2", "R3"} and set(rep["waiting"]) == {"C1", "C4", "L1"}
+    assert asg["C1"] == "U3:1" and verify(result, rules).constraints[0]["excess"] == 0
+
+
+def test_f95_one_on_the_board_that_waits_stays_and_the_others_go_round_it():
+    board = _f95_board()
+    at = board.by_ref()["L1"].move_to(21.0, 13.0)                                  # in front of U1:1
+    board = replace(board, footprints=[at if h.ref == "L1" else h for h in board.footprints])
+    rep = {}
+    result, listing, _ = _f95_place(board, report=rep)
+    assert "L1" in rep["waiting"] and (result.by_ref()["L1"].x, result.by_ref()["L1"].y) == (21.0, 13.0)
+    assert {c.ref for c in listing} == {"C1", "C2", "R1"} and verify(result).overlaps == []
+
+
+def test_f95_a_pair_waits_as_one():
+    """F64: the two series parts of a differential pair are placed as one."""
+    board = _f95_board(more=[("R8", "22", ("USB_P", "D+")), ("R9", "22", ("USB_N", "D-"))])
+    hs = board.by_ref()
+    hs["U2"] = replace(hs["U2"], pads=hs["U2"].pads + [_pad("6", 78, 17.5, "USB_P", w=0.6, h=0.6), _pad("7", 79, 17.5, "USB_N", w=0.6, h=0.6)])
+    hs["J1"] = Footprint("J1", "", "Connector:X", 90, 15, 0, "F", [_pad("1", 90, 14, "D+"), _pad("2", 90, 16, "D-"), _pad("3", 90, 18, "GND")],
+                         box(88, 12, 92, 19))
+    rep = {}
+    _f95_place(replace(board, footprints=list(hs.values())), report=rep)
+    assert {"R8", "R9"} <= set(rep["waiting"]) and rep["waiting"]["R8"] == rep["waiting"]["R9"]
+
+
+def test_f95_most_of_the_anchors_outside_is_a_doubtful_outline():
+    """F5: then the outline read may be that of something else, and nothing changes."""
+    from kicad_placement.verify import off_board
+    board = _f95_board()
+    ics = [replace(board.by_ref()["U2"].move_to(80 + 10 * k, 15), ref=f"U{k + 4}") for k in range(2)]
+    many = replace(board, footprints=board.footprints + ics)
+    assert off_board(many) == set() and off_board(replace(board, footprints=board.footprints + ics[:1])) >= {"U2", "U3", "U4", "L1"}
+    rep = {}
+    _f95_place(many, report=rep)
+    assert rep["waiting"] == {}
+
+
+def test_f95_in_conservative_none_waits():
+    """There, what is outside looks for a site only next to where it is, and stays, as before."""
+    rep = {}
+    _, listing, _ = _f95_place(_f95_board(), conservative=True, report=rep)
+    assert rep["waiting"] == {} and {c.reason for c in listing if c.ref == "L1"} == {
+        "stays: outside the board, but there is no site where it complies"}
+
+
+def test_f95_a_converter_not_placed_yet_is_not_measured():
+    """The longest switch node of a private board, 43 mm, was of a converter still outside, and hid the others."""
+    board = _f95_board()
+    hs = board.by_ref()
+    hs["L1"] = hs["L1"].move_to(40.0, 15.0)
+    inside = replace(board, footprints=[h.move_to(33, 15) if h.ref == "U2" else h for h in hs.values()])
+    assert [d["inductor"] for d in verify(inside).switch] == ["L1"]
+    rep = verify(replace(board, footprints=list(hs.values())))
+    assert rep.switch == [] and rep.loops == []
+
+
+def test_f95_the_tools_say_which_wait(tmp_path, monkeypatch, capsys):
+    """In a list of their own, in the JSON, the command line and the server."""
+    from kicad_placement import actions as A
+    from kicad_placement.cli import main
+    monkeypatch.setattr(A, "read_board", lambda _: _f95_board())
+    p = tmp_path / "f95.kicad_pcb"
+    p.write_text("", encoding="utf-8")
+    res, rep = A.place(p)
+    assert res["no_room"] == [] and list(res["waiting"]) == ["C3", "C4", "L1", "R2", "R3"]
+    assert rep.warnings[0].endswith("`place` places those that go with something on the board")
+    assert main(["place", str(p)]) == 0
+    assert "waiting: L1: U2 is not placed yet" in capsys.readouterr().out
+
+
+@missing_ina
+def test_f95_a_board_just_updated_with_an_ic_still_outside():
+    """F32's board, with U1 outside too: the ICs on it get their capacitors, and none of the parts goes to the edge."""
+    board = _just_updated(read_board(INA))
+    x0, _, _, y1 = board.outline.bounds
+    board.footprints = [h.move_to(x0 + 20, y1 + 60) if h.ref == "U1" else h for h in board.footprints]
+    rep = {}
+    result, listing, no_room = _f95_place(board, report=rep)
+    assert rep["waiting"] and set(rep["waiting"].values()) == {"U1 is not placed yet"}
+    assert not {c.ref for c in listing} & rep["waiting"].keys()
+    assert not any("U1:" in c.reason for c in listing)

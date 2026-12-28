@@ -90,6 +90,8 @@ def _run(a) -> int:
         print(f"changed {res['changed']}, unchanged {len(res['unchanged'])}")
         for r in res["no_room"]:
             print(f"no room: {r}: {res['no_room_why'].get(r) or '?'}")
+        for r, why in res["waiting"].items():
+            print(f"waiting: {r}: {why}")
         _warnings(after)
         return 0
     if a.command == "orient":
