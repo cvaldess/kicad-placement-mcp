@@ -1,7 +1,7 @@
 {
   "name": "kicad-placement",
   "displayName": "KiCad placement",
-  "version": "0.1.0a27",
+  "version": "0.1.0a28",
   "description": "Agent-assisted component placement for KiCad PCB design. Alpha.",
   "author": {
     "name": "CValdesS",
