@@ -1,6 +1,12 @@
 # kicad-placement-mcp — instructions for Claude
 
-Read [DESIGN.md](DESIGN.md) first: decisions, what real boards taught the tool, and the field failures F1–F88.
+[DESIGN.md](DESIGN.md) holds the decisions, what real boards taught the tool, and the field failures F1–F88. Before
+touching code, read the part about it, not the whole file (some 40,000 tokens):
+
+- Its topics: `grep -nE '^#|^ *([0-9]+\.|-)? *\*\*' DESIGN.md`. One failure: `grep -n 'F50\b' DESIGN.md`.
+- Before changing a criterion, read its whole topic and every failure it cites.
+- `place.py`, `verify.py`, `together.py` and `tests/test_field_failures.py` are about as large: find the function with
+  `grep -n`, then read it and its callers.
 
 ## Project rules
 
