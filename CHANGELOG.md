@@ -9,6 +9,8 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ## [Unreleased]
 
+## [0.1.0a31] - 2026-12-28
+
 ### Added
 
 - **`apply` moves the reference texts that would clash on the silkscreen.** They travel with their part and ended over the
@@ -381,7 +383,8 @@ Documentation only.
 First public alpha: `measure`, `place`, `orient` and `apply`, as an MCP server for AI assistants and as a command-line
 tool (F1 to F27).
 
-[Unreleased]: https://github.com/cvaldess/kicad-placement-mcp/compare/v0.1.0a30...HEAD
+[Unreleased]: https://github.com/cvaldess/kicad-placement-mcp/compare/v0.1.0a31...HEAD
+[0.1.0a31]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a31
 [0.1.0a30]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a30
 [0.1.0a29]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a29
 [0.1.0a28]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a28
