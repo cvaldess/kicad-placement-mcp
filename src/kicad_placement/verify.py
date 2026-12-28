@@ -851,7 +851,7 @@ def switch_pin(h: Footprint, p: Pad, nets) -> tuple[Footprint, Pad] | None:
     members = nets.get(p.net, [])
     if h.switch_pads is None:
         v = henries(h.value)
-        if v is not None and v < SWITCH_HENRIES:
+        if v is not None and v < SWITCH_HENRIES or at_rf_pin(h, nets):         # F96: a matching or a feed inductor
             return None
         if any(_is_capacitor(hh) and any(is_ground(q.net) for q in hh.pads) for hh, _ in members):
             return None
@@ -870,17 +870,22 @@ def mark_switch(board: Board) -> Board:
     on the inductor's output when that output goes on to other ICs (`taps`). A ground pin on the rim (`rim_pads`): the
     exposed pad under a QFN is reached through vias, not by the capacitor's pad, and with it as the target the input
     capacitor of a GNSS chip took the side of another pin's (a private board). No ground pin on the rim, no
-    converter marks."""
+    converter marks.
+    F96: and whether it is at a radio's pin (`at_rf_pin`), an RF choke (`may_choke`), that of an active antenna (`bias`)
+    or the filter of a supply pin (`filters`). First, the supplies that an IC makes for its own radio (`_mark_rf_supplies`)."""
+    board = _mark_rf_supplies(board)
     nets = board.nets()
     out = {h.ref: h for h in board.footprints}
     for h in board.footprints:
         if not _is_inductor(h) or h.switch_pads is not None:
             continue
+        h = out[h.ref] = replace(h, at_rf_pin=at_rf_pin(h, nets), may_choke=rf_choke(h, nets) is not None,
+                                 bias=_antenna_bias(h, nets))
         if is_ferrite(h):                       # F86: a bead on a supply is no converter, even with L as its reference
             out[h.ref] = replace(h, switch_pads=())
             continue
         sws = [(p, s) for p in h.pads if (s := switch_pin(h, p, nets)) is not None]
-        out[h.ref] = replace(h, switch_pads=tuple(p.number for p, _ in sws))
+        out[h.ref] = replace(h, switch_pads=tuple(p.number for p, _ in sws), filters=None if sws else _supply_filter(h, nets))
         if not sws:
             continue
         ic0, q = min((s for _, s in sws), key=lambda s: s[0].ref)
@@ -902,6 +907,43 @@ def mark_switch(board: Board) -> Board:
         out[ic.ref] = replace(ic, taps=tuple(dict.fromkeys(ic.taps + taps)),
                               returns=tuple(dict.fromkeys(ic.returns + ret)))
     return replace(board, footprints=[out[h.ref] for h in board.footprints])
+
+
+def _mark_rf_supplies(board: Board) -> Board:
+    """F96: an IC's regulator for its own radio (VR_PA of the LR20xx, that feeds its RFO pins through their chokes) is a
+    supply, whatever the symbol calls the pin. In one it is a power output and in another, of the same family, a plain
+    output: there the chokes were no chokes, each RF output had two ways on, and its matching network was no network
+    (`rf_chains`): a private board. The net is ground for RF (`_rf_grounded`) and holds nothing but pins of that IC,
+    capacitors to ground and inductors below RF_SELF_FEED_MAX to other pins of the IC, that are no supply themselves
+    (the other way round, an amplifier's VCC1 fed from +5V through 3.3 nH, makes nothing)."""
+    nets = board.nets()
+    pins: set[tuple[str, str]] = set()
+    for net in {p.net for h in board.footprints if _is_inductor(h) for p in h.pads}:
+        if not net or is_ground(net) or _is_power_net(net, nets) or not _rf_grounded(net, nets):
+            continue
+        own, chokes = {}, []
+        for h, p in nets[net]:
+            if _is_capacitor(h) and any(is_ground(q.net) for q in h.pads):
+                continue
+            if _is_inductor(h):
+                chokes.append(h)
+            elif h.size >= 3 and not is_connector(h):
+                own[h.ref, p.number] = h
+            else:
+                break
+        else:
+            ics = {h.ref: h for h in own.values()}
+            fed = {q.net for h in ics.values() for q in h.pads
+                   if q.net and not _is_power_net(q.net, nets) and not _rf_grounded(q.net, nets)}
+            if len(ics) == 1 and all((v := rf_henries(h, nets)) is not None and v < RF_SELF_FEED_MAX
+                                     and {q.net for q in h.pads} - {net} <= fed for h in chokes):
+                pins |= set(own)
+    if not pins:
+        return board
+    refs = {r for r, _ in pins}
+    return replace(board, footprints=[
+        replace(h, pads=[replace(p, pin_type="power_out") if (h.ref, p.number) in pins else p for p in h.pads])
+        if h.ref in refs else h for h in board.footprints])
 
 
 def switch_nodes(board: Board) -> list[dict]:
@@ -1019,12 +1061,47 @@ RF_CHOKE_MAX = 1e-6        # H: below this, an inductor from a supply to an RF l
 def henries(v: str) -> float | None:
     """An inductor's value in henries: "43nH", "47n", "0.047 µH", "3R3" or "R047" (µH, as printed on inductors), or
     with the letter as the decimal point: "4n3", "2u2" (F42: None, so L432 of a private board, 4.3 nH in series
-    between a SAW filter and the GNSS input, was no RF part). None if it is not a value (a part number)."""
+    between a SAW filter and the GNSS input, was no RF part). None if it is not a value (a part number), but for the
+    series of RF inductors, that have it in theirs (F96): LQP03HQ2N4B02D is 2.4 nH."""
     s = v.strip().replace(",", ".").replace("µ", "u").replace("μ", "u")
+    if m := _RF_SERIES.match(s):
+        return float(m.group(1) + "." + (m.group(2) or "0")) * 1e-9 if m.group(1) else float(f"0.{m.group(3)}") * 1e-6
     if m := re.fullmatch(r"(\d*)R(\d*)(\s*uH?)?", s):
         return float(f"{m.group(1) or 0}.{m.group(2) or 0}") * 1e-6 if (m.group(1) or m.group(2)) else None
     m = re.match(r"(\d*\.?\d+)\s*([pnum])(\d*)H?\b", s)
     return _rkm(m.group(1), m.group(3)) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3}[m.group(2)] if m else None
+
+
+# F96: the part numbers of RF inductors, up to their value: 2N4 = 2.4 nH, 24N, R10 = 0.10 µH. Only of series known to
+# be RF ones: anywhere else the N may be the ±30 % tolerance (SWPA5040S4R7NT is 4.7 µH; CDRH5D28RHPNP-100NC, 10 µH).
+_RF_SERIES = re.compile(r"(?:LQ[PWG](?:\d\d|2[A-Z])[A-Z]{1,3}"                          # Murata
+                        r"|M(?:LG|LK|HQ)\d{4}[A-Z]{1,2}"                                 # TDK
+                        r"|SD[CW]L\d{4}[A-Z]{1,2}"                                       # Sunlord
+                        r"|HKQ?\d{4}[A-Z]?"                                             # Taiyo Yuden
+                        r"|\d{4}(?:CS|HP|HPH|DC|DF|HQ|CT)-)"                             # Coilcraft
+                        r"(?:(\d{1,3})N(\d?)|R(\d\d))(?=[A-Z])")
+_RF_PIN = re.compile(r"(RF(I|O|IO|IN|OUT|P|N)?|ANT|LNA|LNAIN)\d?(?![A-Z0-9])", re.I)
+
+
+def is_rf_pin(p: Pad) -> bool:
+    """F96: a radio's pin, by its name in the symbol: RFI_LF, RFO_HF, RFIN, RF_IN, ANT."""
+    return _RF_PIN.match(p.function) is not None
+
+
+def rf_henries(h: Footprint, nets) -> float | None:
+    """F96: the value of inductor `h` for telling an RF one: as written (`henries`) or, if it does not say, 0 when it
+    is at a radio's pin: whatever its value, it is no converter's."""
+    v = henries(h.value)
+    return 0.0 if v is None and at_rf_pin(h, nets) else v
+
+
+def at_rf_pin(h: Footprint, nets) -> bool:
+    """F96: has inductor `h` a pad on the net of a radio's pin (`is_rf_pin`)? Decided on the whole board
+    (`mark_switch`)."""
+    if h.at_rf_pin is not None:
+        return h.at_rf_pin
+    return any(is_rf_pin(q) for p in h.pads if p.net and not is_ground(p.net) for hh, q in nets.get(p.net, [])
+               if hh.size >= 3 and not is_connector(hh))
 
 
 def rf_choke(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
@@ -1032,9 +1109,17 @@ def rf_choke(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
     one IC. → (the IC, its pin, the choke's supply pad). 4ch-RF-FE: L3 (43 nH) feeds U11:3, the output of an ADL5611,
     from +5V_CH0. Not a buck: its inductor is µH, its output goes back to its IC (VOS or FB), and a capacitor goes
     from the switch node to another pin of the IC (bootstrap). Only by what is there: while placing, the DC block of
-    the line may not be placed yet. Fed from a supply pin of the same IC, only below RF_SELF_FEED_MAX (M9)."""
-    if not _is_inductor(h) or (v := henries(h.value)) is None or v >= RF_CHOKE_MAX:
+    the line may not be placed yet. Nor the capacitor that says it is none: that comes from `h.may_choke`, decided on
+    the whole board (F96: on a private board, the 6.8 nH of an amplifier's VCC2, with 1 pF to ground, was a choke until
+    that 1 pF was placed, and took the 68 pF of the amplifier's supply pin, 5.4 mm from it). Fed from a supply pin of
+    the same IC, only below RF_SELF_FEED_MAX (M9). Or the one that feeds an active antenna (`_antenna_bias`)."""
+    if h.may_choke is False or not _is_inductor(h) or (v := rf_henries(h, nets)) is None or v >= RF_CHOKE_MAX:
         return None
+    if n := _bias_pad(h, nets):
+        cold = next(p for p in h.pads if p.number == n)
+        on = [(x, q) for x, q in nets.get(next(p.net for p in h.pads if p is not cold), []) if x.ref != h.ref]
+        return next(((x, q, cold) for x, q in sorted(on, key=lambda t: is_connector(t[0]))
+                     if _is_ic(x) or is_antenna_connector(x)), None)
     a, b = h.pads
     for line, cold in ((a, b), (b, a)):
         if not (cold.net and _is_power_net(cold.net, nets)) or not line.net or is_ground(line.net) \
@@ -1053,6 +1138,50 @@ def rf_choke(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
     return None
 
 
+def _antenna_bias(h: Footprint, nets) -> str:
+    """F96: does inductor `h` feed an active antenna, on the line of its connector? → its supply pad, or "". The supply may
+    come through a small resistor or a ferrite (two boards: VCC_RF of a GNSS module, 33 Ω, 47 nH and the U.FL). It hangs
+    off the line as any RF choke, and its capacitors go to its supply pad; there is no IC on that line, past the
+    capacitor that blocks the DC. It went to its place only when it was taken for a converter's (or the connector for an
+    IC): known for what they are, the inductor ended 5.8 mm from there, and its 100 nF, 11 mm on a private board."""
+    if len(h.pads) != 2 or not _is_inductor(h) or (v := rf_henries(h, nets)) is None or v >= RF_CHOKE_MAX:
+        return ""
+    for line, cold in (h.pads, h.pads[::-1]):
+        if not line.net or line.net == cold.net or is_ground(line.net) or _is_power_net(line.net, nets) \
+                or _rf_grounded(line.net, nets):
+            continue
+        on = [x for x, _ in nets.get(line.net, [])]
+        ics = {x.ref for x in on if _is_ic(x)}
+        if not any(is_antenna_connector(x) for x in on) or len(ics) > 1 or ics and _is_power_net(cold.net, nets):
+            continue                                                        # (the last one, as M5 says: `rf_choke`)
+        if _feeds_bias(cold.net, h, nets):
+            return cold.number
+    return ""
+
+
+def _bias_pad(h: Footprint, nets) -> str:
+    """F96: `_antenna_bias`, as decided on the whole board (`mark_switch`)."""
+    return h.bias if h.bias is not None else _antenna_bias(h, nets)
+
+
+def _feeds_bias(net: str, h: Footprint, nets) -> bool:
+    """F96: `net` is a supply, or holds only capacitors to ground and a resistor up to FILTER_R_MAX (0 Ω too) or a ferrite
+    from one, known also by the name of a pin on it (VCC_RF, in a symbol without pin types)."""
+    if not net or is_ground(net):
+        return False
+    if _is_power_net(net, nets):
+        return True
+    rest = [x for x, _ in nets.get(net, []) if x.ref != h.ref
+            and not (_is_capacitor(x) and any(is_ground(q.net) for q in x.pads))]
+    if len(rest) != 1 or len((r := rest[0]).pads) != 2:
+        return False
+    if not is_ferrite(r) and not (r.ref[:1] == "R" and (o := ohms(r.value)) is not None and o <= FILTER_R_MAX):
+        return False
+    far = next((p.net for p in r.pads if p.net != net), "")
+    return bool(far) and not is_ground(far) and (_is_power_net(far, nets) or any(
+        is_power(q.function) and not is_ground(q.function) for x, q in nets.get(far, []) if _is_ic(x)))
+
+
 def is_ferrite(h: Footprint) -> bool:
     """A ferrite bead: FB1, or an impedance at a frequency as its value ("600R@100MHz", "120Ω @ 100 MHz"), or the part
     number of a series of beads (F86: L1, a BLM21PG121SN)."""
@@ -1060,7 +1189,8 @@ def is_ferrite(h: Footprint) -> bool:
                                  or re.search(r"\d\s*(R|Ω|ohm)\s*@", h.value, re.I) is not None)
 
 
-_BEADS = re.compile(r"\s*(BLM\d|MPZ\d|MMZ\d|FBM[HJ]\d)", re.I)          # Murata, TDK (two), Taiyo Yuden
+_BEADS = re.compile(r"\s*(IND\d{4}_[A-Z]+_)?"                                   # (a library's name before it)
+                    r"(BLM\d|MPZ\d|MMZ\d|FBM[HJ]\d|CBW\d|742792\d)", re.I)    # Murata, TDK (two), Taiyo Yuden, FH, Würth
 
 
 FILTER_R_MAX = 100.0       # Ω: up to this, a resistor in series with a supply, feeding one IC's power pin, filters it (F56)
@@ -1085,6 +1215,25 @@ def is_filter_resistor(h: Footprint) -> bool:
             and (r := ohms(h.value)) is not None and 0 < r <= FILTER_R_MAX)
 
 
+def _supply_filter(h: Footprint, nets) -> tuple[str, str, str] | None:
+    """F96: an inductor below RF_CHOKE_MAX from a supply to the pin of one IC, with capacitors to ground there and nothing
+    else: the filter of that pin, as a ferrite's (`filter_feed`), whatever type the symbol gives the pin. A private
+    board: 3.3 nH and 1.5 nF at VCC1 of an RF amplifier, whose pins are all "passive". No RF choke (that capacitor says
+    so), nor a converter's (its pin has its own criterion). → (its pad, the IC, the pin)"""
+    if len(h.pads) != 2 or h.may_choke or h.at_rf_pin or (v := rf_henries(h, nets)) is None or v >= RF_CHOKE_MAX:
+        return None
+    for p, cold in (h.pads, h.pads[::-1]):
+        if not (cold.net and _is_power_net(cold.net, nets)) or not p.net or is_ground(p.net) or _is_power_net(p.net, nets):
+            continue
+        members = [(x, q) for x, q in nets.get(p.net, []) if x.ref != h.ref]
+        caps = [x for x, _ in members if _is_capacitor(x) and any(is_ground(y.net) for y in x.pads)]
+        pins = [(x, q) for x, q in members if _is_ic(x)]
+        if caps and pins and len({x.ref for x, _ in pins}) == 1 and len(caps) + len(pins) == len(members):
+            x, q = min(pins, key=lambda t: (len(t[1].number), t[1].number))
+            return p.number, x.ref, q.number
+    return None
+
+
 def filter_feed(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
     """F51: a ferrite in series with a supply, feeding the power pins of one IC: the net of one of its pads holds only
     `power_in` pins of that IC and capacitors (the filter: the ferrite and the capacitors at the pin). → (the IC, its
@@ -1092,7 +1241,11 @@ def filter_feed(h: Footprint, nets) -> tuple[Footprint, Pad, Pad] | None:
     other part, its pads pulled to their nets equally, and between the capacitors of VBAT and the 3.3 V rail any point
     of the line cost the same (a private board: the radio's ferrite went 16 mm from its pin). F56: so does a resistor
     of a supply filter (`is_filter_resistor`; on a private board the 2.2 Ω before the VBUS pin of a radio SoC and its
-    4.7 µF stayed 34 mm away, by the PMIC on the other end of the line)."""
+    4.7 µF stayed 34 mm away, by the PMIC on the other end of the line). F96: and an inductor of nH (`_supply_filter`,
+    decided on the whole board)."""
+    if h.filters is not None:
+        p = next(q for q in h.pads if q.number == h.filters[0])
+        return next(((x, q, p) for x, q in nets.get(p.net, []) if (x.ref, q.number) == h.filters[1:]), None)
     if not (is_ferrite(h) or is_filter_resistor(h)):
         return None
     for p in h.pads:
@@ -1114,6 +1267,13 @@ RF_SELF_FEED_MAX = 100e-9  # H: below this, an inductor from an IC's own supply 
 RF_SERIES_C_MAX = 1e-9     # F: below this, a capacitor in series on a line is an RF part (a DC block, a matching one)
 
 
+def _rf_grounded(net: str, nets) -> bool:
+    """F96: a net with a capacitor of RF_SERIES_C_MAX or more to ground is ground for RF: a supply, no node of a line.
+    One without a value (a place left to tune, not fitted) says nothing."""
+    return any(_is_capacitor(h) and RF_SERIES_C_MAX <= farads(h.value) < math.inf and any(is_ground(p.net) for p in h.pads)
+               for h, _ in nets.get(net, []))
+
+
 def rf_series_ends(h: Footprint, nets) -> tuple[tuple[Footprint, Pad], tuple[Footprint, Pad]] | None:
     """M6: the two pins an RF series part joins, in the order of its pads: a capacitor below 1 nF or an inductor below
     RF_CHOKE_MAX, neither pad on a supply or ground, and on each side one pin of another part besides shunts (passives
@@ -1123,7 +1283,7 @@ def rf_series_ends(h: Footprint, nets) -> tuple[tuple[Footprint, Pad], tuple[Foo
     if _is_capacitor(h):
         if farads(h.value) >= RF_SERIES_C_MAX:
             return None
-    elif not _is_inductor(h) or (v := henries(h.value)) is None or v >= RF_CHOKE_MAX:
+    elif not _is_inductor(h) or (v := rf_henries(h, nets)) is None or v >= RF_CHOKE_MAX:
         return None
     ends = []
     for p in h.pads:
@@ -1138,7 +1298,8 @@ def rf_series_ends(h: Footprint, nets) -> tuple[tuple[Footprint, Pad], tuple[Foo
 
 def _shunt(h: Footprint, nets) -> bool:
     """A passive to ground or to a supply: on an RF line it hangs off it (a choke, a matching capacitor)."""
-    return is_passive(h) and any(x.net and (is_ground(x.net) or _is_power_net(x.net, nets)) for x in h.pads)
+    return is_passive(h) and (any(x.net and (is_ground(x.net) or _is_power_net(x.net, nets)) for x in h.pads)
+                              or bool(_bias_pad(h, nets)))
 
 
 TEE = math.sin(math.radians(45.0))   # M7: an RF choke leaves its line at 45° or more (cold pad this × pitch farther)
@@ -1191,7 +1352,7 @@ def rf_chain_part(h: Footprint, nets) -> bool:
     if _is_capacitor(h):
         return farads(h.value) < RF_SERIES_C_MAX
     if _is_inductor(h):
-        return (v := henries(h.value)) is not None and v < RF_CHOKE_MAX
+        return (v := rf_henries(h, nets)) is not None and v < RF_CHOKE_MAX
     return h.ref[:1] == "R" and h.ref[1:2].isdigit() and bool(_ZERO_OHM.fullmatch(h.value.strip()))
 
 
@@ -1210,7 +1371,11 @@ def rf_chains(board: Board, nets=None) -> list[RFChain]:
     groups or more, with a capacitor or an inductor among them: a single series part is M6's, with its shunts (the
     bias-tee of M5 and M7; on a private board, a USB line's 0 Ω with its ESD diode at the connector and a crystal's
     0 Ω with its load capacitor, which would have been laid as a line from the IC's pin), and 0 Ω links alone are
-    not a network. Seen from both ends (an IC at each end), the chain is kept from the IC with more pads.
+    not a network. Seen from both ends (an IC at each end), the chain is kept from the end it matches (F96): the one
+    that starts with an inductor, as the other has the capacitor that blocks the DC, or else the IC with more pads. On a
+    private board, the one with more pads was the amplifier, and the network of the radio's input was laid 5 mm from it.
+    A node that is ground for RF ends the walk (`_rf_grounded`): past it there is the bias of an active antenna (a GNSS
+    module's VCC_RF, 0 Ω, 10 nF to ground and 27 nH to the connector of a private board), not a line.
 
     On a private board, the LR2012's output (L303, C310, L304 ∥ C312, L305 with C311, C313 to ground) and
     its receive branch (L307, C315) end at the U.FL; the nRF54's (L202, L203, L204, L205, five shunts) at the chip
@@ -1218,7 +1383,7 @@ def rf_chains(board: Board, nets=None) -> list[RFChain]:
     them around the antenna."""
     nets = nets if nets is not None else board.nets()
     out: list[RFChain] = []
-    seen: set[tuple[str, ...]] = set()
+    seen: dict[tuple[str, ...], int] = {}
     ics = sorted((h for h in board.footprints if h.size >= 3 and not is_passive(h) and not is_connector(h)),
                  key=lambda h: (-len(h.pads), h.ref))
     for ic in ics:
@@ -1232,7 +1397,7 @@ def rf_chains(board: Board, nets=None) -> list[RFChain]:
             steps: list[tuple[list[Footprint], str]] = []
             shunts: dict[str, list[Footprint]] = {}
             used, net, end = {ic.ref}, net0, None
-            while True:
+            while not _rf_grounded(net, nets):
                 here = [(hh, q) for hh, q in nets.get(net, []) if hh.ref not in used]
                 if net != net0 and (far := [(hh, q) for hh, q in here if not is_passive(hh)]):
                     end = far[0]
@@ -1253,13 +1418,21 @@ def rf_chains(board: Board, nets=None) -> list[RFChain]:
             if len(steps) < 2 or not any(_is_capacitor(h) or _is_inductor(h) for grp, _ in steps for h in grp):
                 continue
             key = tuple(sorted(h.ref for grp, _ in steps for h in grp))
-            if key in seen:
+            if (at := seen.get(key)) is not None and (_starts_wound(out[at].steps) or not _starts_wound(steps)):
                 continue
-            seen.add(key)
             far_pin = end[1] if end else None
             start = min(pins, key=lambda p: math.dist((p.x, p.y), (far_pin.x, far_pin.y)) if far_pin else 0.0)
-            out.append(RFChain((ic, start), steps, shunts, end))
+            chain = RFChain((ic, start), steps, shunts, end)
+            if at is None:
+                seen[key] = len(out)
+                out.append(chain)
+            else:
+                out[at] = chain
     return out
+
+
+def _starts_wound(steps) -> bool:
+    return any(_is_inductor(h) for h in steps[0][0])
 
 
 def tee_line(h: Footprint, nets) -> tuple[tuple[float, float, float, float], str, tuple[str, str]] | None:
@@ -1441,8 +1614,10 @@ def reset_pin(net: str, nets) -> tuple[Footprint, Pad] | None:
 
 
 def decoupling_net(net: str, nets) -> bool:
-    """A net whose capacitors to ground decouple a pin: power, or reset with a single pin (F22)."""
-    return bool(net) and (_is_power_net(net, nets) or reset_pin(net, nets) is not None)
+    """A net whose capacitors to ground decouple a pin: power, reset with a single pin (F22), or the one between a small
+    resistor and the inductor that feeds an active antenna (F96)."""
+    return bool(net) and (_is_power_net(net, nets) or reset_pin(net, nets) is not None or any(
+        _is_inductor(h) and _bias_pad(h, nets) == p.number for h, p in nets.get(net, [])))
 
 
 def decoupling_pins(net: str, nets, own: Footprint | None) -> list[tuple[Footprint, Pad]]:
@@ -1577,8 +1752,8 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     - "filters": the resistor of an RC, at its capacitor, not at a pin (F82, `_filter_of`);
     - "joins": a capacitor between two pins of one IC (a bootstrap one, the filter of a differential input);
     - "serves": a capacitor to ground on the net of a single IC pin that reads it or hangs from it (the RC filter of an
-      ADC input, a soft-start pin). Not with a connector, a transistor, a crystal, an inductor or a capacitor in series
-      on that net: it may be theirs;
+      ADC input, a soft-start pin). Not with a connector, a transistor, a crystal, an inductor (but the one that
+      filters the supply of that pin: F96) or a capacitor in series on that net: it may be theirs;
     - "protects": a protection diode from a line to ground, at the connector or button that the line comes in by (F79)."""
     if _signal_pads(h, nets) and h.ref[:1] == "R" and h.ref[1:2].isdigit():
         gates, drivers = [], []
@@ -1626,7 +1801,7 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
             pins.append((x, q))
         elif x.ref[:2] == "TP" or x.ref[:1] == "D" or is_resistor_array(x):
             continue
-        elif x.size >= 3 or is_connector(x) or _is_inductor(x) or x.ref[:1] in ("X", "Y"):
+        elif x.size >= 3 or is_connector(x) or (_is_inductor(x) and x.filters is None) or x.ref[:1] in ("X", "Y"):
             return ()
         elif _is_capacitor(x) and not any(is_ground(y.net) for y in x.pads) and _joined(x, nets) is None:
             return ()
@@ -1892,7 +2067,18 @@ def home_pin(h: Footprint, p: Pad, nets) -> tuple[Footprint, Pad, str] | None:
 
 
 def is_connector(h: Footprint) -> bool:
-    return h.ref[:1] == "J" or h.ref[:2] in ("CN", "TP")
+    """By its reference; an antenna's one also by the name of its footprint (F96: UFL1, or RF1 with an SMA's)."""
+    return h.ref[:1] == "J" or h.ref[:2] in ("CN", "TP") or is_antenna_connector(h)
+
+
+def is_antenna_connector(h: Footprint) -> bool:
+    """F96: a coaxial connector, by its reference (UFL1) or by the name of its footprint."""
+    return _COAXIAL.match(h.ref) is not None \
+        or h.ref[:1] != "D" and _COAXIAL_FOOTPRINT.match(h.library.rsplit(":", 1)[-1]) is not None
+
+
+_COAXIAL = re.compile(r"(U\.?FL|IPEX|SMA|MMCX)\d")
+_COAXIAL_FOOTPRINT = re.compile(r"U\.FL|IPEX|MMCX|SMA[-_](TH|SMD|J|P|Amphenol|Samtec|Molex)", re.I)      # not D_SMA, a diode's
 
 
 def is_resistor_array(h: Footprint) -> bool:

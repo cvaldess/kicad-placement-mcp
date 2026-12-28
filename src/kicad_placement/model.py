@@ -98,6 +98,12 @@ class Footprint:
     not_decoupling: bool = field(default=False, compare=False)   # F34: a "near" ties it to something else (verify)
     switch_pads: tuple[str, ...] | None = field(default=None, compare=False)   # F47: its pads on a converter's switch
                                  # node, decided on the whole board (verify.mark_switch); None: not decided
+    at_rf_pin: bool | None = field(default=None, compare=False)   # F96: an inductor with a pad at a radio's pin, by the
+                                 # name of the pin, decided on the whole board too (verify.mark_switch)
+    may_choke: bool | None = field(default=None, compare=False)   # F96: whether it is an RF choke on the whole board
+    bias: str | None = field(default=None, compare=False)         # F96: its supply pad, if it feeds an active antenna; "" if not
+    filters: tuple[str, str, str] | None = field(default=None, compare=False)   # F96: and if it is none, but filters the
+                                 # supply of an IC's pin: (its pad, IC, pin), decided there too (verify.mark_switch)
     # F49, decided on the whole board too (verify.mark_switch):
     taps: tuple[str, ...] = field(default=(), compare=False)   # a converter IC: its power_out pins on the output of
                                  # its own inductor (VOUT1 of a PMIC: they sense it; the capacitors go at the inductor)

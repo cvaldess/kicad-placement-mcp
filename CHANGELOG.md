@@ -33,6 +33,21 @@ All versions so far are alphas. The same board may be placed differently by a ne
   "U6 is not placed yet". The ones that go with something on the board are placed as before (F95).
 - `measure` and `place` no longer count the switch node and the loops of a converter whose IC is still outside the board.
   They hid those of the other converters (F95).
+- **The matching inductors of an antenna are no longer taken for a converter's.** It happened when their value was the
+  part number, such as `LQP03HQ2N4B02D`: `measure` listed the pins of the radio as switch nodes. Now the value is read
+  from the part numbers of the known series of RF inductors. In the others, an inductor at a pin called `RFI`, `RFO`, `RF`
+  or `ANT` is not a converter's (F96).
+- **`place` lays more matching networks as a line from the pin of the radio**: those with part numbers as values, those of
+  a radio whose symbol does not mark the supply of its output stage as a power output, and those of two pins side by side.
+  On a private board, the 18 parts of the radio's networks end up 0.8 mm from where the designer put them, on average,
+  instead of 2.0 (F96).
+- An inductor below 1 µH between a supply and a pin of an IC, with capacitors to ground at the pin, goes next to that pin
+  with its capacitors, as a ferrite bead does. Before, only its nets pulled it, and it could end up anywhere along them
+  (F96).
+- The inductor that feeds an active antenna, between a supply and the antenna connector, goes to that line as an RF choke,
+  with its capacitors at its supply pad. It was placed well only when it was taken for a converter's (F96).
+- Ferrite beads `CBW…` and `742792…` with `L` as their reference are known as ferrites, and `UFL1`, `SMA1` and the parts with
+  the footprint of an antenna connector, as connectors. They were taken for an inductor and an IC (F96).
 
 ## [0.1.0a29] - 2026-12-28
 

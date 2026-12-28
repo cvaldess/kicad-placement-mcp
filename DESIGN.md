@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F95 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F96 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
@@ -206,7 +206,8 @@ usually goes wrong: the orientation of the passives and the decoupling.
   They are all level to 0.02 mm, with up to 1.1 mm between courtyards.
 - The switch node of each converter (F47, `switch`; `switch_node_mm` is the largest, not in the score): the gap
   between the copper of the switch pin and the pad of its inductor. A switch node joins an IC pin (not `power_in`, not
-  a connector) with a power inductor (0.2 µH or more, or a value that does not parse, and not an RF choke), and has no
+  a connector) with a power inductor (0.2 µH or more, or a value that does not parse unless it is at a radio's pin: F96;
+  and not an RF choke), and has no
   capacitor to ground: the output side has its capacitors, and an LC filter on a supply has them on both sides. The
   pin may be `power_out` in the symbol (DX_OUT of a GNSS chip, DCC of a radio SoC): those nets were taken for
   supplies. On the designer's finished boards the switch pad is 0.7 to 4 mm from its pin.
@@ -417,8 +418,8 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    - a resistor in series with the gate or base of a transistor, at that pin (F24 is the one from the gate to ground);
    - a capacitor between two pins of one IC, at both: the bootstrap one of a buck, the filter of a differential input;
    - a capacitor to ground on the net of a single IC pin that reads it or hangs from it: the RC filter of an ADC input,
-     a soft-start or a reference pin. Not if the net also has a connector, a transistor, a crystal, an inductor or a
-     capacitor in series, as it may be theirs.
+     a soft-start or a reference pin. Not if the net also has a connector, a transistor, a crystal, an inductor (but
+     the one that filters the supply of that pin: F96) or a capacitor in series, as it may be theirs.
 
    Which part goes at which pin is decided once, on the whole board. The rules rule: with a `near` to something else, or
    a `decoupling` rule, the part is placed as before; and with one that puts it at a pin already (F80, below). A
@@ -612,18 +613,48 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    output through 12 nH): below 100 nH it is a choke, while a buck's inductor, which also goes back to its own IC, is
    0.2 µH or more. Its regulator output is then one more stop on the ladder, after the choke: the smallest capacitor
    goes to the choke's cold end and the next one to the pin (Semtech: 47 pF and 1 nF). Before, both went to the choke
-   and the pin had none (M9).
+   and the pin had none (M9). That pin is a supply whatever its symbol calls it (F96, `verify._mark_rf_supplies`): a
+   "power_out" in the LR2012's, a plain "output" in that of the LR2021, of the same family. It is known by its net:
+   only pins of that IC, capacitors to ground, one of them of 1 nF or more, and inductors below 100 nH to other pins of
+   the IC that are no supply.
+   **Which inductors are RF ones** (F96): those with a value below 1 µH, read also from the part numbers of the series
+   that only exist for RF (LQP03HQ2N4B02D is 2.4 nH: Murata LQP, LQW and LQG, TDK MLG, MLK and MHQ, Sunlord SDCL and SDWL,
+   Taiyo Yuden HK and HKQ, Coilcraft 0402HP and the like). In any other, the N may be the ±30 % tolerance: SWPA5040S4R7NT
+   is 4.7 µH. If the value does not say, an inductor at a radio's pin by its name (RFI, RFO, RFIN, ANT…, `is_rf_pin`) is
+   one too, and no converter's.
+   **Which of them are chokes, and which filter a supply pin** (F96), is decided on the whole board
+   (`verify.mark_switch`), as the placer works with partial ones. A capacitor from the line to ground says that an
+   inductor is no choke, and while it was not placed the inductor was one: a private board's amplifier has 6.8 nH from
+   +5V to VCC2, with 1 pF to ground there, and the 68 pF of its supply pin went to that inductor, 5.4 mm from the pin. An
+   inductor below 1 µH from a supply to the pin of one IC, with nothing but capacitors to ground on that net, is the
+   filter of that pin: it is placed as a supply ferrite (F51, below), and its capacitors at the pin (F75), also when the
+   symbol says that the pin is "passive". On that board, from scratch, the 3.3 nH and the 1.5 nF of VCC1 go 0.18 and
+   0.66 mm from where the designer has them; without this, 5.3 and 6.3.
+   **The feed of an active antenna** (F96, `verify._antenna_bias`) is a choke too: the inductor below 1 µH from a supply to
+   the line of an antenna connector, though there is no IC on that line, past the capacitor that blocks the DC. The
+   supply may come through a resistor of up to 100 Ω or a ferrite (VCC_RF of a GNSS module, 33 Ω, 47 nH and the U.FL), and
+   the capacitors to ground on the net between the two are the inductor's. These inductors used to go to their place for
+   the wrong reason, taken for a converter's or the connector for an IC. Known for what they are, and without this rule,
+   from scratch the inductor ended 5.8 mm from where the designer has it on two boards, and on a private one its 100 nF
+   ended 11.4 mm away, at the pin of the GNSS chip that supplies it; with it, 1.0 and 1.1 mm.
+   Not if the line has 1 nF or more to ground: it is then a supply that leaves by the connector.
    **Matching networks** (M9, `verify.rf_chains`, `place._lay_chains`): from each IC pin that leads into a series RF
    part (a capacitor below 1 nF, an inductor below 1 µH, or a 0 Ω resistor, the series place of a π left to tune), the
    network is walked node by node while there is one way on (parts in parallel count as one), up to the first pin
    that is not a passive (a connector, an antenna, another IC). Each node keeps its shunts: passives to ground (an ESD
    diode and DNP ones too) and the RF choke. Only two series groups or more, with a capacitor or an inductor among
    them: a single series part is M6's, with its shunts (the bias-tee of M5 and M7, a USB line's 0 Ω with its ESD
-   diode, a crystal's 0 Ω with its load capacitor), and 0 Ω links alone are not a network. Before the greedy pass, with the IC and the end fixed, the network is laid as its line, as
+   diode, a crystal's 0 Ω with its load capacitor), and 0 Ω links alone are not a network. A node with a capacitor of
+   1 nF or more to ground is a supply, not one of the line, and ends it (F96: the bias of an active antenna). Between two
+   ICs, the network is the one's it starts with an inductor from, as the other end has the capacitor that blocks the DC;
+   if that does not tell, the one's with more pins. Before the greedy pass, with the IC and the end fixed, the network is
+   laid as its line, as
    the makers' reference layouts do: the series parts one after another, straight out of the pin along the IC's axes,
    in the schematic's order, each one 0.25 mm or more past the last; parts in parallel alongside; each shunt with its
    hot pad at its node, leaving the line as a T, alternating sides. When the end is no longer ahead the line turns
-   towards it, and when the way is blocked it turns along the other axis. A part that a rule places elsewhere (a
+   towards it, and when the way is blocked it turns along the other axis. The first part steps up to 0.6 mm to a side
+   before that (F96: a radio's pins are 0.5 mm apart, and two inductors do not fit side by side straight out of two of
+   them). A part that a rule places elsewhere (a
    `zone`: the series inductor of a chip antenna, which its datasheet puts in the antenna's clearance), and what comes
    after it, is laid from the far end backwards, its shunts at the far end's nodes; an `outside` only forbids a place
    and does not count (F46). What has no room is left to the greedy pass, and laid parts are not moved again by the
@@ -632,6 +663,8 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    π to its LNA) are laid as lines; from each chip, the first parts are 0.03–0.8 mm from where the makers put them
    (the ends differ: the connector and the antenna are elsewhere). Before, each part went on its own and the networks
    came out scattered around the antenna. 4ch-RF-FE has no network (one series part per line) and comes out the same.
+   On another private board, with an LR2021 (F96), the first inductors of its four lines are 0.08–0.87 mm from where the
+   designer has them.
    A capacitor that a `near` ties to something that is not an IC (another capacitor, a diode, a resistor, a
    connector) is not decoupling: the `near` rules, unless a `decoupling` rule ties it to a pin (F34).
 3. **Owner from the schematic** (F19, bulk capacitors only): the part of its sheet, with a pin on the net, drawn nearest
@@ -1197,8 +1230,13 @@ times including reading the board.)
 - The output of a converter (F86) is known by its inductor only when the converter has a ground pin on its rim (F49).
   With its ground only on the pad below, a net without a supply's name is not seen as one. `measure` and `orient` still
   take the bulk capacitors of such a net for plain parts: `orient`, run after `place`, may turn one.
-- A ferrite bead with L as its reference is known by four series of part numbers (BLM, MPZ, MMZ, FBMH/FBMJ) or by an
-  impedance at a frequency as its value.
+- A ferrite bead with L as its reference is known by six series of part numbers (BLM, MPZ, MMZ, FBMH/FBMJ, CBW, 742792)
+  or by an impedance at a frequency as its value.
+- An RF inductor whose value is a part number of a series not in the list (F96) is known only at a radio's pin with a
+  name that says so. Farther along the line it is a plain part, and the network ends there.
+- A single series part of an RF line (M6) is looked for along the line, rounded to 45°, at any distance, and only then in
+  the other angles. Where the diagonal does not fit nearby, it makes the line longer: on two boards, the 47 pF between a
+  GNSS module and its U.FL goes to the other side of the connector (6.2 mm of line instead of 4.7).
 - The order of the tracks leaving an IC (F44) is judged by angles round it and straight stretches, without obstacles
   and on one layer; the pairs placed again together are those of a crossing, not a whole side. The longer track of a
   supply ferrite between two pins of one IC (F50) is taken to leave by a via, without counting the via or its length
@@ -1346,3 +1384,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F93 | the assistant had to edit the rules file by hand to write the rule of an answer: it could take away or change what was there, and a wrong pin only came out in the next `measure`, as a warning | `add_rules`: checks the rules against the board and against the ones in the file, and adds them all or none, with the reason of each. What was in the file stays as it was |
 | F94 | `place` refused for a clearance of the `.kicad_dru` between a net and a zone, which does not depend on where the parts are: there was no sensible barrier to write, only `force`. For the ones that do, the assistant had to translate the condition | the condition is read as KiCad does. What cannot depend on the placement is left out, and the rest are questions with the barrier written and checked on the pads of the board. In doubt, `place` still refuses |
 | F95 | with some ICs still outside the board, `place` from scratch took their parts to the point of the edge nearest to them, up to 94 mm from the pin they were "next to". Those ICs also took capacitors from the ones on the board: seven 100 nF of a microcontroller went to the memory outside, found no room there, and ended at another memory, most of them about 20 mm from their pins | an anchor not placed yet draws no part. What goes only with it stays where it is and is listed in `waiting`, with the reason. On that board, 27 parts wait, the seven capacitors are at the microcontroller's pins, and the mean decoupling route goes from 13.85 to 1.21 mm. Its converters are not measured either |
+| F96 | when the value of an inductor was its part number (LQP03HQ2N4B02D), the matching inductors of an antenna were taken for a converter's: six of the ten switch nodes that `measure` gave on a private board. They went next to their pin only for that: with the value written as 2n4 two of them went 5.5 and 6.6 mm away, as the radio's network was not seen as one | the value is read from the part numbers of known RF series, and an inductor at a pin called RFI, RFO, RF or ANT is no converter's. The network is laid from the radio's pin, though the symbol does not say which of its pins is the supply of its output stage. An inductor of nH before a supply pin, with capacitors to ground there, is that pin's filter. On that board the four real switch nodes are left, and the 18 parts of the radio's networks are 0.8 mm from the designer's on average instead of 2.0. Also ferrites of two more makers, and antenna connectors by their name or footprint, with the inductor that feeds an active antenna on their line |

@@ -1188,6 +1188,8 @@ def _untangle(board: Board, result: Board, done: dict, rotate: set, assigned: di
 
 CHAIN_SLIDE = 2.0          # mm a part may slide along its line, from touching what comes before, to find room
 CHAIN_STEP = 0.05          # mm of that slide
+CHAIN_ASIDE = 0.6          # F96: mm the first part may step to a side of its pin, when it does not fit straight out...
+CHAIN_ASIDE_ALONG = 0.6    # ...within this slide along it, from where it clears the IC
 CHAIN_SIDE = (0.0, 1.6)    # mm: a shunt's hot pad goes this far from its node, sideways (from touching outwards)
 CHAIN_ALONG = (0.0, 0.4, -0.4, 0.8, -0.8)    # ...and shifted this much along the line, in this order
 
@@ -1228,7 +1230,10 @@ def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: li
     leaving the line as a T. The line turns towards its end when that is no longer ahead (a chip antenna off to one
     side). The parts a rule places elsewhere (a "zone", a "near") and those after them are laid from the far end
     backwards: on a private board, the series 6.8 nH of a chip antenna, which its datasheet puts in the antenna's
-    clearance. A part with no room on its line, and what comes after it, is left to the greedy placement.
+    clearance. The first part, with no room straight out of its pin, steps to a side before the line turns (F96: the
+    pins of a radio are 0.5 mm apart, and the inductor of one was in the way of the next, that went off along the edge
+    of the chip, 2.4 mm from where the designer has it). A part with no room, and what comes after it, is left to the
+    greedy placement.
     Before, each part went on its own (M6 only knew single series parts): the networks came out scattered around the
     antenna, in no order."""
     todo = set(pending)
@@ -1262,8 +1267,8 @@ def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: li
                 return c
         return None
 
-    def run(steps, net_in: str, pin: Pad, axes, target, name: str, total: int, numbers: list[int]):
-        """Lays the series groups `steps` (each with the net after it) from `pin`, out along the axis of `axes` that
+    def run(steps, net_in: str, own: Footprint, pin: Pad, axes, target, name: str, total: int, numbers: list[int]):
+        """Lays the series groups `steps` (each with the net after it) from `pin` of `own`, out along the axis of `axes` that
         leaves it; → ({net: [(pad there, direction)…]}, whether all of them fitted)."""
         nodes: dict[str, list[tuple[Pad, tuple[float, float]]]] = {}
         here = (pin.x, pin.y)
@@ -1279,8 +1284,9 @@ def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: li
                                 key=lambda a: -(a[0] * (target[0][0] - here[0]) + a[1] * (target[0][1] - here[1]))
                                 if target[0] is not None else 0.0)
             for d in ways:
-                c = slide(lead, net_in, d, here, [(0.25 + k * CHAIN_STEP, 0.0)
-                                                  for k in range(round(CHAIN_SLIDE / CHAIN_STEP))])
+                c = slide(lead, net_in, d, here, straight)
+                if c is None and not nodes and d is ways[0]:
+                    c = slide(lead, net_in, d, here, aside(lead, net_in, d, here, own))
                 if c is not None:
                     break
             if c is None:
@@ -1299,6 +1305,18 @@ def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: li
             net_in = net_out
         return nodes, True
 
+    def aside(h: Footprint, first: str, d, start, own: Footprint) -> list[tuple[float, float]]:
+        """F96: the steps to a side of `start`, from where `h` clears the courtyard of `own`; the shortest first."""
+        for along, _ in straight:
+            c = _pose(h, first, d, (start[0] + d[0] * along, start[1] + d[1] * along))
+            if c is None or own.courtyard is None or not c.courtyard.intersects(own.courtyard):
+                break
+        return sorted(((along + k * CHAIN_STEP, sg * j * CHAIN_STEP)
+                       for k in range(round(CHAIN_ASIDE_ALONG / CHAIN_STEP) + 1)
+                       for j in range(1, round(CHAIN_ASIDE / CHAIN_STEP) + 1) for sg in (1, -1)),
+                      key=lambda o: o[0] + abs(o[1]))
+
+    straight = [(0.25 + k * CHAIN_STEP, 0.0) for k in range(round(CHAIN_SLIDE / CHAIN_STEP))]
     for ch in sorted(chains, key=lambda ch: -len(ch.steps)):
         ic, pin = ch.start
         if ic.ref in pend or (ch.end and ch.end[0].ref in pend) or \
@@ -1310,13 +1328,13 @@ def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: li
         first = [i for i, (grp, _) in enumerate(ch.steps) if any(ruled(h.ref) for h in grp)]
         cut = first[0] if first and ch.end else total
         end = (ch.end[1].x, ch.end[1].y) if ch.end else None
-        nodes, whole = run(ch.steps[:cut], pin.net, pin, _axes(ic.angle), (end, _towards(ic, pin)), name, total,
+        nodes, whole = run(ch.steps[:cut], pin.net, ic, pin, _axes(ic.angle), (end, _towards(ic, pin)), name, total,
                            list(range(1, cut + 1)))
         tail: dict = {}
         if cut < total and whole:                # from the far end backwards
             near = nodes[before[cut]][-1][0] if before[cut] in nodes else pin
             back = [(ch.steps[i][0], before[i]) for i in range(total - 1, cut - 1, -1)]
-            tail, _ = run(back, ch.steps[-1][1], ch.end[1], _axes(ch.end[0].angle),
+            tail, _ = run(back, ch.steps[-1][1], *ch.end, _axes(ch.end[0].angle),
                           ((near.x, near.y), _towards(ch.end[0], ch.end[1], (near.x, near.y))), name, total,
                           list(range(total, cut, -1)))
         for net, shunts in ch.shunts.items():
