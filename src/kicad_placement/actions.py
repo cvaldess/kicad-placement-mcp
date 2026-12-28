@@ -64,7 +64,11 @@ def place(board_path, rules: dict | None = None, movable: set[str] | None = None
     new, placed, no_room = _place(board, rules, movable, conservative=conservative, threshold=threshold, assignment=asg,
                                   report=extra)
     rep0 = verify(board, rules)
-    after = verify(new, {**(rules or {}), "decoupling": asg})            # F16: with the placer's assignment
+    # F91: a pin the placer read from where the capacitor was is still in doubt, not one it chose
+    were, now = board.by_ref(), new.by_ref()
+    doubts = {d["ref"]: d["other"] for d in rep0.decoupling if d["ambiguous"] and asg.get(d["ref"]) == f"{d['ic']}:{d['pin']}"
+              and (conservative or (were[d["ref"]].x, were[d["ref"]].y) == (now[d["ref"]].x, now[d["ref"]].y))}
+    after = verify(new, {**(rules or {}), "decoupling": asg}, doubts)     # F16: with the placer's assignment
     after.warnings += extra.get("warnings", [])                           # F19: doubtful owners in the schematic
     before = rep0.summary()
     pairs0 = {frozenset((x["a"], x["b"])) for x in rep0.overlaps}

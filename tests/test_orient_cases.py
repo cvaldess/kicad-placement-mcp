@@ -6,6 +6,7 @@
 """
 import pytest
 
+from kicad_placement import actions
 from kicad_placement.kicad_pcb import read_board
 from kicad_placement.orient import orient
 from boards import BY1515
@@ -25,8 +26,10 @@ def test_c8_as_the_designer_would_rotate_it():
 
 @missing_by
 def test_c8_with_explicit_assignment_does_not_warn():
-    _, changes = orient(read_board(BY1515), {"decoupling": {"C8": "U3:16"}}, only={"C8"})
-    assert "AMBIGUOUS" not in changes[0].reason
+    """Without the rule, the doubt is said by the report of the board (F91), not by the reason of each rotation."""
+    said = [[w for w in actions.orient(BY1515, rules, {"C8"})[1].warnings if "C8 (U3:16 at" in w]
+            for rules in (None, {"decoupling": {"C8": "U3:16"}})]
+    assert len(said[0]) == 1 and said[1] == []
 
 
 @missing_by

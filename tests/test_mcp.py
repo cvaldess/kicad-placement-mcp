@@ -48,7 +48,8 @@ def test_measure_and_place_next_to_the_board(tmp_path):
 
     m = _data(_call(server, "measure", {"board": board}))
     assert m["rules"].endswith("BY1515_NUCLEO.rules.json")          # the rules are found on their own
-    assert [a.split(":")[0] for a in m["warnings"]] == ["routed board"]   # the .kicad_dru is covered (barrera_tc)
+    assert [a.split(":")[0] for a in m["warnings"]] == [                  # the .kicad_dru is covered (barrera_tc)
+        "routed board", "1 capacitor may decouple either of two pins, and the position does not tell which"]    # F91: C8
     assert not any(p.startswith("barrier") for p in m["problems"])  # the hand placement complies with the barrier
     assert Path(m["json"]).is_file() and Path(m["png"]).is_file()
     assert Path(m["png"]).parent == tmp_path / "placement"

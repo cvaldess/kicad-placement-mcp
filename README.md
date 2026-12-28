@@ -295,7 +295,8 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
 - Of a differential pair, it only knows the parts in series: the two resistors (or capacitors) go side by side. It finds
   the pair by the names of its nets (`USB_P` and `USB_N`, `D+` and `D-`). It does not check lengths or impedance.
 - Decoupling capacitors are matched to their pins by position and pin type, and bulk capacitors also by the
-  schematic. When the match is ambiguous, the tool says so and you need a `decoupling` rule.
+  schematic. When a pin of another IC is about as near (less than 1 mm farther), `measure` gives both pins, and you
+  need a `decoupling` rule to say which one is right.
 - Of RF layout it knows four things, taken from one public RF board and from the reference layouts of Semtech and
   Nordic: the capacitors of an amplifier fed through a choke go at the choke, the choke leaves the line as a T with
   its supply end away from it, series parts lie along their line (at 45° when the line is diagonal), and a matching
@@ -316,7 +317,7 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F90 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F91 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
 - 675 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,

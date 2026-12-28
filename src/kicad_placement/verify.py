@@ -83,7 +83,8 @@ class Report:
         return {"summary": self.summary(), **asdict(self)}
 
 
-def verify(board: Board, rules: dict | None = None) -> Report:
+def verify(board: Board, rules: dict | None = None, doubts: dict | None = None) -> Report:
+    """`doubts`: as in `decoupling`, when the "decoupling" of `rules` is the placer's assignment (F16, F91)."""
     rules, not_applied = applicable(board, rules)                # F73
     board = mark_switch(mark_not_decoupling(board, rules))      # F34, F47, F49
     fixed = decoupling_rules(board, rules)                       # F48
@@ -94,7 +95,7 @@ def verify(board: Board, rules: dict | None = None) -> Report:
     rep.edge = edge(board, rules.get("edge_mm", EDGE_MM), exempt)
     from .local_routing import Raster
     raster = Raster(board) if any(h.pads for h in board.footprints) else None
-    rep.decoupling = decoupling(board, fixed, raster)
+    rep.decoupling = decoupling(board, fixed, raster, doubts=doubts)
     rep.no_decoupling = pins_without_decoupling(board, rules.get("decoupling_exempt", ()))
     rep.hpwl = hpwl(board)
     rep.constraints = [_constraint(board, r) for r in rules.get("constraints", [])]
@@ -115,7 +116,7 @@ def verify(board: Board, rules: dict | None = None) -> Report:
     rep.warnings = empty_warning(board) or \
         [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \
         + dru_warnings(board, rules) + routed_warning(board) + courtyard_warning(board) \
-        + decoupling_warnings(board, rules) + not_applied
+        + decoupling_warnings(board, rules) + ambiguous_warning(rep.decoupling) + not_applied
     return rep
 
 
@@ -388,20 +389,50 @@ def decoupling_rules(board: Board, rules: dict | None) -> dict[str, str]:
     return {**near_decoupling(board, rules), **(rules.get("decoupling", {}) or {})}
 
 
-def decoupling(board: Board, assigned: dict | None = None, raster=None, only=None) -> list[dict]:
+AMBIGUOUS_MM = 1.0       # mm: a pin of another IC less than this farther than a capacitor's own: whose it is, in doubt (F91)
+
+
+def pin_distance(h: Footprint, ic: Footprint, number: str) -> float:
+    return min(math.dist((p.x, p.y), (h.x, h.y)) for p in ic.pads if p.number == number)
+
+
+def rival(h: Footprint, ic: Footprint, number: str, nets) -> str | None:
+    """F91: the pin of another IC that capacitor `h`, taken as the decoupling of `ic`:`number`, may decouple instead: the
+    nearest one of its net, if it is less than AMBIGUOUS_MM farther. It may even be nearer: the matching gives every pin
+    a capacitor first (F13)."""
+    net = next(p.net for p in ic.pads if p.number == number)
+    others = [(pin_distance(h, x, p.number), f"{x.ref}:{p.number}") for x, p in decoupling_pins(net, nets, h) if x.ref != ic.ref]
+    far, pin = min(others, default=(math.inf, None))
+    return pin if far - pin_distance(h, ic, number) < AMBIGUOUS_MM else None
+
+
+def ambiguous_warning(found: list[dict]) -> list[str]:
+    """F91: the capacitors whose pin is in doubt, each with its two candidates (`rival`)."""
+    if not (doubts := [d for d in found if d["ambiguous"]]):
+        return []
+    each = ", ".join(f"{d['ref']} ({d['ic']}:{d['pin']} at {d['pin_mm']:.1f} mm or {d['other']} at {d['other_mm']:.1f})"
+                     for d in doubts)
+    return [f"{len(doubts)} capacitor{'s' if len(doubts) > 1 else ''} may decouple either of two pins, and the position does "
+            f"not tell which: {each}. The first pin is the one taken. Look for the right one in the schematic, and tie "
+            "the capacitor to it with \"decoupling\" in the rules"]
+
+
+def decoupling(board: Board, assigned: dict | None = None, raster=None, only=None, doubts=None) -> list[dict]:
     """Each decoupling capacitor (≤ DECOUPLING_RADIUS from its pin): route pin → capacitor → rail and whether the part
     itself blocks that path; if its track is already laid and goes straight, it does not (F70). Same criterion as the
     orientation step (orient.py). `raster`: one already painted with `board` as it is (the placer's: painting another
-    costs ~1 s). `only`: the references to measure (all of them if None)."""
+    costs ~1 s). `only`: the references to measure (all of them if None). `doubts`: the capacitors whose pin is in
+    doubt, with the other candidate; if None, the `rival` of each one that is not in `assigned` (F91)."""
     from .orient import _evaluate, _targets, _window
     from .local_routing import Raster
+    fixed = assigned or {}
     assigned = assign_decoupling(board, assigned)
-    nets = board.nets()
+    nets, hs = board.nets(), board.by_ref()
     out = []
     for h in board.footprints:
         if not _is_capacitor(h) or (only is not None and h.ref not in only):
             continue
-        objs, reason = _targets(board, h, nets, assigned.get(h.ref), assigned)
+        objs, _ = _targets(board, h, nets, assigned.get(h.ref), assigned)
         pin = next((o for o in objs if o.exit is not None), None)
         if pin is None:
             continue
@@ -411,8 +442,11 @@ def decoupling(board: Board, assigned: dict | None = None, raster=None, only=Non
         _, text, meas = _evaluate(_window(board, h, objs, raster), h, objs, board)
         raster.put(h)
         ic, n = pin.name.split(" ", 1)[1].split(":")
-        out.append({"ref": h.ref, "ic": ic, "pin": n, "pin_route": meas["routes"].get(pin.name),
-                    "blocked": meas["blocked"], "ambiguous": "AMBIGUOUS" in reason, "detail": text})
+        other = doubts.get(h.ref) if doubts is not None else None if h.ref in fixed else rival(h, hs[ic], n, nets)
+        x, _, m = (other or "").partition(":")
+        out.append({"ref": h.ref, "ic": ic, "pin": n, "pin_mm": round(pin_distance(h, hs[ic], n), 2),
+                    "pin_route": meas["routes"].get(pin.name), "blocked": meas["blocked"], "ambiguous": bool(other),
+                    "other": other, "other_mm": round(pin_distance(h, hs[x], m), 2) if other else None, "detail": text})
     return out
 
 

@@ -338,7 +338,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                 aj = _minimal_nudge(board, h, obst.plus([pend[x] for x in pend if x != ref and x not in already]),
                                     interior, restr, vias)
                 if aj is not None:
-                    if d and not d["ambiguous"]:
+                    if d:
                         served.add((d["ic"], d["pin"]))
                         assigned.setdefault(ref, f"{d['ic']}:{d['pin']}")
                     placed.append(aj)
@@ -358,7 +358,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                     shorted.add(ref)
                 if distant or _rules_failure(board, h, restr) or short:
                     far.add(ref)            # F25: a short does not stay even if there is no room nearby
-                if d and d["blocked"] and not d["ambiguous"]:     # F10: re-placed next to its same pin, not another one
+                if d and d["blocked"]:     # F10: re-placed next to its same pin, not another one
                     mine = f"{d['ic']}:{d['pin']}"
                     # F13: to another IC only if its own keeps another one and the destination pin had none
                     net = next(p.net for p in h.pads if not is_ground(p.net))
@@ -371,7 +371,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                         why[ref] += f"; {mine} has another one and {near[0]} none: taken to {near[0]}"
                     assigned.setdefault(ref, mine)
                 continue
-            if d and not d["ambiguous"]:
+            if d:
                 served.add((d["ic"], d["pin"]))
                 assigned.setdefault(ref, f"{d['ic']}:{d['pin']}")
             placed.append(h)

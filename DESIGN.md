@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F90 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F91 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
@@ -141,7 +141,7 @@ usually goes wrong: the orientation of the passives and the decoupling.
   what leaves its pads along tracks of its net up to the first branch or another part's pad, with the vias on the way.
 - Parts in keepout areas drawn in KiCad (F18): `footprints` forbids the courtyard on its side, `pads` the copper.
 - Decoupling: each capacitor's pin, the local route from the pin to the capacitor, whether the capacitor's own pad
-  blocks it, and whether the assignment is ambiguous. IC power pins without a capacitor within 6 mm.
+  blocks it, and the other candidate if its pin is in doubt (F91). IC power pins without a capacitor within 6 mm.
 - Constraints and by how much they are missed; isolation barriers.
 - Tracks that cross as they leave an IC (F44, `fanout_crossings`; not in the score). A track goes from a pin to each
   part of at most 4 pads on its net within 6 mm (not to the capacitor another pin owns). The side of a pin is where
@@ -1247,3 +1247,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F88 | with that resistor there, two capacitors tied to a supply pin of the PHY ended up farther from it. A later search, for a track left out, found how to put them back with nothing worse, and threw it away because it did not free that track | the last search for a track left out, if it frees none, keeps a way that leaves the parts nearer to the rules they break. At the end, each part that breaks a rule is looked at again on its own, and moves if that leaves no more tracks out. Both only to meet one more, or to come 0.1 mm nearer in all |
 | F89 | on a private board with the footprints of a reference design, 160 of 245 without a courtyard, `measure` told 73 overlaps that were not there, and the real ones were lost among them. In conservative, `place` moved 43 parts because of them, out of 50. Each of those parts had been given a box 0.25 mm around its pads, in the axes of the board | the outline is assumed as the part is turned, with 0.1 mm around a chip, and without the corners of a part with pads on its four sides. 7 of the 73 are left, 5 of them on a courtyard that is drawn, and conservative moves 16 parts, 7 for an overlap. `measure` tells how many parts have no courtyard and which overlaps are a guess, after the others. A new site leaves the room of KiCad's footprints |
 | F90 | on the same board, `apply` said `ok: false` with the parts where they had to be: a capacitor's footprint, converted from another program, had polygons with their first point repeated at the end, and KiCad 10.0.9 drops it | a repeated point is no change. The part is listed in `library_mismatch_risk`, since the library still has the point |
+| F91 | the README said that an ambiguous match is told, and `measure` never did: `decoupling_ambiguous` was always 0. The doubt was only looked for in capacitors without a pin, and since the matching (F13) all have one. On 64 boards, 36 capacitors on 9 of them have a pin of another IC less than 1 mm farther than their own, or even nearer | a warning names each of them with its two pins and the distance to each, and the report has them in `other` and `other_mm`. A `decoupling` rule, or a `near` to the IC, settles it. After `place`, a pin is in doubt only if it was read from where the capacitor was, not if the placer chose it. The doubt changes no placement: the pin of the matching is still taken |

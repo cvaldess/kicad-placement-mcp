@@ -4955,3 +4955,70 @@ def test_f89_a_part_outside_the_board_is_said_so():
                                                  _pad("2", 8, 10, "GND"), _pad("3", 8, 12, "GND")], box(7.4, 7.5, 12.6, 12.5))
     _, placed, _ = place(Board("f89", "0", [u1, _f89_bare("C1", 60, 10, _0402)], box(0, 0, 30, 20)), {}, conservative=True)
     assert "outside the board" in placed[0].reason and "closer than" not in placed[0].reason
+
+
+# ------------------------------------------------------------------ F91: which of two ICs a capacitor decouples
+
+def _f91_board(*caps) -> Board:
+    """U1:1 at (10, 10) and U2:1 at (16, 10), on VCC, and capacitors with their VCC pad on their left."""
+    ics = [_footprint(r, x, 13, [replace(_pad("1", x, 10, "VCC", w=0.6, h=0.6), pin_type="power_in"),
+                                 _pad("2", x - 1, 14, "GND"), _pad("3", x + 1, 14, "GND")], cy=box(x - 1.5, 9.5, x + 1.5, 15))
+           for r, x in (("U1", 10), ("U2", 16))]
+    return Board("f91", "0", ics + [Footprint(r, "100n", "", x, y, 0, "F", [_pad("1", x - 0.5, y, "VCC", w=0.5, h=0.6),
+                                                                            _pad("2", x + 0.5, y, "GND", w=0.5, h=0.6)],
+                                              box(x - 1, y - 0.5, x + 1, y + 0.5)) for r, x, y in caps], box(0, 0, 30, 25))
+
+
+def _f91_doubts(rep) -> list[str]:
+    return [w for w in rep.warnings if "may decouple either of two pins" in w]
+
+
+def test_f91_measure_says_which_two_pins_a_capacitor_may_decouple():
+    """Since F13 every capacitor has a pin, and the doubt was only looked for in those without one: `measure` never said
+    it, on 64 boards where 35 capacitors have a pin of another IC less than 1 mm farther than theirs."""
+    board = _f91_board(("C1", 12.8, 8.0))                                               # 3.44 mm from U1:1, 3.77 from U2:1
+    rep = verify(board)
+    d, = rep.decoupling
+    assert (d["ic"], d["pin"], d["pin_mm"], d["other"], d["other_mm"]) == ("U1", "1", 3.44, "U2:1", 3.77)
+    assert rep.summary()["decoupling_ambiguous"] == 1
+    w, = _f91_doubts(rep)
+    assert w.startswith("1 capacitor may ") and "C1 (U1:1 at 3.4 mm or U2:1 at 3.8)" in w and '"decoupling"' in w
+    for rules in ({"decoupling": {"C1": "U1:1"}}, {"decoupling": {"C1": "U2:1"}},       # a rule settles it, whichever it is,
+                  {"constraints": [{"type": "near", "a": "C1", "b": "U2:1", "max": 5}]}):   # and so does a "near" (F48)
+        rep = verify(board, rules)
+        assert rep.summary()["decoupling_ambiguous"] == 0 and _f91_doubts(rep) == []
+        assert (rep.decoupling[0]["other"], rep.decoupling[0]["other_mm"]) == (None, None)
+    clear = verify(_f91_board(("C1", 12.3, 8.0)))                                       # 3.05 and 4.21 mm
+    assert clear.summary()["decoupling_ambiguous"] == 0 and _f91_doubts(clear) == []
+
+
+def test_f91_in_doubt_too_when_the_other_ic_is_nearer():
+    """The matching gives U1 the only capacitor left, though it lies closer to U2, which has its own."""
+    rep = verify(_f91_board(("C1", 13.5, 8.0), ("C2", 16.0, 8.5)))
+    assert {d["ref"]: (d["ic"], d["other"]) for d in rep.decoupling} == {"C1": ("U1", "U2:1"), "C2": ("U2", None)}
+    d = rep.decoupling[0]
+    assert d["other_mm"] < d["pin_mm"]
+
+
+def test_f91_place_keeps_the_doubt_of_a_pin_read_from_the_position(tmp_path, monkeypatch):
+    """In conservative, the pin of a capacitor is read from where it is: in doubt, whether it stays or not, and the
+    capacitor counts as the one of that pin. From scratch the placer chooses the pin: there is no doubt left."""
+    board = _f91_board(("C1", 12.8, 8.0))
+    monkeypatch.setattr(actions, "read_board", lambda _: board)
+    res, rep = actions.place("x", conservative=True)
+    assert res["summary"]["decoupling_ambiguous"] == {"before": 1, "after": 1}
+    assert rep.decoupling[0]["ic"] == "U1" and "U2:1" in _f91_doubts(rep)[0]
+    res, rep = actions.place("x")
+    assert res["changed"] == 1 and res["summary"]["decoupling_ambiguous"] == {"before": 1, "after": 0}
+    assert _f91_doubts(rep) == []
+    res, rep = actions.place("x", {"anchors": ["C1"]})                                  # it cannot move: as it was
+    assert res["summary"]["decoupling_ambiguous"] == {"before": 1, "after": 1} and _f91_doubts(rep)
+
+
+@missing_by
+def test_f91_on_a_public_board():
+    """BY1515: C8 is 2.45 mm from U3:16 and 3.34 from U5:8 (the README's example of a "decoupling" rule)."""
+    rules = actions.read_rules(RULES_BY)
+    w, = _f91_doubts(verify(read_board(BY), rules))
+    assert "C8 (U3:16 at 2.5 mm or U5:8 at 3.3)" in w
+    assert _f91_doubts(verify(read_board(BY), {**rules, "decoupling": {"C8": "U3:16"}})) == []

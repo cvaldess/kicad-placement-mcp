@@ -293,19 +293,13 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
         pv = b if is_ground(a.net) else a
         if pv.net and (assigned or (not h.not_decoupling and decoupling_net(pv.net, nets))):   # F22, F34
             ic = pin = None
-            warning = ""
             if assigned:
                 r, n = assigned.split(":", 1)
                 ic = board.by_ref().get(r)
                 pin = next((p for p in ic.pads if p.number == n), None) if ic else None
             if pin is None:
-                pins = sorted(decoupling_pins(pv.net, nets, h),
-                              key=lambda q: math.dist((q[1].x, q[1].y), (h.x, h.y)))
-                if pins:
-                    ic, pin = pins[0]
-                    other = next((q for q in pins[1:] if q[0].ref != ic.ref), None)
-                    if other and math.dist((other[1].x, other[1].y), (h.x, h.y)) - math.dist((pin.x, pin.y), (h.x, h.y)) < 1.0:
-                        warning = f" · AMBIGUOUS with {other[0].ref}:{other[1].number} (assign it in the rules)"
+                if pins := decoupling_pins(pv.net, nets, h):
+                    ic, pin = min(pins, key=lambda q: math.dist((q[1].x, q[1].y), (h.x, h.y)))
             # with an assigned pin it is its decoupling even if it leaves the radius: otherwise, moving 0.3 mm away was
             # a way for its blocked route to stop counting (a private board: C55 of U8:47, from 5.72 to 6.07 mm)
             if pin is not None and (assigned or math.dist((pin.x, pin.y), (h.x, h.y)) <= DECOUPLING_RADIUS):
@@ -321,7 +315,7 @@ def _targets(board: Board, h: Footprint, nets: dict, assigned: str | None,
                     gp = next(p for p in h.pads if is_ground(p.net))
                     objs.append(Target(gp.number, ret[1], WEIGHT["return" if ret[2] == "input" else "return_out"],
                                        f"return {ret[0].ref}:{ret[1].number}", loop=True))
-                return objs, f"decoupling of {ic.ref}:{pin.number}{warning}"
+                return objs, f"decoupling of {ic.ref}:{pin.number}"
     if (rf := rf_choke(h, nets)) is not None:       # M5: next to the pin it feeds; the rail does not pull
         ic, pin, cold = rf
         line = next(p for p in h.pads if p.number != cold.number)

@@ -9,6 +9,13 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ## [Unreleased]
 
+### Fixed
+
+- **`measure` says when it is not clear which IC a capacitor decouples**, as the README promised. It gives the two pins
+  and how far each one is, for example *C8 (U3:16 at 2.5 mm or U5:8 at 3.3)*. A `decoupling` rule settles it. Until now
+  the count, `decoupling_ambiguous`, was always 0. On 64 boards, 36 capacitors on 9 of them get the warning. Where
+  parts are placed does not change (F91).
+
 ## [0.1.0a28] - 2026-12-28
 
 ### Added
