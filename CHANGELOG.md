@@ -9,6 +9,8 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ## [Unreleased]
 
+## [0.1.0a28] - 2026-12-28
+
 ### Added
 
 - `measure` warns when footprints have no courtyard, and says how many (F89).
@@ -263,7 +265,8 @@ Documentation only.
 First public alpha: `measure`, `place`, `orient` and `apply`, as an MCP server for AI assistants and as a command-line
 tool (F1 to F27).
 
-[Unreleased]: https://github.com/cvaldess/kicad-placement-mcp/compare/v0.1.0a27...HEAD
+[Unreleased]: https://github.com/cvaldess/kicad-placement-mcp/compare/v0.1.0a28...HEAD
+[0.1.0a28]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a28
 [0.1.0a27]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a27
 [0.1.0a26]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a26
 [0.1.0a25]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a25
