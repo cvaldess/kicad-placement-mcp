@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F88 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F90 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
@@ -101,6 +101,11 @@ usually goes wrong: the orientation of the passives and the decoupling.
   to the nearest nm (KiROUND) and kipy 0.9.3 truncates: BY1515's 0603 parts turned 45° and back ended 1 or 2 nm off at
   every point. `apply` rounds as KiCad does (kipy's main branch too); turned and turned back, only 1 nm on the
   silkscreen of the C_0603 is left, from rounding twice. The nm comparison is made only at multiples of 90°.
+- **F90**: a footprint converted from another program may close a polygon twice, with its first point again at the end.
+  KiCad 10.0.9 drops that point when `apply` updates the footprint, and KiCad 11 when it opens the board. The shape is
+  the same, so repeated points no longer count in the comparison. The library still has the point and the DRC may tell
+  the two apart, so the part is listed in `library_mismatch_risk`. Tried through the API only with KiCad 11, where
+  nothing is left to drop; what 10.0.9 does is pinned by a test that imitates it.
 
 ## Model
 
@@ -115,6 +120,13 @@ usually goes wrong: the orientation of the passives and the decoupling.
 
 - Overlaps of courtyard ∪ pads. A through-hole part on the other side takes only its pads (like KiCad's DRC, which
   compares courtyards side by side: F2). Pads of the same net of two parts touching is not an overlap (F11).
+- A part without a courtyard (F89, `model.assumed_courtyard`) gets an outline from its pads: their box, turned with the
+  part, and a margin. Around a chip it is 0.1 mm, because reference layouts put chips 0.2 to 0.3 mm from each other.
+  Around the rest it is 0.25, as in KiCad's footprints. A part with pads on its four sides (a QFP, a QFN) loses the
+  corners of the box, where it has nothing. One with fewer does not: that would leave out two corners of the body of a
+  SOT-23. It is still a guess, so `measure` says how many parts have no courtyard, marks the overlaps that depend on one
+  (`assumed`) and lists them after the others. For a new site, `place` leaves around a chip what KiCad's footprints do:
+  0.15 mm up to a 0402, 0.25 above.
 - Net ties (F76): KiCad's have no courtyard and nothing is soldered on them, so they are measured by their copper
   (`verify.tie_shapes`). One may lie under a part, or touch a pad of its own nets; on a pad of another net, or with
   another net tie across it, it joins two nets and is an overlap. A pad half on a via of its net is no problem either,
@@ -1233,3 +1245,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F86 | placed from scratch, the 22 µF at the output of two bucks went last, as plain parts, their ground 7.8 and 13.2 mm from the converter's on a private board: the net, U4_VOUT, has neither a supply's name nor a power pin. Where the symbol draws SW as a power output, or the net is called 5V_SW, the bulk capacitors went to the load | the output of a converter is the pad of its inductor away from the switch node, whatever the names and the types of the pins: its bulk capacitors go there, the first one right after the inductor. Not if the converter feeds its own IC. A ferrite bead called L1 is no converter |
 | F87 | placed from scratch, the 1 kΩ of a BOOT button went to the button, and left a stub of 49 mm on the line it hangs from, a 50 MHz one of the Ethernet PHY, on a private board (the designer: 4.9): for track length, any point between the two is the same | a resistor that takes a branch off a line between ICs, to where there is none, goes at the IC that receives the line. Not on a slow line (an open output or a capacitor on it), nor if there is no telling which IC receives it |
 | F88 | with that resistor there, two capacitors tied to a supply pin of the PHY ended up farther from it. A later search, for a track left out, found how to put them back with nothing worse, and threw it away because it did not free that track | the last search for a track left out, if it frees none, keeps a way that leaves the parts nearer to the rules they break. At the end, each part that breaks a rule is looked at again on its own, and moves if that leaves no more tracks out. Both only to meet one more, or to come 0.1 mm nearer in all |
+| F89 | on a private board with the footprints of a reference design, 160 of 245 without a courtyard, `measure` told 73 overlaps that were not there, and the real ones were lost among them. In conservative, `place` moved 43 parts because of them, out of 50. Each of those parts had been given a box 0.25 mm around its pads, in the axes of the board | the outline is assumed as the part is turned, with 0.1 mm around a chip, and without the corners of a part with pads on its four sides. 7 of the 73 are left, 5 of them on a courtyard that is drawn, and conservative moves 16 parts, 7 for an overlap. `measure` tells how many parts have no courtyard and which overlaps are a guess, after the others. A new site leaves the room of KiCad's footprints |
+| F90 | on the same board, `apply` said `ok: false` with the parts where they had to be: a capacitor's footprint, converted from another program, had polygons with their first point repeated at the end, and KiCad 10.0.9 drops it | a repeated point is no change. The part is listed in `library_mismatch_risk`, since the library still has the point |

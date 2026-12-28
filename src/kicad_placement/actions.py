@@ -143,7 +143,8 @@ def who(r: dict) -> str:
 
 def problems(rep: Report, maximum: int = 40) -> list[str]:
     """What the placement breaks, one line per problem (the detail is in the JSON)."""
-    out = [f"overlap {s['a']}–{s['b']} {s['mm2']} mm²" for s in rep.overlaps]
+    out = [f"overlap {s['a']}–{s['b']} {s['mm2']} mm²" + (f" ({' and '.join(s['assumed'])} without a courtyard: outline "
+           "assumed from the pads)" if s["assumed"] else "") for s in rep.overlaps]                              # F89
     if loose := by_ref(c["ref"] for c in rep.edge if c.get("unplaced")):     # F32: one line, so the rest fits
         out.append(f"edge: {len(loose)} two-pad part{'s' if len(loose) > 1 else ''} entirely outside the board, "
                    f"not placed yet: {', '.join(loose)}")

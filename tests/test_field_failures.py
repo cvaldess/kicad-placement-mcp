@@ -4863,3 +4863,95 @@ def _f88_solve(ways, **how):
     best = g.solve(**how)
     assert g.vias == (how.get("laid") or how.get("alone") or False)
     return best and best[0].ref, g.nearer
+
+
+# ------------------------------------------------------------------ F89
+
+def _f89_bare(ref, x, y, pads, angle=0.0, nets=("VCC", "GND")):
+    """A part whose footprint has no courtyard, as the reader gives it. `pads`: (x, y, width, height) from its centre."""
+    from kicad_placement.model import assumed_courtyard
+    h = Footprint(ref, "100nF", "", 0.0, 0.0, 0.0, "F",
+                  [Pad(str(k + 1), nets[k] if k < len(nets) else "", *at, 0.0, "roundrect", "smd", ("F.Cu",), rratio=0.25)
+                   for k, at in enumerate(pads)], None, no_courtyard=True)
+    h.courtyard = assumed_courtyard(h)
+    return h.move_to(x, y, angle)
+
+
+_0402 = [(-0.48, 0, 0.56, 0.62), (0.48, 0, 0.56, 0.62)]                    # KiCad's; its courtyard: ±0.91, ±0.46
+_0603 = [(-0.775, 0, 0.9, 0.95), (0.775, 0, 0.9, 0.95)]                    # KiCad's; its courtyard: ±1.48, ±0.73
+_1206 = [(-1.475, 0, 1.15, 1.8), (1.475, 0, 1.15, 1.8)]
+_SOT23 = [(-0.94, -0.95, 1.48, 0.6), (-0.94, 0.95, 1.48, 0.6), (0.94, 0, 1.48, 0.6)]
+_QFP = [(x, y, 1.5, 0.3) for x in (-4.16, 4.16) for y in np.arange(-2.75, 3, 0.5)] + \
+       [(x, y, 0.3, 1.5) for y in (-4.16, 4.16) for x in np.arange(-2.75, 3, 0.5)]
+
+
+@pytest.mark.parametrize("pads, measured, placed", [
+    (_0402, (0.86, 0.41), (0.91, 0.46)), (_0603, (1.325, 0.575), (1.475, 0.725)), (_1206, (2.3, 1.15), (2.3, 1.15)),
+    (_SOT23, (1.93, 1.5), (1.93, 1.5)), (_QFP, (5.16, 5.16), (5.16, 5.16))])
+def test_f89_the_outline_of_a_part_without_a_courtyard(pads, measured, placed):
+    """Its pads and a margin: around a chip, the least (reference layouts have them at 0.2 mm from each other); for a new
+    site, that of KiCad's own footprints."""
+    h = _f89_bare("C1", 10, 20, pads)
+    for g, (x, y) in ((h.courtyard, measured), (h.with_room().courtyard, placed)):
+        assert g.bounds == pytest.approx((10 - x, 20 - y, 10 + x, 20 + y))
+
+
+def test_f89_the_outline_turns_with_the_part_and_covers_its_body():
+    """It was a box in the axes of the board: around a 0603 at 45°, 2.4 times as big. Only a part with pads on its four
+    sides loses its corners: the hull of a SOT-23 would leave out two of its body (2.9 x 1.3 mm)."""
+    from kicad_placement.model import assumed_courtyard
+    flat, turned = (_f89_bare("C1", 10, 20, _0603, a) for a in (0.0, 45.0))
+    assert assumed_courtyard(turned).area == pytest.approx(flat.courtyard.area, rel=1e-6)
+    assert assumed_courtyard(turned).symmetric_difference(turned.courtyard).area < 1e-6
+    assert _f89_bare("Q1", 0, 0, _SOT23).courtyard.contains(box(-0.65, -1.45, 0.65, 1.45))
+    qfp = _f89_bare("U1", 0, 0, _QFP).courtyard
+    assert qfp.contains(box(-3.5, -3.5, 3.5, 3.5)) and not qfp.contains(Point(4.8, 4.8))
+
+
+def test_f89_chips_of_a_reference_layout_do_not_overlap():
+    """A private board with the footprints of a reference design (25-12-2026): 160 of 245 have no courtyard, and chips at
+    0.225 mm from each other came out as 73 overlaps, with the only one KiCad saw lost among them. `measure` tells which
+    outlines are assumed, after the overlaps that are certain."""
+    row = [_f89_bare(f"C{k + 1}", 5, 5 + k * (0.62 + 0.225), _0402) for k in range(4)]
+    close = [_f89_bare("C8", 12, 5, _0402), _f89_bare("C9", 12, 5.7, _0402)]                    # 0.08 mm
+    drawn = [_footprint(r, x, 15, [_pad("1", x, 15)], cy=box(x - 1, 14, x + 1, 16)) for r, x in (("U1", 5), ("U2", 6.99))]
+    rep = verify(Board("f89", "0", row + close + drawn, box(0, 0, 30, 20)))
+    assert [(o["a"], o["b"], o["assumed"]) for o in rep.overlaps] == [("U1", "U2", []), ("C8", "C9", ["C8", "C9"])]
+    assert rep.overlaps[0]["mm2"] < rep.overlaps[1]["mm2"]
+    out = actions.problems(rep)
+    assert out[0] == "overlap U1–U2 0.02 mm²" and "C8 and C9 without a courtyard: outline assumed from the pads" in out[1]
+    assert [w for w in rep.warnings if w.startswith("6 of 8 footprints have no courtyard (C1, C2, C3, C4, C8, C9)")]
+    assert not [w for w in verify(Board("f89", "0", drawn, box(0, 0, 30, 20))).warnings if "courtyard" in w]
+
+
+@pytest.mark.parametrize("conservative", [False, True])
+def test_f89_a_new_site_leaves_the_room_of_kicads_footprints(conservative):
+    """Where they are, chips may be at 0.2 mm; `place` does not put them so: 0.25 mm, what a 0402 has around it in KiCad
+    and the least of the other one. In conservative, two that are at 0.225 stay, and a third one a rule brings does not."""
+    from kicad_placement.place import place
+    u1 = Footprint("U1", "", "", 10, 10, 0, "F", [replace(_pad(str(k + 1), 12, 9.6 + k * 0.4, "VCC", w=0.6, h=0.25),
+                                                          pin_type="power_in") for k in range(3)]
+                   + [_pad(str(k + 4), 8, 9 + k * 0.5, "GND", w=0.6, h=0.25) for k in range(3)], box(7.4, 7.5, 12.6, 12.5))
+    caps = [_f89_bare("C1", 13.7, 9.2, _0402), _f89_bare("C2", 13.7, 9.2 + 0.62 + 0.225, _0402),
+            _f89_bare("C3", 25, 17, _0402)]
+    board = Board("f89", "0", [u1, *caps], box(0, 0, 30, 20))
+    rules = {"constraints": [{"type": "near", "a": "C3", "b": "U1", "max": 2.0}]}
+    done, placed, no_room = place(board, rules, conservative=conservative)
+    hs = done.by_ref()
+    assert not no_room and overlaps(done) == [] and math.dist((hs["C3"].x, hs["C3"].y), (12, 10)) < 6
+    if conservative:
+        assert [(hs[r].x, hs[r].y) for r in ("C1", "C2")] == [(c.x, c.y) for c in caps[:2]]
+    gaps = [min(p.polygon().distance(q.polygon()) for p in hs[a].pads for q in hs[b].pads)
+            for a, b in (("C1", "C2"), ("C1", "C3"), ("C2", "C3"))]
+    assert min(gaps[conservative:]) >= 0.25 - 1e-6
+    for r in ("C1", "C2", "C3"):                               # what comes out is measured as if read from the file
+        assert hs[r].courtyard.area == pytest.approx(caps[0].courtyard.area)
+
+
+def test_f89_a_part_outside_the_board_is_said_so():
+    """In conservative, 94 parts not placed yet said "a pad closer than 0.5 mm to the edge"."""
+    from kicad_placement.place import place
+    u1 = Footprint("U1", "", "", 10, 10, 0, "F", [replace(_pad("1", 12, 10, "VCC", w=0.6, h=0.25), pin_type="power_in"),
+                                                 _pad("2", 8, 10, "GND"), _pad("3", 8, 12, "GND")], box(7.4, 7.5, 12.6, 12.5))
+    _, placed, _ = place(Board("f89", "0", [u1, _f89_bare("C1", 60, 10, _0402)], box(0, 0, 30, 20)), {}, conservative=True)
+    assert "outside the board" in placed[0].reason and "closer than" not in placed[0].reason

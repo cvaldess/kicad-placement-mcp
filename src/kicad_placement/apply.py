@@ -54,6 +54,10 @@ Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: savi
    kipy's main branch already does); then only what rounding twice cannot avoid is left (1 nm on the silkscreen of the
    C_0603, as in KiCad itself). And in the read-back check, each footprint at a multiple of 90° seen from the part
    itself (graphics and pads) has to stay identical, nm by nm: if not, `changed_footprints` and `ok: false`.
+6. Polygons closed twice (F90): a footprint converted from another program may repeat the first point of a polygon at its
+   end. KiCad 10 drops it when the footprint is updated (11, already when it opens the board): the shape is the same, and
+   it does not count as a change. But the library still has it, so the DRC may tell the footprint from it: it goes in
+   `library_mismatch_risk`.
 
 kipy is only imported in here: the rest of the package does not depend on KiCad.
 """
@@ -93,7 +97,7 @@ class Report:
     moved_back: list[str] = field(default_factory=list)         # moved by hand, back to where the file has them (F63)
     lost_models: list[str] = field(default_factory=list)        # without their 3D models after the commit (F17)
     changed_footprints: list[str] = field(default_factory=list)  # the footprint, seen from the part, is not the same (F27)
-    library_mismatch_risk: list[str] = field(default_factory=list)  # turned to or from a non-90° angle: point 2
+    library_mismatch_risk: list[str] = field(default_factory=list)  # turned to or from a non-90° angle: point 2; or 6
     warnings: list[str] = field(default_factory=list)
     commit: str = ""
     max_deviation_um: float = 0.0                               # read-back check, pad by pad
@@ -237,9 +241,7 @@ def _shape(fp) -> Counter | None:
             (x0, y0), (x1, y1) = local(s.top_left), local(s.bottom_right)
             pts = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
         elif isinstance(s, BoardPolygon):
-            pts = tuple(sorted(q for p in s.polygons for n in p.outline.nodes
-                               for q in ([local(n.point)] if n.has_point else
-                                         [local(n.arc.start), local(n.arc.mid), local(n.arc.end)])))
+            pts = tuple(sorted(local(v) for p in s.polygons for v in _outline(p)[0]))
         elif isinstance(s, BoardBezier):
             pts = tuple(local(v) for v in (s.start, s.control1, s.control2, s.end))
         else:
@@ -248,6 +250,21 @@ def _shape(fp) -> Counter | None:
     for p in fp.definition.pads:
         shape[("pad", p.number, local(p.position))] += 1
     return shape
+
+
+def _outline(polygon) -> tuple[list, bool]:
+    """The points of a polygon's outline without the repeated ones, one after another or the last and the first (F90),
+    and whether there was any."""
+    points = [v for n in polygon.outline.nodes for v in ([n.point] if n.has_point else [n.arc.start, n.arc.mid, n.arc.end])]
+    kept = [v for k, v in enumerate(points) if (v.x, v.y) != (points[k - 1].x, points[k - 1].y)]
+    return kept or points[:1], len(kept) < len(points)
+
+
+def _closed_twice(fp) -> int:
+    """F90: how many polygons of the footprint repeat a point, as the ones closed twice do."""
+    from kipy.board_types import BoardPolygon, to_concrete_board_shape
+    return sum(any(_outline(p)[1] for p in s.polygons) for s in map(to_concrete_board_shape, fp.definition.shapes)
+               if isinstance(s, BoardPolygon))
 
 
 def _shape_changes(before: Counter, after: Counter) -> str:
@@ -331,7 +348,7 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
         return rep
 
     # 2) move and rotate, in one commit
-    changed, expected, graphics, models, shapes = [], {}, {}, {}, {}
+    changed, expected, graphics, models, shapes, twice = [], {}, {}, {}, {}, {}
     for m in moves:
         f, h = kicad.get(m.ref), model.get(m.ref)
         if m.ref in rep.duplicated:
@@ -350,6 +367,7 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
         graphics[m.ref] = _graphics(f)
         models[m.ref] = len(f.definition.models)
         shapes[m.ref] = _shape(f)
+        twice[m.ref] = _closed_twice(f)
         by_hand = m.ref not in replaced and _mismatch(f, h) is not None
         was_x, was_y = _mm(f.position)
         f.position = Vector2.from_xy(round(x * 1e6), round(y * 1e6))     # position first: the rotation is about it
@@ -392,6 +410,8 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
             rep.lost_models.append(f"{ref}: {models[ref]} → {n}")
         if shapes[ref] is not None and (fo := _shape(f)) is not None and fo != shapes[ref]:
             rep.changed_footprints.append(f"{ref}: {_shape_changes(shapes[ref], fo)}")
+        if (n := twice[ref] - _closed_twice(f)) > 0:                                        # F90
+            rep.library_mismatch_risk.append(f"{ref}: KiCad drops the repeated point of {n} polygon{'s' if n > 1 else ''}")
         pads = [(p.number, *_mm(p.position)) for p in f.definition.pads]
         for p in h.pads:
             d = min((math.dist((p.x, p.y), (x, y)) for n, x, y in pads if n == p.number), default=math.inf)

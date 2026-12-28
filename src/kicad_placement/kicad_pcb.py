@@ -11,7 +11,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize, unary_union
 
 from . import sexpr as sx
-from .model import TRACK, VIA, Keepout, Footprint, Pad, Board, Track, Via, Zone, to_absolute
+from .model import TRACK, VIA, Keepout, Footprint, Pad, Board, Track, Via, Zone, assumed_courtyard, to_absolute
 
 CRTYD = {"F.CrtYd", "B.CrtYd"}
 N_ARC = 64
@@ -192,9 +192,7 @@ def _footprint(n: sx.Node) -> Footprint:
     if _scale(n) != (1.0, 1.0) and (pads or court is not None):
         raise ValueError(f"{props.get('Reference', '?')}: footprint with scale {_scale(n)} (KiCad 11): cannot be measured")
     missing = court is None
-    if missing and pads:
-        court = unary_union([p.polygon() for p in pads]).envelope.buffer(0.25, join_style="mitre")
-    return Footprint(
+    h = Footprint(
         ref=props.get("Reference", ""), value=props.get("Value", ""), library=n[1] if len(n) > 1 and isinstance(n[1], str) else "",
         x=x, y=y, angle=ang, side="B" if layer.startswith("B.") else "F", pads=pads, courtyard=court,
         attributes=frozenset(a for a in (attr[1:] if attr else []) if isinstance(a, str)), locked=is_locked, no_courtyard=missing,
@@ -203,6 +201,9 @@ def _footprint(n: sx.Node) -> Footprint:
         sheet_file=sx.value(n, "sheetfile", "") or props.get("Sheetfile", ""),
         path=str(sx.value(n, "path", "") or ""),
     )
+    if missing and pads:
+        h.courtyard = assumed_courtyard(h)              # F89
+    return h
 
 
 def _is_net_tie(n: sx.Node) -> bool:

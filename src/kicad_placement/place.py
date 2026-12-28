@@ -38,7 +38,7 @@ from shapely.geometry import LineString
 from shapely.strtree import STRtree
 
 from .barriers import Barrier, barriers_of, free_centers, intrusion
-from .model import AREA_MIN_MM2, Footprint, Pad, Board, frame, is_ground
+from .model import AREA_MIN_MM2, Footprint, Pad, Board, assumed_courtyard, frame, is_ground
 from .copper import AREA_MIN, BoardCopper
 from .orient import WEIGHT, _evaluate, _targets, _tip, _window, orient, rotations
 from .local_routing import Raster, Tiles
@@ -143,7 +143,8 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
         hs = board.by_ref()
         pairs = [x for x in pairs if beside_each_other(hs[x.a], hs[x.b], x)]
     if not pairs:
-        return _place(board, rules, movable, assignment=assignment, report=report, **options)
+        result, listing, no_room = _place(board, rules, movable, assignment=assignment, report=report, **options)
+        return _as_measured(result, board), listing, no_room
     best = _place_paired(board, rules, movable, pairs, options)
     if best[-1]:                           # some left without a site, or breaking a rule: those, one at a time
         less = _place_paired(board, rules, movable, [x for x in pairs if x not in best[-1]], options)
@@ -154,7 +155,14 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
         assignment.update(asg)
     if report is not None:
         report.update(rep)
-    return result, listing, no_room
+    return _as_measured(result, board), listing, no_room
+
+
+def _as_measured(result: Board, board: Board) -> Board:
+    """F89: a part without a courtyard, placed with more room around it (`Footprint.with_room`), as `measure` sees it."""
+    hs = board.by_ref()
+    return replace(result, footprints=[replace(h, courtyard=assumed_courtyard(h)) if h.no_courtyard and h.pads
+                                       and h is not hs.get(h.ref) else h for h in result.footprints])
 
 
 def _broken(board: Board, rules: dict) -> tuple[int, float]:
@@ -1226,6 +1234,7 @@ def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: li
     antenna, in no order."""
     todo = set(pending)
     nets = board.nets()
+    pend = {r: h.with_room() for r, h in pend.items()}          # F89
     out: dict[str, tuple[Footprint, str]] = {}
 
     def ruled(ref: str) -> bool:
@@ -1981,7 +1990,9 @@ def _crossings_at(fan: list[tuple], c: Footprint, pin: tuple | None, keys=()) ->
 
 
 def _place_one(board: Board, nets: dict, h: Footprint, *args, **kw) -> tuple[Footprint, str, str, tuple | None, float] | None:
-    """The best site for `h` (`_best_site`); for a pair as one part (F64), in the better of its two orders."""
+    """The best site for `h` (`_best_site`); for a pair as one part (F64), in the better of its two orders. A part without
+    a courtyard looks for it with more room around it than it is measured with (F89)."""
+    h = h.with_room()
     found = [r for f in ((h, flipped(h)) if h.twins else (h,)) if (r := _best_site(board, nets, f, *args, **kw)) is not None]
     return min(found, key=lambda r: round(r[4], 6), default=None)
 
@@ -2972,6 +2983,8 @@ def _edge_failure(board: Board, c: Footprint, interior) -> str | None:
     """F9, the same criterion as `measure`: copper ≥ EDGE_MM from the edge and the courtyard inside the board."""
     from shapely.ops import unary_union
     copper = [p.polygon() for p in c.pads if p.copper]
+    if board.outline is not None and copper and not board.outline.intersects(c.body(0)):
+        return "outside the board"                       # (it said "a pad closer than 0.5 mm to the edge")
     if interior is not None and copper and not interior.contains(unary_union(copper)):
         return f"a pad closer than {EDGE_MM:g} mm to the edge"
     if board.outline is not None and c.courtyard is not None and not board.outline.buffer(1e-3).contains(c.courtyard):

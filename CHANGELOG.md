@@ -9,6 +9,10 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ## [Unreleased]
 
+### Added
+
+- `measure` warns when footprints have no courtyard, and says how many (F89).
+
 ### Changed
 
 - **The output capacitors of a converter go next to its inductor.** The output is now known by the inductor, not by
@@ -24,6 +28,13 @@ All versions so far are alphas. The same board may be placed differently by a ne
 ### Fixed
 
 - A ferrite bead with a reference such as `L1` is no longer taken for the inductor of a converter (F86).
+- **Parts without a courtyard no longer overlap neighbours they do not touch.** The tool assumes an outline for them, and
+  it was too big. On a private board where 160 of 245 footprints have no courtyard, `measure` reported 73 overlaps of
+  this kind. Now it reports 7, says that their outline is assumed, and lists them after the others. `place` with
+  `conservative` moves 16 parts on that board instead of 50 (F89).
+- `place` with `conservative` says that a part is outside the board, instead of too close to its edge (F89).
+- `apply` no longer says `ok: false` when KiCad drops a repeated point from a polygon of a footprint. The shape is the
+  same. The part is listed in `library_mismatch_risk`, because the DRC may say that it differs from the library (F90).
 
 ## [0.1.0a27] - 2026-12-24
 

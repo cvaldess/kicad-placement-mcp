@@ -90,7 +90,7 @@ class Footprint:
     courtyard: BaseGeometry | None
     attributes: frozenset[str] = frozenset()
     locked: bool = False
-    no_courtyard: bool = False   # the courtyard was replaced by the box around the pads
+    no_courtyard: bool = False   # it has none: `courtyard` is the one assumed from its pads (F89, `assumed_courtyard`)
     net_tie: bool = False        # F76: a net tie with no courtyard, as KiCad's: bare copper, with no part soldered on it
     sheet: str = ""              # schematic sheetname ("/power_1/"; on repeated sheets, one per instance)
     sheet_file: str = ""         # sheetfile: the .kicad_sch holding its symbol (schematic.py)
@@ -158,6 +158,14 @@ class Footprint:
         cy = shapely.transform(self.courtyard, ts) if self.courtyard is not None else None
         return replace(self, x=x, y=y, angle=angle % 360, pads=pads, courtyard=cy)
 
+    def with_room(self) -> "Footprint":
+        """F89: the footprint as a new site is looked for it: without a courtyard, a chip leaves around it what KiCad's
+        footprints do, not the least it is measured with. A pair as one part (F64) already has that of its two."""
+        if not self.no_courtyard or self.net_tie or self.twins or not self.pads:
+            return self
+        from dataclasses import replace
+        return replace(self, courtyard=assumed_courtyard(self, room=True))
+
     def body(self, margin: float = 0.1) -> BaseGeometry:
         """Courtyard ∪ pads (+margin)."""
         if margin not in self._boxes:
@@ -184,6 +192,37 @@ class Footprint:
                 out.append(("B" if self.side == "F" else "F", unary_union(thru)))
             self._boxes[key] = out
         return self._boxes[key]
+
+
+ASSUMED_MARGIN = 0.25      # mm around the pads of a part without a courtyard, as in KiCad's footprints from the 0603 up
+CHIP_MARGIN = 0.1          # mm around those of a chip, the least: reference layouts leave 0.2 to 0.3 between chips
+SMALL_CHIP_MARGIN = 0.15   # mm: what KiCad's 0201 and 0402 have, for a new site
+CHIP_PITCH = 2.0           # mm between the pads of a chip, at most (0805: 1.9)
+SMALL_CHIP_PITCH = 1.2     # mm: the same up to a 0402 (KiCad's: 0.96 to 1.02)
+CHIP_PAD = 1.0             # mm: the short side of its pads, at most
+
+
+def assumed_courtyard(h: Footprint, room: bool = False) -> BaseGeometry:
+    """F89: the outline of a part that has no courtyard, from its pads: their box, as the part is turned, and a margin.
+    It was 0.25 mm for all, in the axes of the board: on a private board with the footprints of a reference design, 160
+    of 245 without a courtyard, `measure` told 73 overlaps that were not there, and `place` took apart what was right.
+    With pads on its four sides (a QFP, a QFN), without the corners, where there is nothing: the hull of the pads. Not
+    with fewer: the hull of a SOT-23 leaves out two corners of its body. `room`: for a new site (`with_room`)."""
+    from dataclasses import replace
+    from shapely.geometry import MultiPolygon
+    flat = replace(h, courtyard=None).move_to(0.0, 0.0, 0.0)
+    bounds = [p.polygon().bounds for p in flat.pads]
+    x0, y0, x1, y1 = (f(b[k] for b in bounds) for k, f in enumerate((min, min, max, max)))
+    margin = ASSUMED_MARGIN
+    if len(h.pads) == 2 and not h.net_tie and max(min(p.width, p.height) for p in h.pads) <= CHIP_PAD:
+        pitch = math.dist(*((p.x, p.y) for p in h.pads))
+        if pitch <= CHIP_PITCH:
+            margin = CHIP_MARGIN if not room else SMALL_CHIP_MARGIN if pitch <= SMALL_CHIP_PITCH else ASSUMED_MARGIN
+    if len(h.pads) >= 8 and all(sum(abs(b[k] - e) < 0.05 for b in bounds) >= 2 for k, e in enumerate((x0, y0, x1, y1))):
+        shape = MultiPolygon([box(*b) for b in bounds]).convex_hull.buffer(margin, join_style="mitre")
+    else:
+        shape = box(x0 - margin, y0 - margin, x1 + margin, y1 + margin)
+    return replace(flat, courtyard=shape).move_to(h.x, h.y, h.angle).courtyard
 
 
 @dataclass

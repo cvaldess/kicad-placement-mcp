@@ -45,7 +45,7 @@ def test_cli_says_what_it_applied(tmp_path, capsys):
         "C8       (   1.000,    2.500)   270°",
         "R5         180°",
         "locked in KiCad, not touched: C7",
-        "turned to or from a non-90° angle, check the DRC (Update Footprints from Library if it differs): "
+        "may differ from the library, check the DRC (if so, Update Footprints from Library): "
         "C8: 225° → 270°",
         "applied 2, unchanged 44; commit \"placement: 2 parts\", not saved; max deviation 0.001 µm; ok"]
     _applied(Report(refused=["mismatched"],
@@ -169,6 +169,72 @@ def test_an_empty_polygon_is_a_lost_graphic():
         s.layer = BoardLayer.BL_F_CrtYd
         fp.definition.add_item(s)
     assert _graphics(fp) == {BoardLayer.BL_F_CrtYd: 1}
+
+
+def _polygon_part(ref: str, *polygons) -> "FootprintInstance":
+    """A footprint at (100, 80) with `polygons` on its silkscreen, each a list of points in mm."""
+    from kipy.board_types import BoardLayer, BoardPolygon, FootprintInstance
+    from kipy.geometry import PolygonWithHoles, PolyLineNode, Vector2
+    fp = FootprintInstance()
+    fp.reference_field.text.value = ref
+    fp.position = Vector2.from_xy(100_000_000, 80_000_000)
+    for points in polygons:
+        outline = PolygonWithHoles()
+        for x, y in points:
+            outline.outline.append(PolyLineNode.from_point(Vector2.from_xy(round((100 + x) * 1e6), round((80 + y) * 1e6))))
+        s = BoardPolygon()
+        s.layer = BoardLayer.BL_F_SilkS
+        s._proto.shape.polygon.polygons.append(outline.proto)
+        fp.definition.add_item(s)
+    return fp
+
+
+_TRIANGLE = [(0, 0), (1, 0), (0, 1)]
+
+
+@pytest.mark.parametrize("points, same", [
+    (_TRIANGLE + _TRIANGLE[:1], True),                                 # closed twice
+    ([(0, 0), (1, 0), (1, 0), (0, 1)], True),
+    ([(0, 0), (1, 0), (0, 1.000001)], False),                          # 1 nm off
+    ([(0, 0), (1, 0), (1, 1), (0, 1)], False),
+])
+def test_f90_a_repeated_point_is_the_same_polygon(points, same):
+    pytest.importorskip("kipy")
+    from kicad_placement.apply import _closed_twice, _shape
+    fp, plain = _polygon_part("C97", points), _polygon_part("C97", _TRIANGLE)
+    assert (_shape(fp) == _shape(plain)) is same
+    assert (_closed_twice(fp), _closed_twice(plain)) == (int(same), 0)
+
+
+def test_f90_apply_says_ok_when_kicad_drops_the_repeated_point():
+    """A private board (25-12-2026), KiCad 10.0.9: C97, converted from another program, has three polygons closed twice.
+    KiCad drops the point on updating the footprint, and `apply` said `ok: false` with the board as it had to be."""
+    pytest.importorskip("kipy")
+    from kicad_placement.apply import Move, apply
+    from kicad_placement.model import Board, Footprint
+    closed = _TRIANGLE + _TRIANGLE[:1]
+
+    class KiCad:
+        name = "x.kicad_pcb"
+        footprints = [_polygon_part("C97", closed, closed, _TRIANGLE)]
+
+        def get_footprints(self):
+            return self.footprints
+
+        def begin_commit(self):
+            return None
+
+        def push_commit(self, *_):
+            pass
+
+        def update_items(self, items):
+            self.footprints = [_polygon_part("C97", _TRIANGLE, _TRIANGLE, _TRIANGLE)]
+            self.footprints[0].position = items[0].position
+
+    board = Board("x.kicad_pcb", "", [Footprint("C97", "", "", 100.0, 80.0, 0.0, "F", [], None)], None)
+    rep = apply(board, [Move("C97", 0.0, 102.0, 81.0)], KiCad())
+    assert rep.ok and rep.applied == ["C97"] and not rep.changed_footprints
+    assert rep.library_mismatch_risk == ["C97: KiCad drops the repeated point of 2 polygons"]
 
 
 def _local_graphics(path: Path, refs: list[str]) -> dict[str, Counter]:

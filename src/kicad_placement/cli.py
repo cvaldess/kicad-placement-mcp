@@ -100,8 +100,8 @@ APPLY_LISTS = {"mismatched": "does not match the file", "routed": "tracks connec
                "not_found": "not on the board", "duplicated": "repeated reference, not touched",
                "failures": "read-back check", "lost_models": "3D models lost",
                "changed_footprints": "footprint changed",
-               "library_mismatch_risk": "turned to or from a non-90° angle, check the DRC (Update Footprints from "
-                                        "Library if it differs)"}
+               "library_mismatch_risk": "may differ from the library, check the DRC (if so, Update Footprints from "
+                                        "Library)"}
 
 
 def _applied(rep, proposal) -> None:

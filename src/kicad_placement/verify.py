@@ -13,7 +13,7 @@ from shapely.geometry import box
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
-from .model import Footprint, Pad, Board, is_power, is_ground
+from .model import ASSUMED_MARGIN, CHIP_MARGIN, Footprint, Pad, Board, is_power, is_ground
 
 EDGE_MM = 0.5
 PASSIVE_PREFIXES = ("R", "C", "L", "D", "LED", "F", "FB")    # what the placer may move
@@ -114,7 +114,8 @@ def verify(board: Board, rules: dict | None = None) -> Report:
     from .kicad_pcb import OUTLINE_WARNINGS, outline_warning    # the reader's speak of the board as read: measure the current one
     rep.warnings = empty_warning(board) or \
         [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \
-        + dru_warnings(board, rules) + routed_warning(board) + decoupling_warnings(board, rules) + not_applied
+        + dru_warnings(board, rules) + routed_warning(board) + courtyard_warning(board) \
+        + decoupling_warnings(board, rules) + not_applied
     return rep
 
 
@@ -134,6 +135,17 @@ def empty_warning(board: Board) -> list[str]:
         return []
     return ["the board has no parts: there is nothing to measure or place yet. In KiCad's PCB editor, run Tools > Update "
             "PCB from Schematic (F8) and save the board"]
+
+
+def courtyard_warning(board: Board) -> list[str]:
+    """F89: how many parts have no courtyard: how big they are is a guess."""
+    of = [h for h in board.footprints if h.pads]
+    if not (none := by_ref(h.ref for h in of if h.no_courtyard and not h.net_tie)):
+        return []
+    names = list(dict.fromkeys(none))      # several may share a reference: the stitching vias of a panel
+    return [f"{len(none)} of {len(of)} footprints have no courtyard ({', '.join(names[:8])}{'…' if len(names) > 8 else ''}): "
+            f"their outline is assumed from their pads, {CHIP_MARGIN:g} mm around a chip and {ASSUMED_MARGIN:g} mm around "
+            "the rest, so an overlap with one of them may not be real. Draw the courtyard in the footprint to be sure"]
 
 
 def routed_warning(board: Board) -> list[str]:
@@ -224,7 +236,8 @@ def overlaps(board: Board, min_mm2: float = 0.001, exempt: set[str] = frozenset(
              pairs: set[frozenset] = frozenset()) -> list[dict]:
     """Pairs that overlap on some side: on their own, courtyard ∪ pads(+0.1); on the other, a THT part only with its pads
     (`Footprint.occupancy`, like KiCad's DRC). `exempt`: parts that sit above the rest (modules); `pairs`: accepted
-    crossings (staggered pin headers)."""
+    crossings (staggered pin headers). `assumed` (F89): which of the two have no courtyard, so the outline that overlaps
+    is one assumed from their pads. Those between two drawn ones go first."""
     hs = [h for h in board.footprints if _counts(h) and h.ref not in exempt]
     if not hs:                                      # F73: shapely takes no empty list
         return []
@@ -238,8 +251,9 @@ def overlaps(board: Board, min_mm2: float = 0.001, exempt: set[str] = frozenset(
             continue
         a = max(overlap_area(hs[i], occ[i][c], hs[j], occ[j][c]) for c in common)
         if a > min_mm2:
-            out.append({"a": hs[i].ref, "b": hs[j].ref, "mm2": round(a, 3)})
-    return sorted(out, key=lambda s: -s["mm2"])
+            out.append({"a": hs[i].ref, "b": hs[j].ref, "mm2": round(a, 3),
+                        "assumed": [h.ref for h in (hs[i], hs[j]) if h.no_courtyard and not h.net_tie]})
+    return sorted(out, key=lambda s: (bool(s["assumed"]), -s["mm2"]))
 
 
 # ------------------------------------------------------------------ edge

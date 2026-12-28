@@ -210,6 +210,7 @@ def _next_to(board: Board, h: Footprint, m: Footprint, pair: Pair, side: int, mo
 
 def sites(board: Board, h: Footprint, m: Footprint, pair: Pair) -> list[tuple[float, Footprint]]:
     """Where `m` would be beside `h`, that does not move: [(mm farther than as close as it can be, `m` there)]."""
+    m = m.with_room()                                       # F89
     return [(k * ROUND, _next_to(board, h, m, pair, side, k * ROUND)) for k in range(round(GAP / ROUND) + 1)
             for side in (1, -1)]
 
@@ -246,8 +247,8 @@ def join(board: Board, h: Footprint, m: Footprint, pair: Pair, keep: bool = Fals
     x, y = round((x + z) / 2, NM), round((y + w) / 2, NM)
     if keep:
         return _weld(h, m, x, y, h.angle)
-    f = h.move_to(0.0, 0.0, 0.0)
-    g = _next_to(board, f, m, pair, 1)
+    f = h.with_room().move_to(0.0, 0.0, 0.0)             # F89
+    g = _next_to(board, f, m.with_room(), pair, 1)
     (a, b), (c, d) = _middle(f), _middle(g)
     return _weld(f, g, round((a + c) / 2, NM), round((b + d) / 2, NM), 0.0, twins=(h, m)).move_to(x, y, h.angle)
 
