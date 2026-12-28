@@ -1871,8 +1871,22 @@ def _entries(net: str, nets) -> list[tuple[Footprint, Pad]]:
 
 
 def _comes_in(h: Footprint) -> bool:
-    return h.ref[:2] not in ("TP", "JP") and (is_connector(h) or bool(re.match(r"(USB|CON|P)\d", h.ref))
-                                  or "connector" in h.library.lower())
+    """A connector by which a line comes in to the board: not a test point nor a solder jumper."""
+    return h.ref[:2] not in ("TP", "JP") and is_connector(h)
+
+
+# F100: the names of connector footprints, those of KiCad's libraries (98 % of the 8016, and one of the other 7458) and
+# those of EasyEDA. Not "USB" alone: a USBLC6 is a protection.
+_CONNECTOR_FOOTPRINT = re.compile(
+    r"^(CONN|HDR|FPC|FFC|IDC|JST|TERM(INAL)?_?BLOCK|(PIN_?)?(HEADER|SOCKET)|DC-?IN|(MICRO-?|MINI-?)?USB\d?[-_]|HDMI|DISPLAYPORT|"
+    r"DVI|S?ATA_|RJ-?(9|1\d|25|45)|(BARREL_?)?JACK|D-?SUB|BNC|DIN\d{5}|JAE_|MOLEX(?!.*GHZ)|SAMTEC|HIROSE|HARWIN|WAGO|PHOENIX|"
+    r"ALTECH_AK|AMPHENOL|LEMO|BANANA|STOCKO|(MICRO-?)?SD[-_](CARD|HC|SMD)|CF-CARD|TF-SMD|SOLDERWIRE|XT\d0|"
+    r"WUERTH.*(WR-|REDCUBE|_6913))|[-_]TYPE-?C(?![A-Z])|_\dx\d\d+(-\d?(MP|SH))?_P\d", re.I)
+
+
+@lru_cache(maxsize=None)
+def _named_connector(footprint: str) -> bool:
+    return _CONNECTOR_FOOTPRINT.search(footprint) is not None
 
 
 _CABLE = re.compile(r"USB|TYPE-?C(?![A-Z])|HDMI|DisplayPort|RJ-?(9|1\d|45)|(^|[^A-Z])(SMA[-_]|BNC|PJ-?\d|DC-?(IN|0\d\d))|JACK|"
@@ -2132,8 +2146,12 @@ def home_pin(h: Footprint, p: Pad, nets) -> tuple[Footprint, Pad, str] | None:
 
 
 def is_connector(h: Footprint) -> bool:
-    """By its reference; an antenna's one also by the name of its footprint (F96: UFL1, or RF1 with an SMA's)."""
-    return h.ref[:1] == "J" or h.ref[:2] in ("CN", "TP") or is_antenna_connector(h)
+    """By its reference, by its library or by the name of its footprint, whatever its reference (F96: UFL1, or RF1 with an
+    SMA's; F100: a jack that is DC1, a card socket that is TF1). A USB1 was taken for an IC, with its supply pins to
+    decouple. An IC is not one for being in the library of a project called "usb-connector-board"."""
+    return (h.ref[:1] == "J" or h.ref[:2] in ("CN", "TP") or re.match(r"(USB|CON|P)\d", h.ref) is not None
+            or is_antenna_connector(h) or not re.match(r"[RCLDQU]\d", h.ref) and "connector" in h.library.lower()
+            or not re.match(r"[RCLDQ]\d", h.ref) and _named_connector(h.library.rsplit(":", 1)[-1]))
 
 
 def is_antenna_connector(h: Footprint) -> bool:

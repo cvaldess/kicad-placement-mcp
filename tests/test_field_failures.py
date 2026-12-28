@@ -3852,6 +3852,45 @@ def test_f98_an_ic_before_the_protection_is_told():
 
 # ------------------------------------------------------------------ F80
 
+
+@pytest.mark.parametrize("ref, library, it_is", [
+    ("DC1", "easyeda2kicad:DC-IN-SMD_DC-045A-13A", True), ("U6", "x:DC-IN-TH_XKB_DC-005-2.5A-2.5-SMT", True),
+    ("RJ2", "x:RJ45-TH_HR873168AE", True), ("TF1", "x:TF-SMD_TF-012", True), ("CE1", "x:CONN-SMD_HC-1.25-8PWT", True),
+    ("TB201", "TerminalBlock:Altech_AK300_1x02_P5.00mm_45-Degree", True), ("W4", "x:PinHeader_1x02_P2.54mm_Vertical", True),
+    ("USB1", "x:TYPEC-305", True), ("P3", "x:subclick", True), ("CON2", "", True), ("X1", "Connector_Card:odd", True),
+    ("U1", "Package_TO_SOT_SMD:SOT-23-6", False), ("U2", "Package_SON:VSONP-8-1EP_5x6_P1.27mm", False), ("U3", "x:USBLC6-2SC6", False),
+    ("U4", "usb-connector-board:SOT-223", False), ("C1", "usb-connector-board:C_0603", False), ("D1", "x:USB-C_TVS", False),
+    ("Q1", "x:SOT-23", False), ("U5", "x:MOLEX_2.4GHZ_ANTENNA", False), ("SW1", "x:SW_SPST", False)])
+def test_f100_a_connector_whatever_its_reference(ref, library, it_is):
+    from kicad_placement.verify import _comes_in, is_connector
+    h = _f98_connector(ref, library, 5)
+    assert (is_connector(h), _comes_in(h)) == (it_is, it_is)
+
+
+def test_f100_a_test_point_and_a_solder_jumper_bring_no_line_in():
+    from kicad_placement.verify import _comes_in
+    assert not any(_comes_in(_f98_connector(ref, "Connector_Pin:Pin_D1.0mm", 5)) for ref in ("TP1", "JP1"))
+
+
+def test_f100_the_protection_of_a_jack_called_dc1():
+    """A demo board: the TVS of its power jack was not measured, nor taken to it. Its line goes on to a header, that is for a
+    panel; the jack is the one with a cable."""
+    jack, panel = _f98_connector("DC1", "x:DC-IN-SMD_DC-045A-13A", 10), _f98_connector("Solarpower1", "x:HDR-TH_2P-P2.54-V-F", 15)
+    b = _f79_board(_esd(), panel, jack, line="ELSE")
+    x, = verify(b).protections
+    assert x["at"] == "DC1:1" and _f75_homes(b)["D1"] == ["1 DC1:1 protects"]
+
+
+def test_f100_a_connector_asks_for_no_decoupling():
+    """A private board and a demo: nine supply pins of a USB1 and a USB701 were told as an IC's with no capacitor close."""
+    def usb(ref, library):
+        pads = [replace(_pad(str(i), 10 + i, 10, net), pin_type="power_in") for i, net in enumerate(("+5V", "GND", "+5V"), 1)]
+        return Board("f100", "0", [Footprint(ref, "", library, 10, 10, 0, "F", pads, box(9, 8, 15, 12)),
+                                   _r("C1", "+5V", "GND", 35, 35, "10u")], box(0, 0, 40, 40))
+    pins = lambda *a: len(verify(usb(*a)).no_decoupling)
+    assert pins("U1", "x:SOT-23") == 2 and pins("USB1", "x:SOT-23") == pins("U1", "x:USB-C-SMD_KH-TYPE-C-16P") == 0
+
+
 @pytest.mark.parametrize("value, is_", [
     ("R0402_10K_1%_0.0625W_100PPM", 10e3), ("R0402_4R7_1%_0.0625W_200PPM", 4.7), ("R1206_91R_1%_0.25W_100PPM", 91),
     ("R0402_2K87_1%", 2870), ("R_0R_0402", 0), ("R_49R9_0402", 49.9), ("R_100k_0402", 100e3), ("R_0R001_0805", 0.001),

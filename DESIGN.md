@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F96 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F100 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
@@ -510,6 +510,23 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
 
    On the 64 boards, the 188 it knew are all still there, with six more: the three of an HDMI connector, two that said
    only "5V" and one of a small maker.
+   **Which parts are connectors** (F100, `verify.is_connector`). There were two answers: by the reference (J, CN) for the
+   whole tool, and by the reference (USB, CON and P too) or the library for the protections. So a power jack called DC1
+   had its TVS neither measured nor taken to it, and a USB1 was an IC for the rest, with its supply pins to decouple and
+   its tracks to fan out. Now there is one, that also reads the name of the footprint, those of KiCad's libraries and of
+   EasyEDA: it has 7,880 of the 8,016 footprints of KiCad's connector libraries, and one of the other 7,458 (a test
+   socket).
+   - R, C, L, D and Q are never one by name, nor U by its library: in a project called "usb-connector-board" all of its
+     parts would be.
+   - `USB` alone does not count: a USBLC6 is a protection.
+
+   Six of the 64 boards change. On two, nine pins of a USB1 and a USB701 are no longer told as without a capacitor; on
+   three, the crossings at an FPC and at a card socket do not count, as they did not at any J; and on a demo board the
+   TVS of DC1 is measured, 9.6 mm from it. Placed again, it ends at 5.2 (8.2 before, from scratch), and the five
+   capacitors that went to the supply of a socket called IO1 no longer do: the designer has them more than 32 mm away.
+   On the demo with USB701, the second output capacitor of its power switch goes from 4.7 to 1.1 mm of the pin, where the
+   designer has it; but from scratch its input one, 0.6 mm from its pin before, is left without room there and goes to
+   6.6.
    **The resistor that sets a pin** (F80, `verify._setter`). A current limit, a bias current or a frequency is set by one
    resistor from a pin to ground, and the datasheets ask for it at the pin. Its ground pad finds ground anywhere, so it
    went where there was room: 10 mm from the pin on a private board (the designer: 2.5). Alone on the net of a single IC
@@ -1277,9 +1294,10 @@ times including reading the board.)
   in parallel, are placed by track length.
 - A protection (F79) is known by its name, its part number or its description only: one of a maker that is not in the
   list, with nothing else that says it (F98), is placed by track length, and a Zener used as one too. That an IC comes
-  before it is judged by the gap to where the line comes in, not by the track. The connector is known by its reference
-  (J, CN, USB, CON, P) or by the library of its footprint. A connector between two boards counts as any other, although
-  no one touches it.
+  before it is judged by the gap to where the line comes in, not by the track. A connector between two boards counts as any
+  other, although no one touches it.
+- A connector (F100) is known by its reference (J, CN, USB, CON, P), its library or the name of its footprint: one called
+  X1 whose footprint has only the maker's part number is taken for an IC.
 - The copper that joins the pads of a net tie is taken as the shape around them; one drawn wider than its pads is not
   read.
 - One side; anchors are not placed; flipping through IPC is untested.
@@ -1450,3 +1468,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F97 | the reference texts travel with their parts, and after `apply` they were over the pads and the silkscreen of the new neighbours: with the two public boards placed from scratch, KiCad's DRC gave 64 and 73 clashes of references, to mend by hand one by one | `apply` moves the ones that clash to another place next to their part, in the same commit, and `measure` counts them. On those two boards none is left, nor new ones in conservative mode; saved by KiCad and checked with its DRC (10.0.9 and the 11 nightly of 12-17), with no footprint different from its library because of it |
 | F98 | the ESD arrays of an HDMI connector (`PUSB3F96X`) and two diodes with "5V" as their value were not known as protections, on two demo boards; nor were 39 % of the ones in JLCPCB's catalogue, while RS-232 drivers and Zeners were. One behind a 0 Ω link or a ferrite had nowhere to go. An array counted by its nearest line, so a line far from it was not told | the families of the catalogues (86 % of them, 95 % by stock), the field with the part number, and a diode's description. A fitted link, shunt or ferrite counts as the fuse did, and of several connectors, the only one that takes a cable. `measure` counts the farthest line, and tells the IC that a line meets before its protection |
 | F99 | after `apply`, the DRC of KiCad 10.0.9 found a bridged jumper of a private board different from its library, and the report had nothing about it: KiCad writes its group of joined pads as "1, 2", and the library has "1,2" | the part is listed in `library_mismatch_risk`, if its group is not written as KiCad does |
+| F100 | the TVS of a power jack called DC1, on a demo board, was not measured nor taken to it; and on another and on a private one, nine supply pins of the USB connectors, USB701 and USB1, were told as an IC's without a capacitor | a connector is known by the name of its footprint too, whatever its reference, and there is a single definition for the whole tool |

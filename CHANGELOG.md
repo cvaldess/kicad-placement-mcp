@@ -45,6 +45,9 @@ All versions so far are alphas. The same board may be placed differently by a ne
 - `apply` tells when KiCad's DRC may find a footprint with joined pads (a net tie, a bridged jumper) different from its
   library. KiCad writes the group of pads as `"1, 2"` where the library may have `"1,2"`: the same pads are joined, and
   nothing else changes. The part is in `library_mismatch_risk` (F99).
+- **Connectors are recognised whatever their reference**, by the name of their footprint: a jack called `DC1`, an `RJ2`, a
+  card socket called `TF1`. Their ESD and TVS protections go to them and are measured. A connector called `USB1` is no
+  longer taken for an IC, so `measure` does not ask for capacitors at its supply pins (F100).
 
 ## [0.1.0a30] - 2026-12-28
 
