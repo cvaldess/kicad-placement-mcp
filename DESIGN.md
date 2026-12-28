@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F92 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F93 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
@@ -982,6 +982,30 @@ protections' were nowhere. The assistant had to work out the rule from the sente
 
 An isolation clearance of the `.kicad_dru` without its `barrier` is still a warning, and `place` still refuses (below).
 
+### Adding the rule of an answer
+
+`add_rules` (F93, [add_rules.py](src/kicad_placement/add_rules.py)) writes in the rules file the rules of the answers, each
+with its reason, which is required. The assistant used to edit the file by hand.
+
+- **All or none.** The file is replaced in one step, and only if it reads back as the old rules plus the new ones.
+- **What the board does not have is refused**: a part, a pad, a net, a pattern that matches nothing, a capacitor that is
+  not on the net of its pin. When a file is read, those rules are only left out with a warning (F73), because the part may
+  come later. When one is written, it is a mistake.
+- **What is there is never changed.** A contradiction is refused, and the person decides: another pin for the same
+  capacitor; a `decoupling` to one IC and a `near` to the supply pin of another; a rule for a part in `settled`, or the
+  other way round; the same `near`, `separate`, `edge` or `side` with another value; a `near` and a `separate` that cannot
+  be met at once. The last one counts how far the outline of each part is from its copper, as a `near` measures from one
+  and a `separate` from the other.
+- **What is not a contradiction**: a capacitor with its ground near one IC and its supply at another part, or a part near
+  two others. On 15 rules files of real boards, each of their 840 rules was taken out and added again. Only one was refused, in
+  two old versions of a file, and the designer had already corrected it: an output capacitor tied to the pin that senses
+  the output, not to the inductor (F49).
+- **The text is not written again.** The new rules are put in it with the layout of the ones around them: files have one
+  key per line, one rule per line or everything in one line.
+- **Reasons** go in the `_why` of the constraint. A `decoupling` only holds the pin, so its reason goes in a `_why` of the
+  file, by capacitor. Older versions read these files too, as a key that starts with `_` was always a note.
+- **Anchors and exemptions are not added**: they silence what the tool checks.
+
 ## Isolation barriers
 
 After applying a placement on BY1515, the user saw R14, C4, C3 and R13 on the isolation strip. That strip is not drawn:
@@ -1025,9 +1049,9 @@ BY1515 in one commit, undone by one Ctrl+Z).
 
 ## MCP server
 
-- Official `mcp` SDK 2.x (`MCPServer`, stdio). Tools `measure`, `orient`, `place` (they propose) and `apply` (marked
-  destructive). They return a summary, one line per problem (always naming the parts: F1), warnings, questions and paths; the
-  image is not returned.
+- Official `mcp` SDK 2.x (`MCPServer`, stdio). Tools `measure`, `orient`, `place` (they propose), `add_rules` (it only
+  adds to the rules file) and `apply` (marked destructive). The first three return a summary, one line per problem (always
+  naming the parts: F1), warnings, questions and paths; the image is not returned.
 - Outputs next to the board, in `placement/<board>.<action>.{json,png}`; rules in `placement/<board>.rules.json`.
 - The server's instructions carry the rules format ([rules.py](src/kicad_placement/rules.py), `FORMAT`): an assistant
   that only has the MCP server has no README (F29).
@@ -1276,3 +1300,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F90 | on the same board, `apply` said `ok: false` with the parts where they had to be: a capacitor's footprint, converted from another program, had polygons with their first point repeated at the end, and KiCad 10.0.9 drops it | a repeated point is no change. The part is listed in `library_mismatch_risk`, since the library still has the point |
 | F91 | the README said that an ambiguous match is told, and `measure` never did: `decoupling_ambiguous` was always 0. The doubt was only looked for in capacitors without a pin, and since the matching (F13) all have one. On 64 boards, 36 capacitors on 9 of them have a pin of another IC less than 1 mm farther than their own, or even nearer | a question (F92) has its two pins and the distance to each, and the report has them in `other` and `other_mm`. A `decoupling` rule, or a `near` to the IC, settles it. After `place`, a pin is in doubt only if it was read from where the capacitor was, not if the placer chose it. The doubt changes no placement: the pin of the matching is still taken |
 | F92 | what the board does not tell was said in sentences: the assistant had to work out the rule from them, some were only said by `place`, and the protections whose line goes to several connectors were not told. Once the assistant knew that the choice of the tool was right, there was no way to close the doubt | `questions` in `measure`, `place` and `orient`: the candidates, the pin taken, the distances and the rule to write for each answer. `settled` closes one without a rule. Placements do not change |
+| F93 | the assistant had to edit the rules file by hand to write the rule of an answer: it could take away or change what was there, and a wrong pin only came out in the next `measure`, as a warning | `add_rules`: checks the rules against the board and against the ones in the file, and adds them all or none, with the reason of each. What was in the file stays as it was |

@@ -11,7 +11,7 @@ changes on your board until you say so. Then the parts move on the board open in
 You decide where the important parts go: connectors, ICs and anything else you place by hand. The tool calls them
 *anchors* and never moves them. You can also write down what the schematic does not say, such as which capacitor
 decouples which pin, or which parts must stay together or apart. These are the *rules* of the board. The tool does
-the tedious, error-prone part, and gives the same result every time for the same board. It has four actions:
+the tedious, error-prone part, and gives the same result every time for the same board. It has five actions:
 
 - `measure` checks a placement. For example: overlapping parts, copper too close to the board edge, a decoupling
   capacitor whose own pad blocks the route to its pin, an IC power pin with no capacitor next to it, a pin left
@@ -20,6 +20,7 @@ the tedious, error-prone part, and gives the same result every time for the same
   anchors. In *conservative* mode it keeps a placement done by hand and fixes only what is wrong.
 - `orient` only rotates them, in 90° steps, so that their pads face the nets they connect to and do not block routes.
   Next to an IC turned 45°, the steps start at 45°, so that the parts line up with its sides.
+- `add_rules` writes new rules in the file where the board keeps them. It never changes or removes the ones you have.
 - `apply` moves the parts on the board open in KiCad, as one change you can undo.
 
 The assistant uses these actions through MCP (Model Context Protocol), the standard way to give an AI assistant
@@ -180,9 +181,10 @@ what is wrong in my placement without moving the rest"* (conservative mode), *"a
 | `measure` | metrics and problems of the current placement, and questions about what the board does not tell | no |
 | `place` | proposes positions for the two-pad parts that are not anchors, or only for those you list (`movable`). `conservative` keeps the ones that already comply (one may move up to 0.3 mm if a pad next to it cannot be routed) | no |
 | `orient` | proposes rotations only | no |
+| `add_rules` | adds rules to the board's [rules file](#rules), each with its reason | no |
 | `apply` | takes the last proposal to the board open in KiCad, as one change (one Ctrl+Z). It does not save | yes |
 
-Every action writes its result next to the board, in a `placement/` folder: `<board>.measure.json`,
+`measure`, `place` and `orient` write their result next to the board, in a `placement/` folder: `<board>.measure.json`,
 `<board>.place.json`, `<board>.orient.json` and a `.png` picture of each, overwritten each time. The JSON of `place`
 says, for each part, where it was, where it goes, how far it moves and why (*"decoupling of U3:16"*, *"next to the
 control pin Q2:1"*, *"stays: already complies where it is"*…), plus a before/after summary.
@@ -190,9 +192,10 @@ control pin Q2:1"*, *"stays: already complies where it is"*…), plus a before/a
 Some things cannot be read from the board, such as which of two ICs a capacitor belongs to when it is drawn as near one
 as the other, or by which of two connectors a surge comes in. `measure`, `place` and `orient` ask them as `questions`.
 Each one comes with the possible answers, how far the part is from each, and the [rule](#rules) to add for it. The
-assistant looks for the answer in the schematic and the datasheets, and asks you the rest. Until there is an answer,
-the tool goes on with its own choice, and says which. It does not ask when the part is already next to one of the
-candidates and far from the others, except in `place` from scratch, which does not look at where the parts were.
+assistant looks for the answer in the schematic and the datasheets, and asks you the rest. Then it adds the rule with
+`add_rules`, and the question is not asked again. Until there is an answer, the tool goes on with its own choice, and
+says which. It does not ask when the part is already next to one of the candidates and far from the others, except in
+`place` from scratch, which does not look at where the parts were.
 
 If the board uses a sheet more than once (a channel drawn once and repeated), `place` gives every copy the placement
 of the first one, moved like its connectors and ICs, wherever it fits (*"as C40, its twin in the first copy of the
@@ -217,8 +220,12 @@ The same actions without an assistant, in a terminal:
 kicad-placement measure board.kicad_pcb --png view.png --json measure.json [--rules rules.json]
 kicad-placement place   board.kicad_pcb --json place.json [--movable C1,C2,R5] [--conservative] [--rules rules.json]
 kicad-placement orient  board.kicad_pcb --json orient.json [--only C8,C10]
+kicad-placement add-rules board.kicad_pcb new.json [--rules rules.json]   # to placement/board.rules.json by default
 kicad-placement apply   board.kicad_pcb place.json [--json apply.json]   # to the board open in KiCad
 ```
+
+`new.json` is a list of rules, each with its reason:
+`[{"rule": {"decoupling": {"C8": "U3:16"}}, "why": "U3 datasheet, section 8"}]`.
 
 On Windows, if the console shows mangled characters, run Python with `-X utf8`.
 
@@ -279,6 +286,16 @@ does not know is an error that names it, so a misspelt rule is never ignored in 
 (its `.kicad_dru` file) ask for an isolation clearance that no `barrier` covers, `measure` warns and `place` refuses
 unless forced, because its proposal would ignore that clearance. The message gives the `barrier` to add, with its `min`.
 
+You can write the file yourself, or have the assistant add to it with `add_rules`. It adds `decoupling`, `settled` and
+`constraints`. Anchors and exemptions stay in your hands, because they silence what the tool checks. For each call:
+
+- Either all the rules are added or none is. The rest of the file stays as you wrote it, with its layout.
+- A rule is refused if it names a part, a pad or a net that is not on the board, or if the capacitor is not on the net of
+  its pin.
+- It is also refused if it contradicts one you have. For example, the capacitor already goes with another pin, or a part
+  that must stay near another also has to be farther from it. You decide which of the two stays.
+- The reason is kept in a `_why` key: in the constraint itself or, for a `decoupling`, in a list by capacitor.
+
 Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the board. They need no rules.
 
 ## Limitations
@@ -326,10 +343,10 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F92 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F93 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 688 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 741 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
 - 65 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11

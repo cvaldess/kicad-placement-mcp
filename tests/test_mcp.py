@@ -32,9 +32,9 @@ def test_tools():
         async with Client(server) as c:
             return (await c.list_tools()).tools
     tools = {t.name: t for t in anyio.run(f)}
-    assert set(tools) == {"measure", "orient", "place", "apply"}
+    assert set(tools) == {"measure", "orient", "place", "add_rules", "apply"}
     assert tools["apply"].annotations.destructive_hint is True        # the only one that touches anything: KiCad
-    assert all(tools[n].annotations.destructive_hint is False for n in ("measure", "orient", "place"))
+    assert all(tools[n].annotations.destructive_hint is False for n in ("measure", "orient", "place", "add_rules"))
     assert tools["apply"].input_schema["required"] == ["board", "proposal"]
 
 
@@ -65,6 +65,24 @@ def test_measure_and_place_next_to_the_board(tmp_path):
         "BY1515_NUCLEO.kicad_dru", "BY1515_NUCLEO.kicad_pcb", "BY1515_NUCLEO.kicad_pro"]   # the board, untouched
 
 
+@pytest.mark.skipif(not BY1515.exists(), reason="missing the BY1515 board")
+def test_add_the_rule_of_an_answer(tmp_path):
+    """F93: from the question to the rules file, which was not there, and the question is not asked again."""
+    for ext in (".kicad_pcb", ".kicad_pro", ".kicad_dru"):
+        shutil.copy(BY1515.with_suffix(ext), tmp_path / f"b{ext}")
+    board = str(tmp_path / "b.kicad_pcb")
+    q, = [q for q in _data(_call(server, "measure", {"board": board}))["questions"] if q["refs"] == ["C8"]]
+    new = [{"rule": q["answers"][0]["rule"], "why": "U3 datasheet"}]
+    r = _data(_call(server, "add_rules", {"board": board, "new": new}))
+    assert r["added"] == ["decoupling C8 → U3:16"] and Path(r["rules"]) == tmp_path / "placement" / "b.rules.json"
+    m = _data(_call(server, "measure", {"board": board}))
+    assert m["rules"] and not any("C8" in q["refs"] for q in m["questions"])
+    res = _call(server, "add_rules", {"board": board, "new": [{"rule": q["answers"][1]["rule"], "why": "x"}]})
+    assert res.is_error and "already have C8 → U3:16" in res.content[0].text
+    res = _call(server, "add_rules", {"board": board, "new": new, "rules": str(tmp_path / "typo.json")})
+    assert res.is_error and "does not exist" in res.content[0].text and not (tmp_path / "typo.json").exists()
+
+
 def test_clear_errors(tmp_path):
     res = _call(server, "measure", {"board": str(tmp_path / "missing.kicad_pcb")})
     assert res.is_error and "does not exist" in res.content[0].text
@@ -82,4 +100,4 @@ def test_start_over_stdio():
     async def f():
         async with Client(params) as c:
             return [t.name for t in (await c.list_tools()).tools]
-    assert sorted(anyio.run(f)) == ["apply", "measure", "orient", "place"]
+    assert sorted(anyio.run(f)) == ["add_rules", "apply", "measure", "orient", "place"]

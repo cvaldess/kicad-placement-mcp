@@ -76,7 +76,7 @@ def _q(k) -> str:
     return json.dumps(k, ensure_ascii=False)
 
 
-def _note(k: str) -> bool:
+def is_note(k: str) -> bool:
     return k == "source" or k.startswith("_")
 
 
@@ -97,7 +97,7 @@ def _constraint(i: int, c) -> str | None:
             errs.append(f"is missing {_q(k)}")
     known = {k for k in required if isinstance(k, str)} | set(optional) | {"type"}
     for k, v in c.items():
-        if k not in known and not _note(k):
+        if k not in known and not is_note(k):
             errs.append(f"has an unknown key {_q(k)}")
         elif (kind := required.get(k) or optional.get(k)) and not _kind(v, kind):
             errs.append(f"{_q(k)} must be {kind}")
@@ -110,7 +110,7 @@ def check(rules) -> list[str]:
         return ["the rules must be a JSON object, such as {\"anchors\": [\"C1\"], \"constraints\": [...]}"]
     errs = []
     for k, v in rules.items():
-        if k not in TOP and not _note(k):
+        if k not in TOP and not is_note(k):
             hint = " (barriers go in \"constraints\", each with \"type\": \"barrier\")" if k.startswith("barrier") else \
                 f" (constraints go in \"constraints\", each with \"type\": \"{k}\")" if k in TYPES else ""
             errs.append(f"unknown key {_q(k)}{hint}; expected {', '.join(TOP)}")

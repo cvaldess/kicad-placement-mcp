@@ -1,11 +1,11 @@
-"""MCP server (stdio) of the placement tool: measure, orient, place and apply.
+"""MCP server (stdio) of the placement tool: measure, orient, place, add_rules and apply.
 
 It wraps `actions` (the same as the CLI). The proposals are saved next to the board, in `placement/`:
 `<board>.measure.json/.png`, `<board>.orient.json/.png`, `<board>.place.json/.png` (each call overwrites the last one).
 The rules, if not given, are looked for in `placement/<board>.rules.json`.
 The tools return a summary and the paths; the image does not go in the answer (the PNG is read when asked for).
-Only `apply` touches anything: the board open in KiCad, in one commit and without saving. It is marked as destructive,
-so that MCP clients ask for permission every time.
+`add_rules` adds to the rules file. Only `apply` touches the board: the one open in KiCad, in one commit and without
+saving. It is marked as destructive, so that MCP clients ask for permission every time.
 
 Start: `kicad-placement-mcp` (or `python -m kicad_placement.mcp_server`; after `pip install kicad-placement-mcp`).
 """
@@ -32,15 +32,16 @@ Proposals and views are written to the placement/ folder next to the board. Do n
 user asks for it.
 Each of the `questions` has the possible answers, those that would move a part the most first, and the rule to add for
 each. `mm` (on the board) and `schematic_mm` are hints, not answers. Look first in the schematic and the datasheets, and
-add the rule of what they say to the rules file, with the reason in a "_why" key. Ask the user only what they do not
-say. Parts in the same question may have different answers. If what the tool took is right, or no answer fits, put the
-part in "settled" with the reason. `place` from scratch may ask more than `measure`, as it does not look at where the
-parts were: add those rules too and run it again.
-The board's rules (anchors, decoupling, constraints, isolation barriers) go in
-placement/<board>.rules.json (format below); if `warnings` says the .kicad_dru has a clearance the rules do not
-cover, add the "barrier" before trusting the placer. Any placement the user considers wrong is a failure of the tool or
-of the rules: help the user report it (https://github.com/cvaldess/kicad-placement-mcp/issues) instead of fixing it by
-hand on the board.
+add the rule of what they say with `add_rules`, with the reason. Ask the user only what they do not say. Parts in the same
+question may have different answers. If what the tool took is right, or no answer fits, put the part in "settled" with the
+reason. `place` from scratch may ask more than `measure`, as it does not look at where the parts were: add those rules too
+and run it again.
+The board's rules (anchors, decoupling, constraints, isolation barriers) go in placement/<board>.rules.json (format below).
+`add_rules` adds "decoupling", "settled" and "constraints" to it. Anchors, exemptions and any change to a rule that is
+there are edited in the file, if the user agrees. If `warnings` says the .kicad_dru has a clearance the rules do not cover,
+add the "barrier" before trusting the placer. Any placement the user considers wrong is a failure of the tool or of the
+rules: help the user report it (https://github.com/cvaldess/kicad-placement-mcp/issues) instead of fixing it by hand on the
+board.
 
 """ + FORMAT
 
@@ -80,8 +81,12 @@ def _outputs(p: Path, action: str) -> tuple[Path, Path]:
     return d / f"{p.stem}.{action}.json", d / f"{p.stem}.{action}.png"
 
 
+def _rules_path(p: Path) -> Path:
+    return p.parent / "placement" / f"{p.stem}.rules.json"
+
+
 def _rules(p: Path, rules: str | None) -> tuple[dict | None, str | None]:
-    r = Path(rules).expanduser() if rules else p.parent / "placement" / f"{p.stem}.rules.json"
+    r = Path(rules).expanduser() if rules else _rules_path(p)
     if rules and not r.is_file():
         raise FileNotFoundError(f"the rules file {r} does not exist")
     return (actions.read_rules(r), str(r)) if r.is_file() else (None, None)
@@ -161,6 +166,26 @@ def place(board: str, rules: str | None = None, movable: str | None = None, cons
                 "summary": res["summary"], "problems": actions.problems(after), "warnings": after.warnings,
                 **_questions(after),
                 "proposal": str(j), "png": str(png)}
+
+
+@server.tool(annotations=_PROPOSES)      # (it only adds, and twice is the same as once)
+def add_rules(board: str, new: list[dict], rules: str | None = None) -> dict:
+    """Adds rules to the rules file of the board, such as those in the answers of `questions`. Does not touch the board.
+
+    board: path of the .kicad_pcb. new: a list of {"rule": …, "why": …}. "rule" is as it comes in the answer, for example
+    {"decoupling": {"C8": "U3:16"}}, {"constraints": [{"type": "near", "a": "R27", "b": "Q1:1", "max": 5}]} or
+    {"settled": {"R27": "the reason"}}; it may leave out some of the parts of the question. "why" is where the answer comes
+    from (the datasheet, the schematic, the user); "settled" has it inside and needs no other. rules: path of the rules
+    JSON (default: placement/<board>.rules.json, made if there is none).
+    It never changes or removes a rule. If one of them names something that is not on the board, or contradicts a rule that
+    is there, none is added and the error says why: tell the user, who decides which one stays.
+    Returns the rules added, those that were there already and the path. Then run `measure` or `place` again.
+    """
+    with _clear_errors():
+        p = _board(board)
+        if rules and not Path(rules).expanduser().is_file():
+            raise FileNotFoundError(f"the rules file {rules} does not exist")
+        return {"board": str(p), **actions.add_rules(p, new, Path(rules).expanduser() if rules else _rules_path(p))}
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False,

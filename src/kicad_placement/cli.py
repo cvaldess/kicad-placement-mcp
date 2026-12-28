@@ -37,6 +37,11 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--force", action="store_true", help="place even if a barrier from the .kicad_dru is missing")
     r.add_argument("--json", help="proposed positions as JSON")
     r.add_argument("--png", help="view with the proposed placement")
+    n = sub.add_parser("add-rules", help="adds rules to the rules file, such as those in the answers to the questions")
+    n.add_argument("board")
+    n.add_argument("new", help='JSON with a list of rules, each with its reason: [{"rule": {"decoupling": {"C8": "U3:16"}}, '
+                               '"why": "U3 datasheet"}]')
+    n.add_argument("--rules", help="rules JSON (default: placement/<board>.rules.json, made if there is none)")
     p = sub.add_parser("apply", help="takes what place or orient propose to KiCad (IPC API), in one commit")
     p.add_argument("board", help="the .kicad_pcb that was measured: the same one KiCad has open")
     p.add_argument("proposal", help="JSON from `place --json` or `orient --json`")
@@ -65,6 +70,15 @@ def _run(a) -> int:
         _applied(rep, a.proposal)
         _warnings(rep)
         return 0 if rep.ok else 1
+    if a.command == "add-rules":
+        board = Path(a.board)
+        res = actions.add_rules(board, json.loads(Path(a.new).read_text(encoding="utf-8")),
+                                a.rules or board.parent / "placement" / f"{board.stem}.rules.json")
+        for key, label in (("added", "added"), ("already_there", "already there")):
+            for x in res[key]:
+                print(f"{label}: {x}")
+        print(res["rules"])
+        return 0
     rules = actions.read_rules(a.rules)
     if a.command == "place":
         movable = set(a.movable.split(",")) if a.movable else None

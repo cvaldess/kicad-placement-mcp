@@ -1,10 +1,12 @@
 """The tool's actions, shared by the CLI and the MCP server: they read the board from the file, compute and, if given a
 path, write the JSON and the PNG. None of them touches the board except `apply`, which goes to KiCad through the IPC API.
+`add_rules` writes the rules file.
 """
 from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import asdict
 from pathlib import Path
 
@@ -114,6 +116,26 @@ def orient(board_path, rules: dict | None = None, only: set[str] | None = None,
         from .render import draw
         draw(new, png_path, after, highlight={c.ref for c in changes})
     return res, after
+
+
+def add_rules(board_path, new: list[dict], rules_path) -> dict:
+    """F93: adds `new`, a list of {"rule": …, "why": …}, to the rules file, which is made if there is none. All or nothing."""
+    from .add_rules import add
+    path = Path(rules_path).resolve()
+    text = None
+    if path.exists():
+        read_rules(path)                                                  # an error in what is there comes out first
+        text = path.read_bytes().decode("utf-8")
+    text, added, there = add(read_board(board_path), text, new)
+    if added:
+        path.parent.mkdir(exist_ok=True)
+        half = path.with_name(path.name + ".tmp")                         # never a rules file half written
+        try:
+            half.write_bytes(text.encode("utf-8"))
+            os.replace(half, path)
+        finally:
+            half.unlink(missing_ok=True)
+    return {"rules": str(path), "added": added, "already_there": there}
 
 
 def apply(board_path, proposal_path, socket: str | None = None, force_routed: bool = False,

@@ -19,6 +19,10 @@ All versions so far are alphas. The same board may be placed differently by a ne
 - It also asks by which connector a surge comes in, when the line of a protection goes to several (F92).
 - `settled`, a new key of the rules file, closes a question when what the tool does is right:
   `"settled": {"R27": "why"}` (F92).
+- **`add_rules`, a new action that writes in the rules file the rules of those answers**, each with its reason. Until now
+  the assistant had to edit the file by hand. It adds all the rules of a call or none, and what was in the file stays as it
+  was. It refuses a rule that names something that is not on the board, or that contradicts one that is there. On the
+  command line it is `kicad-placement add-rules` (F93).
 
 ### Changed
 
