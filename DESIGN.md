@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F100 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F101 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
@@ -746,14 +746,14 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
      new one.
 4. **Where each part goes**: a fast numpy filter (fine grid near, coarse far, × the 4 rotations of the part it serves)
    drops what overlaps, leaves the board, steps on foreign copper or a keepout, or breaks a `zone`/`outside`/`barrier`.
-   Stepping on another pin's exit (1 mm in front of its tip) and missing a `near` are penalised (100 per mm: rules beat
-   lengths). The best 10 are measured with the local route. If the one chosen still misses a `near`, the sites round
-   it within 0.25 mm, on a grid of 0.025 mm and with its rotation, where it meets one more are tried, the closest
-   first, and the first valid one is taken if it costs no more (F54): the candidates are on a grid of 0.25 mm and,
-   next to what a `near` names, of 0.1 mm, and on a private board a capacitor was left 2.19 mm from its pin (its
-   rule: 2.1) with a valid site 0.1 mm away that kept it (now 2.098 mm). Only to meet one: shaving hundredths off a
-   `near` it could not meet moved four parts 0.03–0.09 mm on two private boards, and took one into the tolerance of a barrier's
-   strip.
+   Stepping on another pin's exit (1 mm in front of its tip; not that of a pin without a net, which has no track: F101)
+   and missing a `near` are penalised (100 per mm: rules beat lengths). The best 10 are measured with the local route.
+   If the one chosen still misses a `near`, the sites round it within 0.25 mm, on a grid of 0.025 mm and with its
+   rotation, where it meets one more are tried, the closest first, and the first valid one is taken if it costs no more
+   (F54): the candidates are on a grid of 0.25 mm and, next to what a `near` names, of 0.1 mm, and on a private board a
+   capacitor was left 2.19 mm from its pin (its rule: 2.1) with a valid site 0.1 mm away that kept it (now 2.098 mm).
+   Only to meet one: shaving hundredths off a `near` it could not meet moved four parts 0.03–0.09 mm on two private
+   boards, and took one into the tolerance of a barrier's strip.
    A `separate` counts the same (F57), for the parts on either side of it: 100 per mm it falls short, against what is
    already placed, and it is looked for off the grid too. Before, only `measure` read it, and the placer met one by
    chance: on a private board a 10 nF went 0.75 mm from a radio SoC's crystal (its rule: at least 0.8; now 0.87).
@@ -1469,3 +1469,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F98 | the ESD arrays of an HDMI connector (`PUSB3F96X`) and two diodes with "5V" as their value were not known as protections, on two demo boards; nor were 39 % of the ones in JLCPCB's catalogue, while RS-232 drivers and Zeners were. One behind a 0 Ω link or a ferrite had nowhere to go. An array counted by its nearest line, so a line far from it was not told | the families of the catalogues (86 % of them, 95 % by stock), the field with the part number, and a diode's description. A fitted link, shunt or ferrite counts as the fuse did, and of several connectors, the only one that takes a cable. `measure` counts the farthest line, and tells the IC that a line meets before its protection |
 | F99 | after `apply`, the DRC of KiCad 10.0.9 found a bridged jumper of a private board different from its library, and the report had nothing about it: KiCad writes its group of joined pads as "1, 2", and the library has "1,2" | the part is listed in `library_mismatch_risk`, if its group is not written as KiCad does |
 | F100 | the TVS of a power jack called DC1, on a demo board, was not measured nor taken to it; and on another and on a private one, nine supply pins of the USB connectors, USB701 and USB1, were told as an IC's without a capacitor | a connector is known by the name of its footprint too, whatever its reference, and there is a single definition for the whole tool |
+| F101 | on a private board placed from scratch, the 1 µF of a microcontroller's VREF+ went 15.6 mm away, with room at 1.7: there it covered the exits of six pins, 3 mm of cost each, and two of them were of pins without a net | the pins that KiCad gives an `unconnected-…` net have no exit to keep. That capacitor is now 1.4 mm away, and the mean track to the pin on that board goes from 2.33 to 1.88 mm |

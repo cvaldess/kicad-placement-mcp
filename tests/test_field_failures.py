@@ -927,15 +927,16 @@ def test_f33_each_regulator_input_gets_its_capacitor():
     asg: dict = {}
     new, placed, no_room = place(p, {}, assignment=asg)
     reason = {c.ref: c.reason for c in placed}
-    assert {r: reason[r] for r in ("C3", "C5", "C7", "C11")} == {
-        "C3": "decoupling of U1:8", "C5": "decoupling of U3:8", "C7": "decoupling of U2:8", "C11": "decoupling of U4:6"}
+    # one each: the three regulators and the three capacitors are the same (F101: C3 and C7 the other way round)
+    assert sorted(reason[r] for r in ("C3", "C5", "C7")) == [f"decoupling of {u}:8" for u in ("U1", "U2", "U3")]
+    assert reason["C11"] == "decoupling of U4:6"
     assert not no_room and not any(f"{u}:5" in r for r in reason.values() for u in ("U1", "U2", "U3"))
     s = verify(new, {"decoupling": asg}).summary()
     # F44: 41.3 before, with 4 tracks crossing leaving the regulators and U7; now 1. F56: 41.6 → 41.7, R5 (10 Ω, the
     # RC filter of U6:8) at its pin, its filtered pad 1.6 mm from it (the designer: 3.4; 6.0 before). F75: 41.8, R19
     # at the gate of Q2. F77: 42.0, the two dividers at the pins that read them, their nodes 1.1 and 1.5 mm long. F82:
-    # 42.7, the resistors of the three RC filters at their capacitors, 0.6 to 0.8 mm (one was at 14)
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 42.7)
+    # 42.7, the resistors of the three RC filters at their capacitors, 0.6 to 0.8 mm (one was at 14). F101: 42.5
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 42.5)
     hs = new.by_ref()
     assert max(hs[r].pads[1].polygon().distance(hs[c].pads[0].polygon())
                for r, c in (("R27", "C16"), ("R32", "C17"), ("R36", "C18"))) < 1.0
@@ -958,8 +959,9 @@ def test_f33_two_capacitors_of_one_pin():
     assert c["C4"]["reason"] == "decoupling of U2:8: no room next to U1:4, so it shares the pin"
     assert c["C5"]["reason"] == "decoupling of U2:8"
     # F44: 59.0 before, with 3 tracks crossing leaving U2 and U5; now none. F64: 59.9 before, with the filter resistors
-    #      of each thermocouple 2.4 and 2.5 mm apart; now they are side by side. F75: 59.8 before
-    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.2
+    #      of each thermocouple 2.4 and 2.5 mm apart; now they are side by side. F75: 59.8 before.
+    #      F101: 59.2 before
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.1
 
 @missing_by
 def test_f33_two_capacitors_of_one_pin_the_other_way_round(monkeypatch):
@@ -983,7 +985,8 @@ def test_f33_two_capacitors_of_one_pin_the_other_way_round(monkeypatch):
     assert (c["C5"]["x"], c["C5"]["y"], c["C5"]["angle"]) == (71.5, 71.0, 180.0)
     assert c["C4"]["reason"] == ("decoupling of U2:8 (placed again before C5, of the same pin, so that neither "
                                  "blocks the other)")
-    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.7   # F44, F64, F75
+    # the score: F44, F64, F75, F101
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.6
 
 
 # ------------------------------------------------------------------ F34
@@ -1012,8 +1015,8 @@ def test_f34_a_near_to_something_that_is_not_an_ic_rules():
     assert [c["excess"] for c in rep.constraints] == [0, 0]
     assert not {"C1", "C2"} & (set(asg) | {d["ref"] for d in rep.decoupling})
     s = rep.summary()
-    # the score: F44, F56, F75, F77, F82
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.7)
+    # the score: F44, F56, F75, F77, F82, F101
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.5)
 
 
 # ------------------------------------------------------------------ F35
@@ -1037,8 +1040,8 @@ def test_f35_a_decoupling_rule_to_a_passive_waits_for_it():
     reason = {c.ref: c.reason.split(";")[0] for c in placed}
     assert (reason["C1"], reason["C2"]) == ("decoupling of R37:2", "decoupling of R37:2")
     s = rep.summary()
-    # the score: F44, F56, F75, F77, F82
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.7)
+    # the score: F44, F56, F75, F77, F82, F101
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.5)
 
 
 def test_f35_its_pin_without_a_site():
@@ -5691,3 +5694,25 @@ def test_f97_the_public_boards(path, conservative):
     res, after = actions.place(path, actions.read_rules(RULES_BY) if path == BY else None, conservative=conservative)
     assert res["texts_moved"] and res["texts_no_room"] == [] and res["summary"]["silk_clashes"]["after"] == len(after.silk)
     assert after.silk == [] if not conservative else all(c in before for c in after.silk)
+
+
+# ------------------------------------------------------------------ F101
+
+@pytest.mark.parametrize("others, exits, centre", [("unconnected-(U1-P{0}-Pad{0})", 1, 1.4), ("SIG{0}", 8, 1.8)])
+def test_f101_a_pin_that_goes_nowhere_needs_no_exit(others, exits, centre):
+    """The capacitor of a pin among others without a net (KiCad calls it "unconnected-…") goes right in front of it, as no
+    track will leave them. On a private board one went 15.6 mm away: beside its pin it covered two of these."""
+    from kicad_placement.place import place, _Obstacles, _steps_on_exits
+    pins = [_pad(str(i + 1), 2.0, 0.5 * i - 1.75, "VREF" if i == 3 else others.format(i + 1), h=0.3) for i in range(8)]
+    u1 = _footprint("U1", 0, 0, pins + [_pad("9", 0, 0, "GND", w=2, h=2)], cy=box(-2.6, -2.6, 2.6, 2.6))
+    c1 = _footprint("C1", 12, 8, [_pad("1", 11.5, 8, "VREF", w=0.6, h=0.8), _pad("2", 12.5, 8, "GND", w=0.6, h=0.8)],
+                    cy=box(11, 7.4, 13, 8.6))
+    board = Board("x", "", [replace(u1, value="MCU"), replace(c1, value="100nF")], box(-15, -15, 15, 15))
+    around = _Obstacles([board.footprints[0]], set())
+    assert len(around.exits) == exits
+    assigned = {}
+    found, _, no_room = place(board, {}, assignment=assigned)
+    c1, pin = found.by_ref()["C1"], pins[3]
+    assert no_room == [] and assigned == {"C1": "U1:4"}
+    assert math.dist((c1.x, c1.y), (pin.x, pin.y)) < centre
+    assert _steps_on_exits(c1, around) == (0 if exits == 1 else 1)      # a signal keeps its room: it stays off all but one

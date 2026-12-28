@@ -48,6 +48,10 @@ All versions so far are alphas. The same board may be placed differently by a ne
 - **Connectors are recognised whatever their reference**, by the name of their footprint: a jack called `DC1`, an `RJ2`, a
   card socket called `TF1`. Their ESD and TVS protections go to them and are measured. A connector called `USB1` is no
   longer taken for an IC, so `measure` does not ask for capacitors at its supply pins (F100).
+- **The unused pins of an IC no longer keep its parts away.** `place` leaves room in front of each pin for its track, and
+  it did so for the pins that go nowhere too. On a private board, the capacitor of a microcontroller's reference pin
+  ended 15.6 mm away because of it, and now it is 1.4 mm away. Other parts change place too, on half of the boards
+  tried from scratch: more of them get better than worse, but not all (F101).
 
 ## [0.1.0a30] - 2026-12-28
 

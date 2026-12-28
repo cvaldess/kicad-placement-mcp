@@ -1860,8 +1860,10 @@ class _Obstacles:
                 self.not_box.append(bool(frame(h.angle)) or not _fills_box(g, h._boxes))
         if len(h.pads) >= 3:
             if "exits" not in h._boxes:                  # kept in the part: the obstacles are built anew for each one
+                # F101: a pin that goes nowhere has no track to leave room for (KiCad's net for it: "unconnected-…")
                 h._boxes["exits"] = [(p.net, _exit(p, h), h.ref) for p in h.pads
-                                     if p.net and p.copper and abs(p.width - p.height) > 1e-6]
+                                     if p.net and not p.net.startswith("unconnected-") and p.copper
+                                     and abs(p.width - p.height) > 1e-6]
             self.exits += h._boxes["exits"]
         self._tree = self._not_box = None
         self._on = {}
