@@ -189,6 +189,7 @@ def _footprint(n: sx.Node, mask: float = 0.0) -> Footprint:
         x=x, y=y, angle=ang, side="B" if layer.startswith("B.") else "F", pads=pads, courtyard=court,
         attributes=frozenset(a for a in (attr[1:] if attr else []) if isinstance(a, str)), locked=is_locked, no_courtyard=missing,
         net_tie=missing and _is_net_tie(n),
+        joined_pads=tuple(g for g in (sx.child(n, "net_tie_pad_groups") or [])[1:] if isinstance(g, str)),
         sheet=sx.value(n, "sheetname", "") or props.get("Sheetname", ""),
         sheet_file=sx.value(n, "sheetfile", "") or props.get("Sheetfile", ""),
         part=_part(props), description=str(props.get("Description") or props.get("ki_description") or ""),

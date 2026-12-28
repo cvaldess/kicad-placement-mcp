@@ -338,7 +338,8 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
   them, run Update Footprints from Library on them, without ticking any "Reset". KiCad 10.0.10 and the final
   KiCad 11 should no longer flag them (fixed in KiCad:
   [#26312](https://gitlab.com/kicad/code/kicad/-/work_items/26312) and
-  [#26313](https://gitlab.com/kicad/code/kicad/-/work_items/26313)).
+  [#26313](https://gitlab.com/kicad/code/kicad/-/work_items/26313)). The same may happen to a footprint with joined pads
+  (a net tie, a bridged jumper), at any angle, if its library writes them `"1,2"`: KiCad writes `"1, 2"`.
 - Notes that depend on routing (keep away from a trace, Kelvin connections) are not modelled.
 - Of a differential pair, it only knows the parts in series: the two resistors (or capacitors) go side by side. It finds
   the pair by the names of its nets (`USB_P` and `USB_N`, `D+` and `D-`). It does not check lengths or impedance.
@@ -365,7 +366,7 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F98 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F99 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
 - 893 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,

@@ -220,7 +220,8 @@ def apply(board: str, proposal: str, force_routed: bool = False, force_mismatche
     Parts turned 45° (next to an IC turned 45°) are applied too; their courtyard and Fab rectangles become polygons of
     the same shape.
     library_mismatch_risk: parts turned to or from an angle that is not a multiple of 90°, or with a polygon that
-    repeats a point, which KiCad drops (ok is not affected; the part looks the same). In the first case, KiCad's
+    repeats a point, which KiCad drops, or with pads joined on purpose whose group KiCad writes another way, "1, 2" for
+    "1,2" (ok is not affected; the part looks the same and joins the same pads). In the first case, KiCad's
     API rounds their points to the nm and the DRC may then flag them as different from the library
     (lib_footprint_mismatch; KiCad 10.0.10 and the final KiCad 11 should no longer do so); tell the user to run the DRC
     and, if it flags them, Update Footprints from Library on those parts without ticking any "Reset".

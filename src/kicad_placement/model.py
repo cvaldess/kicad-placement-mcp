@@ -96,6 +96,7 @@ class Footprint:
     locked: bool = False
     no_courtyard: bool = False   # it has none: `courtyard` is the one assumed from its pads (F89, `assumed_courtyard`)
     net_tie: bool = False        # F76: a net tie with no courtyard, as KiCad's: bare copper, with no part soldered on it
+    joined_pads: tuple[str, ...] = ()   # F99: its groups of pads joined on purpose (net ties, bridged jumpers), as written
     sheet: str = ""              # schematic sheetname ("/power_1/"; on repeated sheets, one per instance)
     sheet_file: str = ""         # sheetfile: the .kicad_sch holding its symbol (schematic.py)
     part: str = ""               # F98: the manufacturer's part number, from the field that has it (kicad_pcb)

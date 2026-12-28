@@ -42,6 +42,9 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 - RS-232 and RS-485 drivers with `ESD` in the code of their reel (`MAX3232ESD+T`) and Zeners such as `SMBJ5342B` are no
   longer taken for protections (F98).
+- `apply` tells when KiCad's DRC may find a footprint with joined pads (a net tie, a bridged jumper) different from its
+  library. KiCad writes the group of pads as `"1, 2"` where the library may have `"1,2"`: the same pads are joined, and
+  nothing else changes. The part is in `library_mismatch_risk` (F99).
 
 ## [0.1.0a30] - 2026-12-28
 

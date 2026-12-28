@@ -212,6 +212,27 @@ def test_f90_a_repeated_point_is_the_same_polygon(points, same):
     assert (_closed_twice(fp), _closed_twice(plain)) == (int(same), 0)
 
 
+class _KiCad:
+    """A board open in KiCad with one footprint, which is left as `after` when it is updated."""
+    name = "x.kicad_pcb"
+
+    def __init__(self, before, after):
+        self.footprints, self.after = [before], after
+
+    def get_footprints(self):
+        return self.footprints
+
+    def begin_commit(self):
+        return None
+
+    def push_commit(self, *_):
+        pass
+
+    def update_items(self, items):
+        self.footprints = [self.after]
+        self.after.position = items[0].position
+
+
 def test_f90_apply_says_ok_when_kicad_drops_the_repeated_point():
     """A private board (25-12-2026), KiCad 10.0.9: C97, converted from another program, has three polygons closed twice.
     KiCad drops the point on updating the footprint, and `apply` said `ok: false` with the board as it had to be."""
@@ -219,28 +240,31 @@ def test_f90_apply_says_ok_when_kicad_drops_the_repeated_point():
     from kicad_placement.apply import Move, apply
     from kicad_placement.model import Board, Footprint
     closed = _TRIANGLE + _TRIANGLE[:1]
-
-    class KiCad:
-        name = "x.kicad_pcb"
-        footprints = [_polygon_part("C97", closed, closed, _TRIANGLE)]
-
-        def get_footprints(self):
-            return self.footprints
-
-        def begin_commit(self):
-            return None
-
-        def push_commit(self, *_):
-            pass
-
-        def update_items(self, items):
-            self.footprints = [_polygon_part("C97", _TRIANGLE, _TRIANGLE, _TRIANGLE)]
-            self.footprints[0].position = items[0].position
-
+    kicad = _KiCad(_polygon_part("C97", closed, closed, _TRIANGLE), _polygon_part("C97", _TRIANGLE, _TRIANGLE, _TRIANGLE))
     board = Board("x.kicad_pcb", "", [Footprint("C97", "", "", 100.0, 80.0, 0.0, "F", [], None)], None)
-    rep = apply(board, [Move("C97", 0.0, 102.0, 81.0)], KiCad())
+    rep = apply(board, [Move("C97", 0.0, 102.0, 81.0)], kicad)
     assert rep.ok and rep.applied == ["C97"] and not rep.changed_footprints
     assert rep.library_mismatch_risk == ["C97: KiCad drops the repeated point of 2 polygons"]
+
+
+@pytest.mark.parametrize("groups, told", [
+    ('"1,2"', ['JP1: KiCad writes its joined pads "1,2" as "1, 2"']),
+    ('"1, 2"', []),                                                      # as KiCad writes it: the DRC sees no difference
+    ('"1,2,26" "3, 4" "5,6"', ['JP1: KiCad writes its joined pads "1,2,26" as "1, 2, 26", "5,6" as "5, 6"']),
+])
+def test_f99_apply_tells_the_joined_pads_that_kicad_writes_another_way(groups, told):
+    """A private board (28-12-2026): after `apply`, the DRC found a bridged jumper different from the library, and the
+    report said nothing. Its library writes the group of joined pads "1,2"; KiCad, whatever comes through the API, "1, 2"."""
+    pytest.importorskip("kipy")
+    from kicad_placement import sexpr as sx
+    from kicad_placement.apply import Move, apply
+    from kicad_placement.kicad_pcb import _footprint
+    from kicad_placement.model import Board
+    jumper = _footprint(sx.parse(f'''(footprint "Jumper:SolderJumper-3_Bridged12" (layer "F.Cu") (at 100 80)
+        (property "Reference" "JP1") (attr exclude_from_pos_files exclude_from_bom) (net_tie_pad_groups {groups}))'''))
+    rep = apply(Board("x.kicad_pcb", "", [jumper], None), [Move("JP1", 0.0, 102.0, 81.0)],
+                _KiCad(_polygon_part("JP1"), _polygon_part("JP1")))
+    assert rep.ok and rep.applied == ["JP1"] and rep.library_mismatch_risk == told
 
 
 def _local_graphics(path: Path, refs: list[str]) -> dict[str, Counter]:

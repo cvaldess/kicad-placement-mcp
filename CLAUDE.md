@@ -1,6 +1,6 @@
 # kicad-placement-mcp — instructions for Claude
 
-[DESIGN.md](DESIGN.md) holds the decisions, what real boards taught the tool, and the field failures F1–F98. Before
+[DESIGN.md](DESIGN.md) holds the decisions, what real boards taught the tool, and the field failures F1–F99. Before
 touching code, read the part about it, not the whole file (some 40,000 tokens):
 
 - Its topics: `grep -nE '^#|^ *([0-9]+\.|-)? *\*\*' DESIGN.md`. One failure: `grep -n 'F50\b' DESIGN.md`.

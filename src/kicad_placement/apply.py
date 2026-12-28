@@ -58,6 +58,9 @@ Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: savi
    end. KiCad 10 drops it when the footprint is updated (11, already when it opens the board): the shape is the same, and
    it does not count as a change. But the library still has it, so the DRC may tell the footprint from it: it goes in
    `library_mismatch_risk`.
+   Pads joined on purpose (F99: net ties, bridged jumpers): whatever the footprint, KiCad writes each group it gets through
+   the API as "1, 2". Nothing electrical changes, but its DRC compares the text with the library's (10.0.9 and
+   11.0.0-rc1), so a part whose group is written another way in the file ("1,2") goes in the list too.
 7. Reference texts (F97): they travel with their part, and end over the pads and the silkscreen of its new neighbours. The
    ones that clash because of what has moved get another place next to their part (silk.py), in the same commit; so does
    that of a part that stays, if a part that has moved is now under it. They are looked for on the board as KiCad has it:
@@ -75,6 +78,7 @@ kipy is only imported in here: the rest of the package does not depend on KiCad.
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -110,7 +114,7 @@ class Report:
     moved_back: list[str] = field(default_factory=list)         # moved by hand, back to where the file has them (F63)
     lost_models: list[str] = field(default_factory=list)        # without their 3D models after the commit (F17)
     changed_footprints: list[str] = field(default_factory=list)  # the footprint, seen from the part, is not the same (F27)
-    library_mismatch_risk: list[str] = field(default_factory=list)  # turned to or from a non-90° angle: point 2; or 6
+    library_mismatch_risk: list[str] = field(default_factory=list)  # turned to or from a non-90° angle: point 2; and 6
     texts_moved: list[str] = field(default_factory=list)        # references with another place next to their part (F97)
     texts_no_room: list[str] = field(default_factory=list)      # and those with none, left clashing
     warnings: list[str] = field(default_factory=list)
@@ -280,6 +284,11 @@ def _closed_twice(fp) -> int:
     from kipy.board_types import BoardPolygon, to_concrete_board_shape
     return sum(any(_outline(p)[1] for p in s.polygons) for s in map(to_concrete_board_shape, fp.definition.shapes)
                if isinstance(s, BoardPolygon))
+
+
+def _as_kicad_writes(group: str) -> str:
+    """F99: a group of joined pads, as KiCad leaves it when the footprint comes through the API."""
+    return ", ".join(re.findall(r"[^\s,]+", group))
 
 
 def _shape_changes(before: Counter, after: Counter) -> str:
@@ -487,6 +496,8 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
             rep.changed_footprints.append(f"{ref}: {_shape_changes(shapes[ref], fo)}")
         if (n := twice[ref] - _closed_twice(f)) > 0:                                        # F90
             rep.library_mismatch_risk.append(f"{ref}: KiCad drops the repeated point of {n} polygon{'s' if n > 1 else ''}")
+        if other := [f'"{g}" as "{w}"' for g in h.joined_pads if (w := _as_kicad_writes(g)) != g]:     # F99
+            rep.library_mismatch_risk.append(f"{ref}: KiCad writes its joined pads {', '.join(other)}")
         pads = [(p.number, *_mm(p.position)) for p in f.definition.pads]
         for p in h.pads:
             d = min((math.dist((p.x, p.y), (x, y)) for n, x, y in pads if n == p.number), default=math.inf)
