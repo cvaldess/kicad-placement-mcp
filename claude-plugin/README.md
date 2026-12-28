@@ -13,15 +13,17 @@ computer where your boards and KiCad are. The tool itself, its documentation and
 
 ## What it adds
 
-Four actions that Claude can use:
+Five actions that Claude can use:
 
 - `measure` checks a placement: overlapping parts, copper too close to the board edge, decoupling capacitors far from
   their pin or blocking its route, and the rules you wrote for the board.
 - `place` places the two-pad parts around the parts you placed by hand, which it never moves.
 - `orient` only rotates the two-pad parts, so that their pads face the nets they connect to.
+- `add_rules` adds rules to the file where the board keeps them, such as which pin a capacitor decouples. It never
+  changes or removes the ones you have.
 - `apply` moves the parts on the board open in KiCad, as one change you can undo. It does not save the board.
 
-`measure`, `orient` and `place` only read your board. `apply` tells Claude that it changes your board, so Claude asks
+`measure`, `orient`, `place` and `add_rules` only read your board. `apply` tells Claude that it changes your board, so Claude asks
 you before running it.
 
 ## What you need
@@ -57,7 +59,8 @@ second installs the plugin.
   design rules (`.kicad_dru`) and the schematic (`.kicad_sch`). Also the board's rules file, if there is one
   (`placement/<board>.rules.json`). It never writes the `.kicad_pcb`.
 - **Writes**: its reports, proposals and pictures, in a `placement` folder next to the board
-  (`placement/<board>.<action>.json` and `.png`).
+  (`placement/<board>.<action>.json` and `.png`). `add_rules` also adds to the board's rules file, or makes it if there is
+  none.
 - **Talks to KiCad**: only `apply`, and only to the KiCad running on the same computer, through KiCad's API: the
   official way for other programs to change the board open in KiCad. It changes the board in one step and does not
   save it.
