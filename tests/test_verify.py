@@ -1,7 +1,11 @@
 """Synthetic cases for the verifier (no real boards)."""
+from dataclasses import replace
+
 from shapely.geometry import box
 
+from kicad_placement.actions import problems
 from kicad_placement.model import Footprint, Pad, Board
+from kicad_placement.silk import Silk, Text
 from kicad_placement.verify import verify
 
 
@@ -39,6 +43,18 @@ def test_overlap_and_edge():
     r = verify(p).summary()
     assert r["overlaps"] == 1                      # C1 steps on the IC
     assert r["edge"] == 1                          # C2 has copper closer than 0.5 mm to the edge
+
+
+def test_silkscreen_clashes_are_told_apart_from_the_score():
+    """F97: they are counted, but a text out of place does not make a placement worse than another."""
+    text = Text("C1", 0.0, -1.4, 0.0, "F", 1.0, 1.0, 0.15)
+    c1 = replace(_cap("C1", 20, 11.4, vcc_right=False), silk=Silk(text))
+    c2 = replace(_cap("C2", 20, 10, vcc_right=False), silk=Silk(openings={"F": box(-1.1, -0.3, 1.1, 0.3)}))
+    r = verify(_board(_ic(), c1, c2))
+    hidden = verify(_board(_ic(), replace(c1, silk=Silk()), c2))
+    assert r.silk == [{"ref": "C1", "with": "C2", "what": "pads"}] and r.summary()["silk_clashes"] == 1
+    assert hidden.summary() == {**r.summary(), "silk_clashes": 0}
+    assert "silkscreen: 1 reference clashes: C1 over the pads of C2" in problems(r)
 
 
 def test_constraints():

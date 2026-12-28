@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .kicad_pcb import read_board
 from .questions import ask
+from .silk import Relocation, relocate
 from .verify import Report, by_ref, verify
 
 
@@ -36,6 +37,11 @@ def _write(res: dict, path: str | Path | None) -> None:
 
 def _before_after(before: dict, after: dict) -> dict:
     return {k: {"before": before[k], "after": v} for k, v in after.items()}
+
+
+def _texts(r: Relocation) -> dict:
+    """F97: the references `apply` will move to another place, and those with none, left clashing."""
+    return {k: by_ref(r.board.footprints[i].ref for i in of) for k, of in (("texts_moved", r.moved), ("texts_no_room", r.no_room))}
 
 
 def measure(board_path, rules: dict | None = None, json_path=None, png_path=None) -> Report:
@@ -72,6 +78,8 @@ def place(board_path, rules: dict | None = None, movable: set[str] | None = None
     were, now = board.by_ref(), new.by_ref()
     doubts = {d["ref"]: d["other"] for d in rep0.decoupling if d["ambiguous"] and asg.get(d["ref"]) == f"{d['ic']}:{d['pin']}"
               and (conservative or (were[d["ref"]].x, were[d["ref"]].y) == (now[d["ref"]].x, now[d["ref"]].y))}
+    texts = relocate(new, board)                                          # F97: as `apply` leaves them
+    new = texts.board
     after = verify(new, {**(rules or {}), "decoupling": asg}, doubts)     # F16: with the placer's assignment
     after.questions = ask(board, rules, after.decoupling, asg, {c.ref for c in placed} | set(no_room), not conservative)   # F92
     before = rep0.summary()
@@ -90,7 +98,7 @@ def place(board_path, rules: dict | None = None, movable: set[str] | None = None
     still = [f["ref"] for f in rows if f["d_mm"] == 0.0 and f["d_deg"] == 0.0]
     res = {"placed": rows, "no_room": no_room, "no_room_why": extra.get("no_room", {}),
            "waiting": extra.get("waiting", {}), "conservative": conservative,
-           "changed": len(rows) - len(still), "unchanged": still,
+           "changed": len(rows) - len(still), "unchanged": still, **_texts(texts),
            "summary": {**_before_after(before, after.summary()),
                        "local_cost": {k: round(sum(c.cost[k] for c in placed if c.cost), 1)
                                       for k in ("before", "after")}},
@@ -107,9 +115,11 @@ def orient(board_path, rules: dict | None = None, only: set[str] | None = None,
     from .orient import orient as _orient
     board = read_board(board_path)
     new, changes = _orient(board, rules, only=only)
+    texts = relocate(new, board)
+    new = texts.board
     before, after = verify(board, rules).summary(), verify(new, rules)
     after.questions = ask(board, rules, after.decoupling)
-    res = {"rotations": [asdict(c) for c in changes], "summary": _before_after(before, after.summary()),
+    res = {"rotations": [asdict(c) for c in changes], **_texts(texts), "summary": _before_after(before, after.summary()),
            "questions": after.questions}
     _write(res, json_path)
     if png_path:
@@ -139,13 +149,15 @@ def add_rules(board_path, new: list[dict], rules_path) -> dict:
 
 
 def apply(board_path, proposal_path, socket: str | None = None, force_routed: bool = False,
-          force_mismatched: bool = False, save_as: str | None = None, json_path=None):
+          force_mismatched: bool = False, save_as: str | None = None, json_path=None, keep_texts: bool = False):
     """Takes the proposal (JSON from `place` or `orient`) to the board open in KiCad, in one commit."""
     from .apply import apply as _apply, connect, read_moves
     moves = read_moves(json.loads(Path(proposal_path).read_text(encoding="utf-8")))
     board = read_board(board_path)
-    kboard = connect(socket).get_board()
-    rep = _apply(board, moves, kboard, force_routed=force_routed, force_mismatched=force_mismatched)
+    kicad = connect(socket)
+    kboard = kicad.get_board()
+    rep = _apply(board, moves, kboard, force_routed=force_routed, force_mismatched=force_mismatched,
+                 keep_texts=keep_texts, version=kicad.get_version().full_version)
     if save_as and rep.commit:
         kboard.save_as(save_as, overwrite=True, include_project=False)
     _write(rep.to_dict(), json_path)
@@ -170,6 +182,15 @@ def who(r: dict) -> str:
     if "refs" in r:                                            # zone
         return _list(r["refs"])
     return "(no parts)"
+
+
+def _over(c: dict) -> str:
+    """What a reference is over, from `silk.clashes`."""
+    if c["what"] == "edge":
+        return "cut by the edge of the board"
+    if c["with"] == c["ref"]:
+        return "over its own pads"
+    return f"over the {'reference' if c['what'] == 'text' else c['what']} of {c['with'] or 'the board'}"
 
 
 def problems(rep: Report, maximum: int = 40) -> list[str]:
@@ -209,6 +230,10 @@ def problems(rep: Report, maximum: int = 40) -> list[str]:
                 pq = r.get("why", {})
                 line += f" ({', '.join(f'{x} {pq[x]}' if x in pq else x for x in r['inside'])})"
             out.append(line)
+    if rep.silk:                                                # F97: one line, the detail is in the JSON
+        found = list(dict.fromkeys(f"{c['ref']} {_over(c)}" for c in rep.silk))
+        out.append(f"silkscreen: {len(found)} reference{'s clash' if len(found) > 1 else ' clashes'}: "
+                   + "; ".join(found[:8]) + ("; …" if len(found) > 8 else ""))
     if len(out) > maximum:
         out = out[:maximum] + [f"… and {len(out) - maximum} more (see the JSON)"]
     return out

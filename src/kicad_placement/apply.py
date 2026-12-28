@@ -58,6 +58,17 @@ Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: savi
    end. KiCad 10 drops it when the footprint is updated (11, already when it opens the board): the shape is the same, and
    it does not count as a change. But the library still has it, so the DRC may tell the footprint from it: it goes in
    `library_mismatch_risk`.
+7. Reference texts (F97): they travel with their part, and end over the pads and the silkscreen of its new neighbours. The
+   ones that clash because of what has moved get another place next to their part (silk.py), in the same commit; so does
+   that of a part that stays, if a part that has moved is now under it. They are looked for on the board as KiCad has it:
+   a text moved, hidden or locked by hand since the file was saved counts as it is now. Not touched: the hidden and the
+   locked ones, and those of a locked or repeated part. Left where they were, and listed (`texts_no_room`), those with no
+   place: they are neither hidden nor made smaller. `keep_texts` moves none.
+   KiCad 11.0.0-rc1 (and 10.99 before 15-12-2026) saves every text of a footprint that comes through the API at the angle
+   of its part, whatever it is sent and whatever it answers when asked: `PCB_TEXT::Deserialize` leaves the angle that is
+   saved, relative to the part, at 0. It happens to a part sent as it was, too. KiCad 10 does not have that angle, and
+   KiCad mended it on 15-12 (b29b6329): with 10.99 of 17-12 what is saved is what was sent. Nothing sent through the API
+   gets round it, so with that version `warnings` names the references that will be saved turned a quarter.
 
 kipy is only imported in here: the rest of the package does not depend on KiCad.
 """
@@ -66,14 +77,16 @@ from __future__ import annotations
 import math
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .barriers import _on_layer
 from .model import Footprint, Board
+from .silk import Text, relocate
 
 TOL_MM = 0.001          # 1 µm
 TOL_DEG = 0.01
+TURNS_TEXTS = "11.0.0-rc1"      # the KiCad that saves the texts at another angle: point 7
 
 
 @dataclass
@@ -98,6 +111,8 @@ class Report:
     lost_models: list[str] = field(default_factory=list)        # without their 3D models after the commit (F17)
     changed_footprints: list[str] = field(default_factory=list)  # the footprint, seen from the part, is not the same (F27)
     library_mismatch_risk: list[str] = field(default_factory=list)  # turned to or from a non-90° angle: point 2; or 6
+    texts_moved: list[str] = field(default_factory=list)        # references with another place next to their part (F97)
+    texts_no_room: list[str] = field(default_factory=list)      # and those with none, left clashing
     warnings: list[str] = field(default_factory=list)
     commit: str = ""
     max_deviation_um: float = 0.0                               # read-back check, pad by pad
@@ -311,11 +326,37 @@ def connected_tracks(board: Board, h: Footprint) -> int:
     return n
 
 
+def _reference(f, h: Footprint) -> Text | None:
+    """The reference text of `h` as KiCad has it: it may have been moved or hidden by hand since the file was saved."""
+    from kipy.board_types import BoardLayer
+    t, was = f.reference_field, h.silk.reference if h.silk else None
+    side = {BoardLayer.BL_F_SilkS: "F", BoardLayer.BL_B_SilkS: "B"}.get(t.layer)
+    if was is None or side is None or not t.visible:
+        return None
+    return replace(was.moved_to(h, *_mm(t.text.position), t.text.attributes.angle), side=side, locked=t.text.locked)
+
+
+def _live(board: Board, kicad: dict, duplicated: list[str]) -> Board:
+    """The board of the file with its parts and their references where KiCad has them. A repeated part, as in the file and
+    locked: it is not known which is which."""
+    fps = []
+    for h in board.footprints:
+        if h.ref in duplicated:
+            fps.append(replace(h, locked=True))
+        elif (f := kicad.get(h.ref)) is not None:
+            if _mismatch(f, h) is not None:
+                h = h.move_to(*_mm(f.position), f.orientation.degrees)
+            silk = replace(h.silk, reference=_reference(f, h)) if h.silk else None
+            fps.append(replace(h, silk=silk, locked=f.locked))
+    return replace(board, footprints=fps)
+
+
 def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, force_mismatched: bool = False,
-          message: str | None = None) -> Report:
+          message: str | None = None, keep_texts: bool = False, version: str = "") -> Report:
     """Applies `moves` to the board open in KiCad (`kboard`, from kipy) in one commit. `board`: the model of the file.
     `force_routed`: accept that parts leave their tracks behind. `force_mismatched`: accept that the open board is not
-    the one in the file."""
+    the one in the file. `keep_texts`: the reference texts stay where they are from their part, even if they clash.
+    `version`: KiCad's, in full."""
     from kipy.geometry import Vector2
 
     rep = Report()
@@ -349,6 +390,12 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
 
     # 2) move and rotate, in one commit
     changed, expected, graphics, models, shapes, twice = [], {}, {}, {}, {}, {}
+    lost, live = set(), None if keep_texts else _live(board, kicad, rep.duplicated)
+
+    def note(ref: str, f) -> None:
+        """What the read-back check compares it with."""
+        graphics[ref], models[ref], shapes[ref], twice[ref] = _graphics(f), len(f.definition.models), _shape(f), _closed_twice(f)
+
     for m in moves:
         f, h = kicad.get(m.ref), model.get(m.ref)
         if m.ref in rep.duplicated:
@@ -364,10 +411,7 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
         if _mismatch(f, new) is None:
             rep.unchanged.append(m.ref)
             continue
-        graphics[m.ref] = _graphics(f)
-        models[m.ref] = len(f.definition.models)
-        shapes[m.ref] = _shape(f)
-        twice[m.ref] = _closed_twice(f)
+        note(m.ref, f)
         by_hand = m.ref not in replaced and _mismatch(f, h) is not None
         was_x, was_y = _mm(f.position)
         f.position = Vector2.from_xy(round(x * 1e6), round(y * 1e6))     # position first: the rotation is about it
@@ -375,6 +419,7 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
         turned = _angle_diff(m.angle, before) > TOL_DEG
         if turned and (n := _set_rotation(f, m.angle)):
             rep.warnings.append(f"{m.ref}: not touched, kipy loses {n} items of the footprint when rotating it")
+            lost.add(m.ref)
             continue                                         # only the local copy was changed: it is not sent
         changed.append(f)
         expected[m.ref] = new
@@ -385,15 +430,40 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
             rep.library_mismatch_risk.append(f"{m.ref}: {before % 360:g}° → {m.angle % 360:g}°")
     if not changed:
         return rep
+    rep.applied = sorted(expected)
+
+    # 2b) the references that clash where their parts are now, in the same commit
+    texts = {}
+    if live is not None:
+        there = [replace(expected[h.ref], silk=h.silk) if h.ref in expected else
+                 replace(h, locked=True) if h.ref in lost else h for h in live.footprints]
+        found = relocate(replace(live, footprints=there), live)
+        rep.texts_moved, rep.texts_no_room = (sorted(found.board.footprints[i].ref for i in of)
+                                              for of in (found.moved, found.no_room))
+        for h in (found.board.footprints[i] for i in found.moved):
+            f = kicad[h.ref]
+            if h.ref not in expected:                        # its part stays: only the text moves
+                note(h.ref, f)
+                changed.append(f)
+                expected[h.ref] = h
+            x, y, angle = texts[h.ref] = h.silk.reference.on_board(h)
+            t = f.reference_field.text
+            t.position = Vector2.from_xy(round(x * 1e6), round(y * 1e6))
+            t.attributes.angle = angle
     c = kboard.begin_commit()
     try:
         kboard.update_items(changed)
     except Exception:
         kboard.drop_commit(c)
         raise
-    rep.commit = message or f"placement: {len(changed)} parts"
+    rep.commit = message or f"placement: {len(rep.applied)} parts"
     kboard.push_commit(c, rep.commit)
-    rep.applied = sorted(expected)
+    if version == TURNS_TEXTS:
+        quarter = [ref for ref in sorted(expected) if (t := kicad[ref].reference_field).visible
+                   and _angle_diff(2 * t.text.attributes.angle, 2 * expected[ref].angle) > TOL_DEG]     # at 180° it reads the same
+        if quarter:
+            rep.warnings.append(f"KiCad {version} saves these references turned to the angle of their part, and they may "
+                                f"clash: {', '.join(quarter)} (its own fault, mended for the final 11.0.0; KiCad 10 is fine)")
 
     # 3) read-back check: pads read again against the model
     after = {_ref(f): f for f in kboard.get_footprints() if _ref(f) in expected}
@@ -404,6 +474,11 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
             continue
         if (d := _mismatch(f, h)) is not None:
             rep.failures.append(d)
+        if ref in texts:
+            (x, y), angle = _mm(f.reference_field.text.position), f.reference_field.text.attributes.angle
+            if math.dist((x, y), texts[ref][:2]) > TOL_MM or _angle_diff(angle, texts[ref][2]) > TOL_DEG:
+                rep.failures.append(f"{ref}: its reference, in ({x:.3f}, {y:.3f}) {angle:g}°, not in "
+                                    f"({texts[ref][0]:.3f}, {texts[ref][1]:.3f}) {texts[ref][2]:g}°")
         if (g := _graphics(f)) != graphics[ref]:
             rep.failures.append(f"{ref}: graphics per layer {dict(graphics[ref])} → {dict(g)}")
         if (n := len(f.definition.models)) < models[ref]:

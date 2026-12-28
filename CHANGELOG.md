@@ -9,6 +9,20 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ## [Unreleased]
 
+### Added
+
+- **`apply` moves the reference texts that would clash on the silkscreen.** They travel with their part and ended over the
+  pads and the texts of the new neighbours: on the two public boards, placed from scratch, KiCad's DRC gave 64 and 73
+  clashes of references, and now none. The new place is next to the part, in the same change (one Ctrl+Z). Hidden and
+  locked texts are not touched, nor are the clashes there were between parts that have not moved. The ones moved are
+  listed in `texts_moved`. The ones with no place are left as they were, in `texts_no_room`. With `--keep-texts`
+  (`keep_texts` in the server) no text is moved (F97).
+- `measure` counts the references over pads, over other silkscreen or cut by the edge of the board, as `silk_clashes`, and
+  names them in the problems. `place` and `orient` count them as `apply` will leave them. They do not change the score
+  (F97).
+- With KiCad 11.0.0-rc1, `apply` warns of the references that it will save turned to the angle of their part. It is a fault
+  of that version, mended for the final 11.0.0 (F97).
+
 ## [0.1.0a30] - 2026-12-28
 
 ### Added

@@ -4,11 +4,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import numpy as np
 from shapely.geometry import Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely import affinity
+
+if TYPE_CHECKING:
+    from .silk import Silk
 
 TRACK = 0.2                # mm: width of KiCad's Default net class (when there is no .kicad_pro)
 VIA = 0.6                  # mm: diameter of its vias
@@ -115,6 +119,7 @@ class Footprint:
                                  # (verify.mark_homes): (its pad, IC, pin of the IC, why) of a part that goes at a pin (also F77)
     twins: tuple = field(default=(), compare=False)   # F64: the two series parts of a differential pair, placed as this
                                  # one: (the part as it was, its site from here with this at 0°, its turn); see pairs.py
+    silk: "Silk | None" = field(default=None, repr=False, compare=False)   # F97: its texts, in its own coordinates (silk.py)
     _boxes: dict = field(default_factory=dict, init=False, repr=False, compare=False)   # cache per margin
 
     @property
@@ -342,6 +347,8 @@ class Board:
     min_track: float = 0.0                                          # the board's narrowest track (mm), from the .kicad_pro
     via: float = VIA                                                # via diameter of the Default net class (mm), from the .kicad_pro
     min_via: float = 0.0                                            # the board's smallest via (mm), from the .kicad_pro
+    silk: "Silk | None" = field(default=None, repr=False)            # F97: the board's own texts and drawings (silk.py)
+    silk_clearance: float = 0.0                                     # its least silkscreen clearance (mm), from the .kicad_pro
     routing_marked: bool = False                                    # Track.owners and Via.owners already computed
     routed_pads: frozenset = frozenset()                            # (net, x, y) of the pads then: what the tracks were laid for
 

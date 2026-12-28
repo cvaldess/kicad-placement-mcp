@@ -41,6 +41,7 @@ class Report:
     switch: list[dict] = field(default_factory=list)        # converters' switch nodes, pin → inductor (F47)
     loops: list[dict] = field(default_factory=list)         # converters' input and output loops, to their ground (F49)
     protections: list[dict] = field(default_factory=list)   # ESD and surge ones, to where their line comes in (F79)
+    silk: list[dict] = field(default_factory=list)          # references over pads or other silkscreen (silk.py, F97)
     questions: list[dict] = field(default_factory=list)     # what the board does not tell (questions.py, F92)
     warnings: list[str] = field(default_factory=list)
 
@@ -71,6 +72,7 @@ class Report:
             "protections_far": sum(1 for d in self.protections if d["far"]),
             "switch_node_mm": max((d["mm"] for d in self.switch), default=0.0),
             "loop_mm": max((d["input_mm"] for d in self.loops if d["input_mm"] is not None), default=0.0),
+            "silk_clashes": len(self.silk),
         }
         r["score"] = round(WEIGHTS["overlap"] * r["overlaps"] + WEIGHTS["overlap_mm2"] * r["overlap_mm2"]
                            + WEIGHTS["edge"] * r["edge"] + WEIGHTS["blocked"] * r["decoupling_blocked"]
@@ -116,6 +118,9 @@ def verify(board: Board, rules: dict | None = None, doubts: dict | None = None) 
     rep.switch = switch_nodes(board)
     rep.loops = converter_loops(board)
     rep.protections = protections(board)
+    from .silk import clashes
+    loose = {c["ref"] for c in rep.edge if c.get("unplaced")}    # F32: nothing to say of where they are yet
+    rep.silk = [c for c in clashes(board) if c["ref"] not in loose and c["with"] not in loose]
     from .kicad_pcb import OUTLINE_WARNINGS, outline_warning    # the reader's speak of the board as read: measure the current one
     rep.warnings = empty_warning(board) or \
         [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \

@@ -117,7 +117,7 @@ def _kicad(board: Board, moved: dict | None = None):
 def _kicad_that_applies(board: Board, moved: dict | None = None):
     """Like `_kicad`, but with kipy's own footprints (pads only) and it takes the commit. `where(ref)`: where KiCad has
     the part now."""
-    from kipy.board_types import FootprintInstance, Pad as KiPad
+    from kipy.board_types import BoardLayer, FootprintInstance, Pad as KiPad
     from kipy.geometry import Angle, Vector2
 
     def footprint(h):
@@ -128,6 +128,13 @@ def _kicad_that_applies(board: Board, moved: dict | None = None):
             pad = KiPad()
             pad.number, pad.position = p.number, Vector2.from_xy(round(p.x * 1e6), round(p.y * 1e6))
             fp.definition.add_item(pad)
+        if h.silk and h.silk.reference:                                    # F97: and their reference texts
+            x, y, angle = h.silk.reference.on_board(h)
+            fp.reference_field.visible = True
+            fp.reference_field.layer = BoardLayer.BL_F_SilkS if h.silk.reference.side == "F" else BoardLayer.BL_B_SilkS
+            fp.reference_field.text.position = Vector2.from_xy(round(x * 1e6), round(y * 1e6))
+            fp.reference_field.text.attributes.angle = angle
+            fp.reference_field.text.locked = h.silk.reference.locked
         return fp
 
     here = {h.ref: footprint(h.move_to(*moved[h.ref]) if h.ref in (moved or {}) else h) for h in board.footprints}
@@ -187,7 +194,10 @@ def test_m1_conservative_by1515():
     # F4: the "near" C19–D3 is fixed by moving only C19 (the least tied one: D3 also goes with J7); D3 stays
     assert "D3" in res["unchanged"] and rows["C19"]["d_mm"] < 6, rows["C19"]
     assert all(rows[r]["d_mm"] == 0 and rows[r]["d_deg"] == 0 for r in res["unchanged"])
-    assert actions.problems(rep) == []
+    # F97: two pairs whose boxes touched on the designer's board, between parts that stay: told, not touched (the DRC does
+    # not give them: the strokes miss each other by less than 0.12 mm)
+    assert actions.problems(rep) == [
+        "silkscreen: 2 references clash: C10 over the reference of U5; R20 over the reference of C16"]
     # F14: what moves "because it gains" lowers its own cost (the same calculation it is decided with)
     assert all(c["cost"]["after"] <= c["cost"]["before"] + 0.05 for c in res["placed"] if "gains" in c["reason"])
 
@@ -5293,3 +5303,243 @@ def test_f95_a_board_just_updated_with_an_ic_still_outside():
     assert rep["waiting"] and set(rep["waiting"].values()) == {"U1 is not placed yet"}
     assert not {c.ref for c in listing} & rep["waiting"].keys()
     assert not any("U1:" in c.reason for c in listing)
+
+
+# ------------------------------------------------------------------ F97
+
+def _f97_part(ref, x, y, text=(0.0, -1.4), angle=0.0, text_angle=0.0, side="F", drawing=None, locked=False, text_locked=False):
+    """A chip 0603, with its reference above it unless `text` says otherwise (None: hidden). `drawing`: its silkscreen."""
+    from kicad_placement.silk import Silk, Text
+    h = Footprint(ref, "100n", "C_0603", 0.0, 0.0, 0.0, side, [_pad("1", -0.8, 0, "A", w=0.8, h=0.9), _pad("2", 0.8, 0, "B", w=0.8, h=0.9)],
+                  box(-1.5, -0.75, 1.5, 0.75), locked=locked)
+    silk = Silk(Text(ref, *text, text_angle, side, 1.0, 1.0, 0.15, locked=text_locked) if text else None,
+                graphics={side: drawing} if drawing is not None else {},
+                openings={side: box(-1.2, -0.45, -0.4, 0.45).union(box(0.4, -0.45, 1.2, 0.45))}, body=box(-0.8, -0.4, 0.8, 0.4))
+    return replace(h, silk=silk).move_to(x, y, angle)
+
+
+def _f97_board(*parts, silk=None):
+    return Board("f97.kicad_pcb", "", list(parts), box(0, 0, 30, 30), silk=silk)
+
+
+def _f97_moved(board, **where):
+    return replace(board, footprints=[h.move_to(*where[h.ref]) if h.ref in where else h for h in board.footprints])
+
+
+def _f97_told(board):
+    from kicad_placement.silk import clashes
+    return {(c["ref"], c["with"], c["what"]) for c in clashes(board)}
+
+
+def _f97_text(board, ref):
+    h = board.by_ref()[ref]
+    return pytest.approx(h.silk.reference.on_board(h))
+
+
+def test_f97_what_a_reference_clashes_with():
+    """As KiCad's DRC tells them: pads (its own too), silkscreen, another text and the edge of the board; on its side."""
+    from shapely.affinity import translate
+    from kicad_placement.silk import Silk, Text
+    line_ = LineString([(-1, 0), (1, 0)]).buffer(0.06)
+    r1 = _f97_part("R1", 10, 10)                                             # its reference, from y 8.0 to 9.2
+    assert _f97_told(_f97_board(r1)) == set()
+    assert _f97_told(_f97_board(r1, _f97_part("R2", 10, 8.6, text=None))) == {("R1", "R2", "pads")}
+    assert _f97_told(_f97_board(r1, _f97_part("R2", 10, 8.6, text=None, side="B"))) == set()
+    assert _f97_told(_f97_board(_f97_part("R1", 10, 10, text=(0.8, 0.0)))) == {("R1", "R1", "pads")}
+    assert _f97_told(_f97_board(r1, _f97_part("R2", 10, 7.2, text=(0.3, 1.4)))) == {("R1", "R2", "text")}
+    far = _f97_part("R2", 10, 5, text=None, drawing=translate(line_, 0, 3.6))
+    assert _f97_told(_f97_board(r1, far)) == {("R1", "R2", "silkscreen")}
+    assert _f97_told(_f97_board(r1, silk=Silk(texts=(Text("REV A", 11.0, 8.6, 0.0, "F", 1.0, 1.0, 0.15),)))) == {("R1", "", "silkscreen")}
+    assert _f97_told(_f97_board(_f97_part("R1", 10, 1.4))) == {("R1", "", "edge")}
+    # over a line of its own part: it goes wherever the part goes, and no placement makes it or mends it
+    assert _f97_told(_f97_board(_f97_part("R1", 10, 10, drawing=translate(line_, 0, -1.4)))) == set()
+
+
+def test_f97_a_logo_that_crosses_itself(tmp_path):
+    """The outlines of a logo on a private board cross themselves, and shapely cannot join them as they are: reading the
+    board, and so every command, ended in an error."""
+    zigzag = "(xy 0 0) (xy 4 0) (xy 4 4) (xy 0 4) (xy 0 0) (xy 1 1) (xy 1 3) (xy 3 1) (xy 3 3) (xy 1 1)"
+    logo = "".join(f'(gr_poly (pts {pts}) (stroke (width 0) (type solid)) (fill yes) (layer "F.SilkS"))' for pts in (
+        zigzag, "(xy 2 2) (xy 6 6) (xy 6 2) (xy 2 6)", "(xy 1 2) (xy 5 2) (xy 1 2.5) (xy 5 2.5)"))
+    f = tmp_path / "logo.kicad_pcb"
+    f.write_text(f'(kicad_pcb (version 20241229) (generator "test") {logo})', encoding="utf-8")
+    drawn = read_board(f).silk.graphics["F"]
+    assert drawn.is_valid and drawn.area > 0 and drawn.bounds == (0, 0, 6, 6)
+
+
+def test_f97_parts_not_placed_yet_have_no_clashes():
+    """F32: a board just updated from its schematic has its new parts in rows below it, each on the text of the next. That
+    says nothing of the placement."""
+    row = [_f97_part(f"R{n}", 5 + n, 40) for n in (1, 2, 3)]
+    assert _f97_told(_f97_board(*row)) and verify(_f97_board(*row)).silk == []
+    placed = _f97_board(_f97_part("R1", 10, 10, text=(0.8, 0.0)), *row[1:])
+    assert [(c["ref"], c["with"]) for c in verify(placed).silk] == [("R1", "R1")]
+
+
+@pytest.mark.parametrize("width", [0.0, 0.3])
+def test_f97_the_clearance_of_the_silkscreen(width):
+    """The board's own, from the .kicad_pro: 0.2 mm from the ink to the pad is a clash if it asks for 0.3."""
+    board = _f97_board(_f97_part("R1", 10, 10), _f97_part("R2", 10, 7.35, text=None))
+    assert _f97_told(replace(board, silk_clearance=width)) == ({("R1", "R2", "pads")} if width else set())
+
+
+def test_f97_a_part_takes_its_reference_onto_its_neighbour():
+    """R1 goes just below R2, and its reference falls on R2's pads: it gets another place, and R2 keeps its own."""
+    from kicad_placement.silk import relocate
+    board = _f97_board(_f97_part("R1", 20, 20), _f97_part("R2", 10, 10))
+    new = _f97_moved(board, R1=(10, 11.6, 0))
+    assert _f97_told(new) == {("R1", "R2", "pads")}
+    found = relocate(new, board)
+    assert (found.moved, found.no_room) == ((0,), ()) and _f97_told(found.board) == set()
+    r1 = found.board.by_ref()["R1"]
+    x, y, angle = r1.silk.reference.on_board(r1)
+    assert math.dist((x, y), (r1.x, r1.y)) < 3 and angle % 90 == 0 and (r1.x, r1.y, r1.angle) == (10, 11.6, 0)
+    assert found.board.by_ref()["R2"].silk == board.by_ref()["R2"].silk
+    assert relocate(found.board, found.board).moved == ()                    # and once there, it stays
+
+
+def test_f97_a_part_that_stays_with_another_under_its_reference():
+    """R2 has not moved, but R1 is now under its reference."""
+    from kicad_placement.silk import relocate
+    board = _f97_board(_f97_part("R1", 20, 20, text=None), _f97_part("R2", 10, 10))
+    new = _f97_moved(board, R1=(10, 8.5, 0))
+    found = relocate(new, board)
+    assert _f97_told(new) == {("R2", "R1", "pads")} and found.moved == (1,) and _f97_told(found.board) == set()
+
+
+def test_f97_what_was_there_is_not_touched():
+    """R3 and R4 clashed before, and none of them moves: theirs is the user's. Nor is a text that does not clash."""
+    from kicad_placement.silk import relocate
+    board = _f97_board(_f97_part("R1", 20, 20), _f97_part("R3", 10, 10), _f97_part("R4", 10, 8.6))
+    new = _f97_moved(board, R1=(20, 22, 0))
+    found = relocate(new, board)
+    assert _f97_told(board) == {("R3", "R4", "pads")} == _f97_told(found.board)
+    assert (found.moved, found.no_room) == ((), ()) and found.board.by_ref()["R1"].silk == board.by_ref()["R1"].silk
+    assert relocate(board, board).moved == ()
+
+
+@pytest.mark.parametrize("how", [{"text": None}, {"text_locked": True}, {"locked": True}])
+def test_f97_hidden_and_locked_ones_stay(how):
+    from kicad_placement.silk import relocate
+    board = _f97_board(_f97_part("R1", 20, 20), _f97_part("R2", 10, 10, **how))
+    found = relocate(_f97_moved(board, R1=(10, 8.4, 0)), board)
+    assert 1 not in found.moved + found.no_room and found.board.by_ref()["R2"].silk == board.by_ref()["R2"].silk
+
+
+def test_f97_with_no_room_it_stays_and_is_told():
+    """In the middle of a big pad there is no place 2 mm around: neither hidden nor made smaller, it goes with its part."""
+    from kicad_placement.silk import relocate
+    pad = replace(_f97_part("J1", 10, 10, text=None), pads=[_pad("1", 10, 10, "C", w=16, h=16)])
+    pad = replace(pad, silk=replace(pad.silk, openings={"F": box(-8, -8, 8, 8)}, body=None))
+    board = _f97_board(_f97_part("R1", 25, 25), pad)
+    found = relocate(_f97_moved(board, R1=(10, 10, 90)), board)
+    assert (found.moved, found.no_room) == ((), (0,))
+    assert found.board.by_ref()["R1"].silk == board.by_ref()["R1"].silk
+
+
+def test_f97_a_text_makes_way_for_another():
+    """R1, between two wide parts, has only one place left, and the text of R2 takes it: R2's goes to another."""
+    from kicad_placement.silk import relocate
+    parts = [_f97_part(f"R{k}", 3 + 2.6 * k, 25) for k in range(1, 9)]
+    board = _f97_board(*parts)
+    new = _f97_moved(board, **{f"R{k}": (10 + 3.05 * (k % 3), 10 + 1.55 * (k // 3), 0) for k in range(1, 9)})
+    found = relocate(new, board)                                             # 3 × 3, 0.05 mm between the courtyards
+    assert len(_f97_told(new)) >= 5 and found.no_room == () and _f97_told(found.board) == set()
+
+
+def test_f97_the_order_of_the_footprints_does_not_matter():
+    """The placer returns them in another order, and apply reads them in the board's: both have to say the same."""
+    from kicad_placement.silk import relocate
+    board = _f97_board(*(_f97_part(f"R{k}", 3 + 2.6 * k, 25) for k in range(1, 9)))
+    new = _f97_moved(board, **{f"R{k}": (10 + 3.05 * (k % 3), 10 + 1.55 * (k // 3), 0) for k in range(1, 9)})
+    one, other = relocate(new, board), relocate(replace(new, footprints=new.footprints[::-1]), board)
+    assert one.moved == other.moved and all(_f97_text(one.board, h.ref) == h.silk.reference.on_board(h) for h in other.board.footprints)
+
+
+def _f97_case():
+    board = _f97_board(_f97_part("R1", 20, 20), _f97_part("R2", 10, 10), _f97_part("R3", 25, 5))
+    return board, [Move("R1", 90.0, 10.0, 8.0)]
+
+
+def test_f97_apply_moves_the_texts_in_the_same_commit():
+    """R1 goes on the reference of R2, which stays: R2 is sent too, with its text in another place, in the one commit."""
+    from kicad_placement.silk import relocate
+    board, moves = _f97_case()
+    kboard = _kicad_that_applies(board)
+    rep = apply(board, moves, kboard)
+    found = relocate(_f97_moved(board, R1=(10, 8, 90)), board)
+    assert rep.ok and rep.applied == ["R1"] and "R2" in rep.texts_moved and rep.texts_no_room == []
+    assert rep.texts_moved == sorted(found.board.footprints[i].ref for i in found.moved) and _f97_told(found.board) == set()
+    assert kboard.commits == ["placement: 1 parts"] and kboard.where("R2") == pytest.approx((10, 10, 0))
+    for f in kboard.get_footprints():
+        t = f.reference_field.text
+        assert _f97_text(found.board, t.value) == (t.position.x / 1e6, t.position.y / 1e6, t.attributes.angle % 360)
+
+
+def test_f97_apply_can_leave_the_texts():
+    board, moves = _f97_case()
+    kboard = _kicad_that_applies(board)
+    rep = apply(board, moves, kboard, keep_texts=True)
+    assert rep.ok and rep.applied == ["R1"] and rep.texts_moved == rep.texts_no_room == []
+    r2 = next(f for f in kboard.get_footprints() if f.reference_field.text.value == "R2")
+    assert (r2.reference_field.text.position.x, r2.reference_field.text.position.y) == (10_000_000, 8_600_000)
+
+
+@pytest.mark.parametrize("hand", ["hidden", "locked", "moved"])
+def test_f97_apply_looks_at_the_texts_as_kicad_has_them(hand):
+    """Hidden, locked or taken away by hand in KiCad since the file was saved: that of R2 is not touched."""
+    from kipy.geometry import Vector2
+    board, moves = _f97_case()
+    kboard = _kicad_that_applies(board)
+    r2 = next(f for f in kboard.get_footprints() if f.reference_field.text.value == "R2")
+    if hand == "hidden":
+        r2.reference_field.visible = False
+    elif hand == "locked":
+        r2.reference_field.text.locked = True
+    else:
+        r2.reference_field.text.position = Vector2.from_xy(10_000_000, 11_400_000)
+    kboard.update_items([r2])
+    rep = apply(board, moves, kboard)
+    assert rep.ok and rep.applied == ["R1"] and "R2" not in rep.texts_moved + rep.texts_no_room
+
+
+def test_f97_apply_reads_the_texts_back():
+    """If KiCad does not leave a text where it was sent, `apply` says so."""
+    from kipy.geometry import Vector2
+    board, moves = _f97_case()
+    kboard = _kicad_that_applies(board)
+    update = kboard.update_items
+
+    def elsewhere(items):
+        for f in items:
+            if f.reference_field.text.value == "R2":
+                f.reference_field.text.position = Vector2.from_xy(1_000_000, 1_000_000)
+        update(items)
+
+    kboard.update_items = elsewhere
+    rep = apply(board, moves, kboard)
+    assert not rep.ok and [x.split(":")[0] for x in rep.failures] == ["R2"] and "its reference, in (1.000, 1.000)" in rep.failures[0]
+
+
+@pytest.mark.parametrize("version, told", [("11.0.0-rc1", True), ("11.0.0", False), ("10.0.9", False)])
+def test_f97_the_release_candidate_turns_the_texts(version, told):
+    """KiCad 11.0.0-rc1 saves the texts that come through the API at the angle of their part (`PCB_TEXT::Deserialize`),
+    and says they are as they were sent: only a warning can tell. The reference of R1 goes across its part; that of R2,
+    along it."""
+    board, moves = _f97_case()
+    board = replace(board, footprints=[_f97_part("R1", 20, 20, text_angle=90.0)] + board.footprints[1:])
+    rep = apply(board, moves, _kicad_that_applies(board), version=version)
+    turned = [a for a in rep.warnings if "saves these references turned" in a]
+    assert rep.ok and bool(turned) is told and (not told or turned[0].split(": ")[1].startswith("R1 ("))
+
+
+@pytest.mark.parametrize("path, conservative", [pytest.param(BY, False, marks=missing_by), pytest.param(BY, True, marks=missing_by),
+                                                pytest.param(INA, False, marks=missing_ina), pytest.param(INA, True, marks=missing_ina)])
+def test_f97_the_public_boards(path, conservative):
+    """From scratch, KiCad's DRC gave 64 and 73 clashes of references; in conservative, 1 and 5 new ones. Now, those that
+    were there: two of BY1515 between parts that stay."""
+    from kicad_placement.silk import clashes
+    before = clashes(read_board(path))
+    res, after = actions.place(path, actions.read_rules(RULES_BY) if path == BY else None, conservative=conservative)
+    assert res["texts_moved"] and res["texts_no_room"] == [] and res["summary"]["silk_clashes"]["after"] == len(after.silk)
+    assert after.silk == [] if not conservative else all(c in before for c in after.silk)

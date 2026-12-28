@@ -7,16 +7,18 @@ import os
 import shutil
 import subprocess
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from kicad_placement.apply import read_moves
 from kicad_placement.kicad_pcb import read_board
+from kicad_placement.silk import relocate
 from boards import BY1515
 
 ROOT = Path(__file__).parent.parent
-IMAGE = os.environ.get("KICAD_PLACEMENT_TEST_IMAGE", "kicad-placement-test:nightly-20261027")   # or another to try
+IMAGE = os.environ.get("KICAD_PLACEMENT_TEST_IMAGE", "kicad-placement-test:nightly-20261217")   # or another to try
 
 
 def test_read_moves():
@@ -53,6 +55,10 @@ def test_cli_says_what_it_applied(tmp_path, capsys):
     assert capsys.readouterr().out.splitlines() == [
         "does not match the file: Q4: in KiCad (92.500, 58.000) 180°, in the file (90.500, 58.000) 180°",
         "applied 0, unchanged 0; refused, nothing applied (--force-mismatched to apply anyway); NOT ok"]
+    _applied(Report(applied=["C8"], texts_moved=["C8", "R2"], texts_no_room=["R7"], commit="placement: 1 parts"), proposal)     # F97
+    assert capsys.readouterr().out.splitlines()[1:3] == [
+        "reference texts moved, so as not to clash: C8, R2",
+        "no place for their reference text next to them, left clashing: R7"]
 
 
 def test_f17_rotating_keeps_the_3d_models(monkeypatch):
@@ -371,6 +377,21 @@ def test_apply_in_headless_kicad(tmp_path):
     for r in at_45:
         assert sum(after[r].values()) == sum(before[r].values()) and not _unmatched(before[r], after[r]), \
             (r, _unmatched(before[r], after[r]))
+
+    # F97: every reference text is saved where `relocate` has it, and nothing else moves. (With a KiCad before 15-12-2026
+    # they are saved at the angle of their part: PCB_TEXT::Deserialize)
+    were = read_board(tmp_path / "board.kicad_pcb")
+    new = replace(were, footprints=[h if (m := moves.get(h.ref)) is None else h.move_to(
+        h.x if m.x is None else m.x, h.y if m.y is None else m.y, m.angle) for h in were.footprints])
+    found = relocate(new, were)
+    assert rep["texts_moved"] == sorted(found.board.footprints[i].ref for i in found.moved) != []
+    assert rep["texts_no_room"] == sorted(found.board.footprints[i].ref for i in found.no_room)
+    for h in found.board.footprints:
+        t, u = h.silk.reference, saved[h.ref].silk.reference
+        assert (t is None) == (u is None), h.ref
+        if t is not None:
+            (x, y, a), (x2, y2, a2) = t.on_board(h), u.on_board(saved[h.ref])
+            assert math.dist((x, y), (x2, y2)) < 2e-3 and abs((a - a2 + 180) % 360 - 180) < 0.01, (h.ref, (x, y, a), (x2, y2, a2))
 
     rep2 = json.loads((tmp_path / "rep2.json").read_text(encoding="utf-8"))
     assert (tmp_path / "rc2").read_text().strip() == "1" and not rep2["ok"] and not rep2["commit"]

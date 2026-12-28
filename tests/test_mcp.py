@@ -11,6 +11,7 @@ import pytest
 from mcp import Client, StdioServerParameters
 
 from kicad_placement.apply import read_moves
+from kicad_placement.kicad_pcb import read_board
 from kicad_placement.mcp_server import server
 from boards import BY1515, BY1515_RULES
 
@@ -36,6 +37,7 @@ def test_tools():
     assert tools["apply"].annotations.destructive_hint is True        # the only one that touches anything: KiCad
     assert all(tools[n].annotations.destructive_hint is False for n in ("measure", "orient", "place", "add_rules"))
     assert tools["apply"].input_schema["required"] == ["board", "proposal"]
+    assert tools["apply"].input_schema["properties"]["keep_texts"]["default"] is False                  # F97
 
 
 @pytest.mark.skipif(not BY1515.exists() or not BY1515_RULES.exists(), reason="missing the BY1515 board or its rules")
@@ -57,6 +59,8 @@ def test_measure_and_place_next_to_the_board(tmp_path):
     r = _data(_call(server, "place", {"board": board, "movable": "R14, C4,C3,R13,C20"}))
     assert len(r["changed"]) + len(r["unchanged"]) + len(r["no_room"]) == 5
     assert not any(p.startswith("barrier") for p in r["problems"])
+    assert m["summary"]["silk_clashes"] == r["summary"]["silk_clashes"]["before"] >= r["summary"]["silk_clashes"]["after"]
+    assert r["texts_no_room"] == [] and set(r["texts_moved"]) <= {h.ref for h in read_board(board).footprints}     # F97
     assert json.loads(Path(r["proposal"]).read_text(encoding="utf-8"))["questions"] == r["questions"]
     moves = read_moves(json.loads(Path(r["proposal"]).read_text(encoding="utf-8")))
     assert sorted(x.ref for x in moves) == sorted([c.split()[0] for c in r["changed"]] + r["unchanged"])

@@ -182,7 +182,7 @@ what is wrong in my placement without moving the rest"* (conservative mode), *"a
 | `place` | proposes positions for the two-pad parts that are not anchors, or only for those you list (`movable`). `conservative` keeps the ones that already comply (one may move up to 0.3 mm if a pad next to it cannot be routed) | no |
 | `orient` | proposes rotations only | no |
 | `add_rules` | adds rules to the board's [rules file](#rules), each with its reason | no |
-| `apply` | takes the last proposal to the board open in KiCad, as one change (one Ctrl+Z). It does not save | yes |
+| `apply` | takes the last proposal to the board open in KiCad, as one change (one Ctrl+Z), and moves the reference texts that would clash. It does not save | yes |
 
 `measure`, `place` and `orient` write their result next to the board, in a `placement/` folder: `<board>.measure.json`,
 `<board>.place.json`, `<board>.orient.json` and a `.png` picture of each, overwritten each time. The JSON of `place`
@@ -212,8 +212,15 @@ Before applying, `apply` checks two things, and applies nothing if one of them f
 - No part to be moved has tracks connected, because the routing would be left behind. `--force-routed` applies anyway.
 
 Accepting one does not accept the other. Afterwards `apply` reads the pads back and checks that every footprint is
-unchanged except for its position. If anything differs, it says so and reports `ok: false`. Parts locked in KiCad are
-not touched: `apply` lists them and still reports `ok`, because locking them was your decision.
+unchanged except for its position and its reference text. If anything differs, it says so and reports `ok: false`. Parts
+locked in KiCad are not touched: `apply` lists them and still reports `ok`, because locking them was your decision.
+
+A reference text (*C8*, *R12*) travels with its part, and may end over the pads or the silkscreen of its new neighbours.
+`apply` moves the ones that clash to another place next to their part, in the same change. It leaves alone the hidden and
+the locked ones, and the clashes there were between parts that have not moved. `texts_moved` lists the ones moved.
+`texts_no_room` lists the ones that have no place: they are left clashing, neither hidden nor made smaller, for you to
+decide. `--keep-texts` moves none. `measure` counts the clashes (`silk_clashes`), and `place` says how many `apply` will
+leave.
 
 ### Command line
 
@@ -224,7 +231,7 @@ kicad-placement measure board.kicad_pcb --png view.png --json measure.json [--ru
 kicad-placement place   board.kicad_pcb --json place.json [--movable C1,C2,R5] [--conservative] [--rules rules.json]
 kicad-placement orient  board.kicad_pcb --json orient.json [--only C8,C10]
 kicad-placement add-rules board.kicad_pcb new.json [--rules rules.json]   # to placement/board.rules.json by default
-kicad-placement apply   board.kicad_pcb place.json [--json apply.json]   # to the board open in KiCad
+kicad-placement apply   board.kicad_pcb place.json [--json apply.json] [--keep-texts]   # to the board open in KiCad
 ```
 
 `new.json` is a list of rules, each with its reason:
@@ -319,7 +326,12 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
   `SMBJ18CA`…) and its line reaches a single connector. If not, tie it with a `near`.
 - A footprint without a courtyard gets an outline assumed from its pads, so an overlap with it may not be real, or one
   may be missed. `measure` says how many there are. To be sure, draw the courtyard in the footprint.
-- Silkscreen is not considered: after applying, move the reference texts that the DRC flags.
+- On the silkscreen, only the reference texts are looked at, and `place` does not leave parts further apart to make room
+  for them. The DRC may still flag a drawing of a footprint over the pad of another part, or a reference over a line of its
+  own footprint.
+- **KiCad 11.0.0-rc1 turns the reference texts**: those of the parts that go through its API are saved at the angle of
+  their part, whatever `apply` sends, and may clash again. It is a fault of that version, already mended for the final
+  11.0.0. `apply` warns and lists them. KiCad 10 is not affected.
 - Parts turned to or from 45° (next to an IC turned 45°) may come out 1 nm off their library footprint when applied
   through KiCad's API, and the DRC may then say they differ from the library. `apply` lists them; if the DRC flags
   them, run Update Footprints from Library on them, without ticking any "Reset". KiCad 10.0.10 and the final
@@ -352,10 +364,10 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F96 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F97 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 865 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 893 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
 - 65 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11

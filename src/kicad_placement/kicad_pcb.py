@@ -9,9 +9,11 @@ from pathlib import Path
 from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize, unary_union
+from shapely.validation import make_valid
 
 from . import sexpr as sx
 from .model import TRACK, VIA, Keepout, Footprint, Pad, Board, Track, Via, Zone, assumed_courtyard, to_absolute
+from .silk import Silk, Text
 
 CRTYD = {"F.CrtYd", "B.CrtYd"}
 N_ARC = 64
@@ -22,7 +24,9 @@ def read_board(path: str | Path) -> Board:
     root = sx.parse(path.read_text(encoding="utf-8"))
     if root[0] != "kicad_pcb":
         raise ValueError(f"{path} is not a kicad_pcb")
-    footprints = [_footprint(n) for n in sx.children(root, "footprint") + sx.children(root, "module")]
+    setup = sx.child(root, "setup")
+    mask = float(sx.value(setup, "pad_to_mask_clearance", 0) or 0) if setup is not None else 0.0
+    footprints = [_footprint(n, mask) for n in sx.children(root, "footprint") + sx.children(root, "module")]
     borders = [g for n in root[1:] if isinstance(n, list) and n and n[0].startswith("gr_")
                for g in _graphic_geometry(n, "Edge.Cuts")]
     for n in sx.children(root, "footprint"):         # cutouts inside footprints
@@ -31,12 +35,14 @@ def read_board(path: str | Path) -> Board:
                   zones=[z for n in sx.children(root, "zone") if (z := _zone(n)) is not None],
                   keepouts=[a for n in sx.children(root, "zone") if (a := _keepout(n)) is not None])
     board.vias, board.tracks = _vias_and_tracks(root)
+    board.silk = _silk(root, "gr_")
     board.warnings += outline_warning(board)
     pro = path.with_suffix(".kicad_pro")
     if pro.exists():
         board.net_class = _net_classes(pro, {p.net for h in footprints for p in h.pads if p.net})
         board.clearances, board.widths = _by_class(pro, "clearance"), _by_class(pro, "track_width")
         (board.track, board.min_track), (board.via, board.min_via) = _sizes(pro)
+        board.silk_clearance = max(0.0, _least(pro).get("min_silk_clearance", 0.0))
     dru = path.with_suffix(".kicad_dru")
     if dru.exists():
         from .dru import clearances
@@ -151,7 +157,7 @@ def _scale(n: sx.Node) -> tuple[float, float]:
     return (float(sc[1]), float(sc[2])) if sc is not None and len(sc) > 2 else (1.0, 1.0)
 
 
-def _footprint(n: sx.Node) -> Footprint:
+def _footprint(n: sx.Node, mask: float = 0.0) -> Footprint:
     x, y, ang = _origin(n)
     layer = sx.value(n, "layer", "F.Cu")
     props = {p[1]: p[2] for p in sx.children(n, "property") if len(p) > 2}
@@ -174,6 +180,7 @@ def _footprint(n: sx.Node) -> Footprint:
         sheet=sx.value(n, "sheetname", "") or props.get("Sheetname", ""),
         sheet_file=sx.value(n, "sheetfile", "") or props.get("Sheetfile", ""),
         path=str(sx.value(n, "path", "") or ""),
+        silk=_silk(n, "fp_", ang, props, mask),
     )
     if missing and pads:
         h.courtyard = assumed_courtyard(h)              # F89
@@ -284,6 +291,84 @@ def arc_points(a, b, c, n: int = N_ARC) -> list[tuple[float, float]]:
     return [(ux + r * math.cos(t0 + sweep * i / n), uy + r * math.sin(t0 + sweep * i / n)) for i in range(n + 1)]
 
 
+# ------------------------------------------------------------------ silkscreen (F97)
+
+def _silk(n: sx.Node, prefix: str, ang: float = 0.0, props: dict | None = None, mask: float = 0.0) -> Silk:
+    """What a footprint, turned `ang`, or the board (`prefix`: "fp_" or "gr_") has on the silkscreen. `mask`: the
+    board's margin of the solder mask around the pads."""
+    reference, texts = None, []
+    graphics, openings, fab = {"F": [], "B": []}, {"F": [], "B": []}, []
+    for g in n[1:]:
+        if not isinstance(g, list) or not g:
+            continue
+        if g[0] in ("property", prefix + "text"):
+            named = g[0] == "property" or g[1] in ("reference", "value", "user")          # (kind) (text), or only the text
+            if (t := _text(g, g[2] if named and len(g) > 2 else g[1], ang, props or {}, prefix == "fp_")) is None:
+                continue
+            if g[0] == "property" and g[1] == "Reference" or prefix == "fp_" and g[1] == "reference":
+                reference = t
+            else:
+                texts.append(t)
+        elif g[0].startswith(prefix):
+            layers = [sx.value(g, "layer")] if sx.child(g, "layer") is not None else (sx.child(g, "layers") or [""])[1:]
+            for layer in layers:
+                if layer in ("F.SilkS", "B.SilkS", "F.Mask", "B.Mask"):
+                    (graphics if layer.endswith("SilkS") else openings)[layer[0]] += _drawn(g)
+                elif layer in ("F.Fab", "B.Fab"):
+                    fab += _graphic_geometry(g, layer)
+        elif g[0] == "pad" and prefix == "fp_":
+            p = _pad(g, 0.0, 0.0, 0.0)
+            p.angle -= ang
+            margin = next((float(v) for m in (g, n) if (v := sx.value(m, "solder_mask_margin")) is not None), mask)
+            for side in "FB":
+                if f"{side}.Mask" in p.layers or "*.Mask" in p.layers or "F&B.Mask" in p.layers:
+                    openings[side].append(p.polygon().buffer(margin, join_style="mitre") if margin else p.polygon())
+    join = lambda by: {side: g for side, gs in by.items() if gs and not (g := unary_union(gs)).is_empty}
+    graphics, openings = join(graphics), join(openings)
+    body = _close(fab)
+    if body is None or body.area <= 0:                # without a Fab layer: what its pads and its silkscreen span
+        body = unary_union([*graphics.values(), *openings.values()]).convex_hull
+    return Silk(reference, tuple(texts), graphics, openings, body if body.area > 0 else None)
+
+
+def _drawn(g: sx.Node) -> list[BaseGeometry]:
+    """A drawing as it is printed: with the width of its line, and empty inside if it is not filled. The outline of a
+    logo may cross itself, and shapely does not join it as it is."""
+    stroke = sx.child(g, "stroke")
+    width = float(sx.value(stroke if stroke is not None else g, "width", 0) or 0)
+    fill = sx.value(g, "fill")
+    filled = fill in ("yes", "solid") or fill is None and g[0].endswith("_poly")
+    out = [e if filled or e.geom_type != "Polygon" else e.exterior for e in _graphic_geometry(g, sx.value(g, "layer"))]
+    out = [e if e.is_valid else make_valid(e) for e in out]
+    return [e.buffer(width / 2, quad_segs=4) if width > 0 else e for e in out]
+
+
+def _text(n: sx.Node, value: str, ang: float, props: dict, of_footprint: bool) -> Text | None:
+    """A text of the silkscreen, or None if it is on another layer or hidden. Its angle in the file is the board's; that
+    of the model, its footprint's."""
+    layer, effects = sx.child(n, "layer"), sx.child(n, "effects") or []
+    side = {"F.SilkS": "F", "B.SilkS": "B"}.get(layer[1] if layer and len(layer) > 1 else "")
+    if side is None or "hide" in n or sx.value(n, "hide") == "yes" or "hide" in effects or sx.value(effects, "hide") == "yes":
+        return None
+    for k, v in (("${REFERENCE}", props.get("Reference", "")), ("${VALUE}", props.get("Value", ""))):
+        value = value.replace(k, v)
+    value = value.replace("~{", "").replace("}", "") if "~{" in value else value
+    if not value.strip():
+        return None
+    font = sx.child(effects, "font") or []
+    size = sx.child(font, "size")
+    height, width = (float(size[1]), float(size[2])) if size else (1.0, 1.0)
+    bold = "bold" in font or sx.value(font, "bold") == "yes"
+    stroke = float(sx.value(font, "thickness", 0) or 0) or min(height, width) / (5 if bold else 8)
+    just = (sx.child(effects, "justify") or [])[1:]
+    x, y, a = sx.xy(sx.child(n, "at"))
+    return Text(value, x, y, (a - ang) % 360, side, width, height, min(stroke, min(height, width) / 4),
+                h=("right" in just) - ("left" in just), v=("bottom" in just) - ("top" in just),
+                mirrored="mirror" in just, upright=of_footprint and sx.value(n, "unlocked") != "yes",
+                locked="locked" in n[1:] or sx.value(n, "locked") == "yes",
+                frame=max(stroke, height / 9) if "knockout" in layer else 0.0)
+
+
 def _close(geoms: list[BaseGeometry]) -> BaseGeometry | None:
     """Joins polygons and closes outlines made of lines and arcs."""
     if not geoms:
@@ -366,10 +451,19 @@ def _sizes(pro: Path) -> tuple[tuple[float, float], tuple[float, float]]:
         return (TRACK, 0.0), (VIA, 0.0)
     of = next((c for c in d.get("net_settings", {}).get("classes") or []
                if isinstance(c, dict) and c.get("name") == "Default"), {})
-    least = d.get("board", {}).get("design_settings", {}).get("rules", {})
+    least = _least(pro)
     return tuple((float(of[k]) if isinstance(of.get(k), (int, float)) else usual,
                   float(least[m]) if isinstance(least.get(m), (int, float)) else 0.0)
                  for k, usual, m in (("track_width", TRACK, "min_track_width"), ("via_diameter", VIA, "min_via_diameter")))
+
+
+def _least(pro: Path) -> dict[str, float]:
+    """The numbers of the board's design rules in the .kicad_pro ("min_track_width", "min_silk_clearance"…), in mm."""
+    try:
+        rules = json.loads(pro.read_text(encoding="utf-8")).get("board", {}).get("design_settings", {}).get("rules", {})
+    except (OSError, ValueError):
+        return {}
+    return {k: float(v) for k, v in rules.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
 
 
 def _by_class(pro: Path, what: str) -> dict[str, float]:

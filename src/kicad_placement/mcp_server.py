@@ -107,7 +107,8 @@ def _refs(text: str | None) -> set[str] | None:
 
 @server.tool(annotations=_PROPOSES)
 def measure(board: str, rules: str | None = None) -> dict:
-    """Measures the placement of a board: overlaps, edge, decoupling, the rules' constraints and route lengths.
+    """Measures the placement of a board: overlaps, edge, decoupling, the rules' constraints, route lengths and the
+    reference texts that clash on the silkscreen.
 
     board: path of the .kicad_pcb. rules: path of the rules JSON (default: placement/<board>.rules.json if it exists;
     its format is in the server instructions, and a wrong key is an error that names it).
@@ -128,8 +129,8 @@ def orient(board: str, rules: str | None = None, only: str | None = None) -> dic
     """Proposes rotations of the 2-pad passives, decided by local routing. Does not touch the board.
 
     board: path of the .kicad_pcb. rules: as in `measure`. only: comma-separated references (the rest is not rotated).
-    Returns the rotations, the before/after summary, the problems left and the paths; the JSON is the proposal that
-    `apply` reads.
+    Returns the rotations, the reference texts that `apply` will move or leave clashing (as in `place`), the before/after
+    summary, the problems left and the paths; the JSON is the proposal that `apply` reads.
     """
     with _clear_errors():
         p = _board(board)
@@ -137,7 +138,8 @@ def orient(board: str, rules: str | None = None, only: str | None = None) -> dic
         j, png = _outputs(p, "orient")
         res, after = actions.orient(p, r, _refs(only), j, png)
         rotations = [f"{g['ref']} {g['angle_before']:g}° → {g['angle_after']:g}°: {g['reason']}" for g in res["rotations"]]
-        return {"board": str(p), "rules": r_path, "rotations": rotations, "summary": res["summary"],
+        return {"board": str(p), "rules": r_path, "rotations": rotations, "texts_moved": res["texts_moved"],
+                "texts_no_room": res["texts_no_room"], "summary": res["summary"],
                 "problems": actions.problems(after), "warnings": after.warnings, **_questions(after),
                 "proposal": str(j), "png": str(png)}
 
@@ -156,7 +158,9 @@ def place(board: str, rules: str | None = None, movable: str | None = None, cons
     Returns the parts that change (with how much they move), those that stay, those with no room, those waiting (from
     scratch, what goes with an IC or a connector still outside the board stays where it is until the user places that
     one), the before/after summary, the problems left, the questions and the paths; the JSON is the proposal that
-    `apply` reads.
+    `apply` reads. texts_moved: the parts whose reference text would clash on the silkscreen and gets another place next
+    to them; `apply` moves it too, and the summary counts on it. texts_no_room: those left clashing, with no place; tell
+    the user, who decides whether to make them smaller or hide them.
     """
     with _clear_errors():
         p = _board(board)
@@ -169,6 +173,7 @@ def place(board: str, rules: str | None = None, movable: str | None = None, cons
         return {"board": str(p), "rules": r_path, "changed": changed, "unchanged": res["unchanged"],
                 "no_room": [f"{r}: {res['no_room_why'].get(r) or 'no room'}" for r in res["no_room"]],
                 "waiting": [f"{r}: {why}" for r, why in res["waiting"].items()],
+                "texts_moved": res["texts_moved"], "texts_no_room": res["texts_no_room"],
                 "summary": res["summary"], "problems": actions.problems(after), "warnings": after.warnings,
                 **_questions(after),
                 "proposal": str(j), "png": str(png)}
@@ -196,7 +201,8 @@ def add_rules(board: str, new: list[dict], rules: str | None = None) -> dict:
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False,
                                          open_world_hint=False))
-def apply(board: str, proposal: str, force_routed: bool = False, force_mismatched: bool = False) -> dict:
+def apply(board: str, proposal: str, force_routed: bool = False, force_mismatched: bool = False,
+          keep_texts: bool = False) -> dict:
     """Takes a proposal from `place` or `orient` to the board open in KiCad, in one commit (one Ctrl+Z undoes it).
 
     It does not save: saving is the user's decision. Only when the user asks for it. Needs KiCad open with the IPC API
@@ -206,8 +212,10 @@ def apply(board: str, proposal: str, force_routed: bool = False, force_mismatche
     `orient`. force_routed: apply even if parts leave their tracks behind. force_mismatched: apply even if the open
     board is not as the file says; parts moved by hand that the proposal leaves or only rotates go back to where the
     file has them. Each one only if the user accepts that very thing, after seeing the list: accepting the tracks does
-    not accept the mismatch.
+    not accept the mismatch. keep_texts: leave every reference text as it is from its part, for a user who places them by
+    hand; by default those that clash because of what has moved get another place next to their part.
     Returns the report: applied, refused (which of the two stopped it, if any), locked_refs, read-back check pad by pad.
+    texts_moved, texts_no_room: the references with another place, and those left clashing because there is none.
     moved_back: parts of `applied` that had been moved by hand and are back where the file has them; tell the user.
     Parts turned 45° (next to an IC turned 45°) are applied too; their courtyard and Fab rectangles become polygons of
     the same shape.
@@ -228,7 +236,7 @@ def apply(board: str, proposal: str, force_routed: bool = False, force_mismatche
         from kipy.errors import ApiError, ConnectionError as NoConnection
         try:
             rep = actions.apply(p, Path(proposal).expanduser(), force_routed=force_routed,
-                                force_mismatched=force_mismatched)
+                                force_mismatched=force_mismatched, keep_texts=keep_texts)
         except NoConnection as e:
             raise RuntimeError(f"no connection with KiCad ({e}): is it open, with the API server enabled "
                                "(Preferences > Plugins)?") from e

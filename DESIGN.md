@@ -106,6 +106,14 @@ usually goes wrong: the orientation of the passives and the decoupling.
   the same, so repeated points no longer count in the comparison. The library still has the point and the DRC may tell
   the two apart, so the part is listed in `library_mismatch_risk`. Tried through the API only with KiCad 11, where
   nothing is left to drop; what 10.0.9 does is pinned by a test that imitates it.
+- **F97, the angle of the texts in KiCad 11.0.0-rc1.** Every text of a footprint that comes through the API is saved at the
+  angle of its part, although KiCad says, when asked, that it is as it was sent. `PCB_TEXT::Deserialize` sets the angle
+  on the board and leaves at 0 the one relative to the footprint, which is new in 11 and the one that is saved. It also
+  happens to a footprint sent as it was, so every version of `apply` has it, and nothing sent through the API gets round
+  it. Mended in KiCad on 2026-12-15
+  ([b29b6329](https://gitlab.com/kicad/code/kicad/-/commit/b29b6329)): with the nightly of 12-17 what is saved is what was
+  sent. With that version, `apply` warns and names the references that will be turned a quarter (at 180° they read the
+  same). KiCad 10 does not have that angle.
 
 ## Model
 
@@ -115,6 +123,9 @@ usually goes wrong: the orientation of the passives and the decoupling.
   schematic), path (sheet instances and symbol: the same symbol on every copy of a repeated sheet), locked.
 - **Pad**: number, net, pin function and type, absolute position, shape (rect, roundrect, oval, chamfered; trapezoid and
   custom as their box), layers.
+- **Silkscreen** (F97, `silk.py`), in the footprint's own coordinates: the reference if it can be seen, the other texts, the
+  drawings, the openings of the solder mask (the pads with their margin) and the body, from the Fab layer. The board has
+  its own texts and drawings too.
 
 ## Metrics (`measure`)
 
@@ -146,6 +157,12 @@ usually goes wrong: the orientation of the passives and the decoupling.
 - Decoupling: each capacitor's pin, the local route from the pin to the capacitor, whether the capacitor's own pad
   blocks it, and the other candidate if its pin is in doubt (F91). IC power pins without a capacitor within 6 mm.
 - Constraints and by how much they are missed; isolation barriers.
+- Reference texts over pads, over other silkscreen or cut by the edge of the board (F97, `silk_clashes`; not in the
+  score). They are told as KiCad's DRC does: of its 114 pairs on the two boards placed from scratch, 111 are found, and 7
+  more that miss the text by less than 0.12 mm. A text is measured by the ink of its characters, as a box. The box KiCad
+  gives leaves 0.3 mm above and below that are not there, and with it two chips 0.8 mm apart have no room for a text that
+  fits. The parts not placed yet (F32) do not count. In `place` and `orient`, the summary gives them as `apply` will leave
+  them.
 - Tracks that cross as they leave an IC (F44, `fanout_crossings`; not in the score). A track goes from a pin to each
   part of at most 4 pads on its net within 6 mm (not to the capacitor another pin owns). The side of a pin is where
   the long axis of its pad points; a square pad (the corner pins of a QFN are custom pads, read as their square
@@ -1113,15 +1130,26 @@ goes on refusing.
    locking a part is the user's decision, so it does not make `ok` false.
 3. Parts with connected tracks: refused (`routed`), unless `force_routed`. The two are accepted separately (F63): on a
    routed board this one is always needed, and it must not hide that the board has changed.
-4. **After**: the pads of the moved parts are read back and compared with the model (1 µm); each footprint keeps its
-   graphics, pads and 3D models (F17, F27).
+4. **Reference texts** (F97, `silk.relocate`), in the same commit, unless `keep_texts`. Another place is looked for when
+   the text of a part that has moved clashes, and when a part that has moved is now under the text of one that stays. A
+   text covered by the body of a neighbour counts as well: the DRC does not see it, but nobody can read it on the
+   assembled board.
+   - The place is up to 2 mm from the part, level or upright: the nearest one, and not nearer to another part than to its
+     own if it can be helped. The texts with fewest places choose first, and one left without any may move one or two
+     others aside.
+   - The texts are taken as KiCad has them now, not as in the file. The hidden, the locked and those of locked parts are
+     not touched, nor are the clashes there were between parts that stay.
+   - With no place, it stays where it goes with its part and is listed (`texts_no_room`). Hiding it or making it smaller is
+     the user's decision.
+5. **After**: the pads of the moved parts are read back and compared with the model (1 µm), and so are the texts; each
+   footprint keeps its graphics, pads and 3D models (F17, F27).
 
 Tested in Docker against KiCad 10.99 headless (`tests/test_apply.py`: 0°, 90°, 270°, rotation only, a part on the back
 side; 45° on a chip capacitor, a SOT-23, a part with an arc and circles and a connector on the back side with 38
 through-hole pads, every graphic within 1 nm of where it was in the footprint; deviation 1 nm; the saved file read back
 matches pad by pad; applying an `orient` proposal twice is refused, because the rotated part no longer matches the file;
-a `place` proposal applied twice changes nothing the second time) and in the KiCad 10 GUI (the 47-part placement of
-BY1515 in one commit, undone by one Ctrl+Z).
+a `place` proposal applied twice changes nothing the second time; every reference text is saved where it was sent) and in
+the KiCad 10 GUI (the 47-part placement of BY1515 in one commit, undone by one Ctrl+Z).
 
 ## MCP server
 
@@ -1225,6 +1253,10 @@ times including reading the board.)
 - The copper that joins the pads of a net tie is taken as the shape around them; one drawn wider than its pads is not
   read.
 - One side; anchors are not placed; flipping through IPC is untested.
+- On the silkscreen (F97), a reference over the drawings of its own footprint is not told, though the DRC does. It travels
+  with the part, so no placement makes it or mends it, and measured as a box some would be told that do not touch. A text
+  in a font other than KiCad's is measured as if it were in that one, and pictures are not seen. `place` does not count
+  the room a text needs: what has no place is listed.
 - The switch node (F47) is measured by its gap only, and a converter's loops (F49) by the gap from each capacitor's
   ground pad to the converter's ground pad: no loop area, one layer, and the ground through the pour.
 - The output of a converter (F86) is known by its inductor only when the converter has a ground pin on its rim (F49).
@@ -1385,3 +1417,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F94 | `place` refused for a clearance of the `.kicad_dru` between a net and a zone, which does not depend on where the parts are: there was no sensible barrier to write, only `force`. For the ones that do, the assistant had to translate the condition | the condition is read as KiCad does. What cannot depend on the placement is left out, and the rest are questions with the barrier written and checked on the pads of the board. In doubt, `place` still refuses |
 | F95 | with some ICs still outside the board, `place` from scratch took their parts to the point of the edge nearest to them, up to 94 mm from the pin they were "next to". Those ICs also took capacitors from the ones on the board: seven 100 nF of a microcontroller went to the memory outside, found no room there, and ended at another memory, most of them about 20 mm from their pins | an anchor not placed yet draws no part. What goes only with it stays where it is and is listed in `waiting`, with the reason. On that board, 27 parts wait, the seven capacitors are at the microcontroller's pins, and the mean decoupling route goes from 13.85 to 1.21 mm. Its converters are not measured either |
 | F96 | when the value of an inductor was its part number (LQP03HQ2N4B02D), the matching inductors of an antenna were taken for a converter's: six of the ten switch nodes that `measure` gave on a private board. They went next to their pin only for that: with the value written as 2n4 two of them went 5.5 and 6.6 mm away, as the radio's network was not seen as one | the value is read from the part numbers of known RF series, and an inductor at a pin called RFI, RFO, RF or ANT is no converter's. The network is laid from the radio's pin, though the symbol does not say which of its pins is the supply of its output stage. An inductor of nH before a supply pin, with capacitors to ground there, is that pin's filter. On that board the four real switch nodes are left, and the 18 parts of the radio's networks are 0.8 mm from the designer's on average instead of 2.0. Also ferrites of two more makers, and antenna connectors by their name or footprint, with the inductor that feeds an active antenna on their line |
+| F97 | the reference texts travel with their parts, and after `apply` they were over the pads and the silkscreen of the new neighbours: with the two public boards placed from scratch, KiCad's DRC gave 64 and 73 clashes of references, to mend by hand one by one | `apply` moves the ones that clash to another place next to their part, in the same commit, and `measure` counts them. On those two boards none is left, nor new ones in conservative mode; saved by KiCad and checked with its DRC (10.0.9 and the 11 nightly of 12-17), with no footprint different from its library because of it |

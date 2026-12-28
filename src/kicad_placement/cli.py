@@ -51,6 +51,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--force-mismatched", action="store_true",
                    help="apply even if the open board does not match the file: a part moved by hand that the proposal "
                         "leaves or only rotates goes back to where the file has it")
+    p.add_argument("--keep-texts", action="store_true",
+                   help="do not move any reference text: by default, those that clash after moving the parts get another "
+                        "place next to their part")
     p.add_argument("--save-as", help="save a copy after applying (for headless KiCad: kicad-cli api-server)")
     p.add_argument("--json", help="the whole report as JSON")
     a = ap.parse_args(argv)
@@ -66,7 +69,8 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(a) -> int:
     if a.command == "apply":
-        rep = actions.apply(a.board, a.proposal, a.socket, a.force_routed, a.force_mismatched, a.save_as, a.json)
+        rep = actions.apply(a.board, a.proposal, a.socket, a.force_routed, a.force_mismatched, a.save_as, a.json,
+                            a.keep_texts)
         _applied(rep, a.proposal)
         _warnings(rep)
         return 0 if rep.ok else 1
@@ -88,6 +92,7 @@ def _run(a) -> int:
                 print(f"{c['ref']:8s} ({c['x']:8.3f}, {c['y']:8.3f}) {c['angle']:5.0f}°  Δ {c['d_mm']:6.2f} mm "
                       f"{c['d_deg']:4.0f}°   {c['reason']}")
         print(f"changed {res['changed']}, unchanged {len(res['unchanged'])}")
+        _texts(res)
         for r in res["no_room"]:
             print(f"no room: {r}: {res['no_room_why'].get(r) or '?'}")
         for r, why in res["waiting"].items():
@@ -101,6 +106,7 @@ def _run(a) -> int:
             print(f"{c['ref']:8s} {c['angle_before']:6.0f}° → {c['angle_after']:4.0f}°   cost {c['cost_before']} → "
                   f"{c['cost_after']}   {c['reason']}")
             print(f"           before: {c['detail_before']}\n           now:    {c['detail_after']}")
+        _texts(res)
         _warnings(after)
         return 0
     rep = actions.measure(a.board, rules, a.json, a.png)
@@ -120,6 +126,14 @@ APPLY_LISTS = {"mismatched": "does not match the file", "routed": "tracks connec
                                         "Library)"}
 
 
+def _texts(res: dict) -> None:
+    """F97: the reference texts that `apply` moves, or will move, and those it cannot."""
+    for key, label in (("texts_moved", "reference texts moved, so as not to clash"),
+                       ("texts_no_room", "no place for their reference text next to them, left clashing")):
+        if res[key]:
+            print(f"{label}: {', '.join(res[key])}")
+
+
 def _applied(rep, proposal) -> None:
     """What `apply` did, one line per part applied or left out, and the outcome (the whole report: --json)."""
     from .apply import read_moves
@@ -131,6 +145,7 @@ def _applied(rep, proposal) -> None:
     for key, label in APPLY_LISTS.items():
         for x in getattr(rep, key):
             print(f"{label}: {x}")
+    _texts(rep.to_dict())
     end = f"applied {len(rep.applied)}, unchanged {len(rep.unchanged)}"
     if rep.commit:
         end += f"; commit \"{rep.commit}\", not saved; max deviation {rep.max_deviation_um:g} µm"
