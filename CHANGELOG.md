@@ -52,6 +52,8 @@ All versions so far are alphas. The same board may be placed differently by a ne
   it did so for the pins that go nowhere too. On a private board, the capacitor of a microcontroller's reference pin
   ended 15.6 mm away because of it, and now it is 1.4 mm away. Other parts change place too, on half of the boards
   tried from scratch: more of them get better than worse, but not all (F101).
+- **`place` no longer ends in an error on routed boards with round pads drawn as ovals**, as those of KiCad's axial
+  resistors: "The ordinate (last) dimension should be 2 or 3, got 0". It happened on five of KiCad's demos (F102).
 
 ## [0.1.0a30] - 2026-12-28
 

@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F101 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F102 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
@@ -1470,3 +1470,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F99 | after `apply`, the DRC of KiCad 10.0.9 found a bridged jumper of a private board different from its library, and the report had nothing about it: KiCad writes its group of joined pads as "1, 2", and the library has "1,2" | the part is listed in `library_mismatch_risk`, if its group is not written as KiCad does |
 | F100 | the TVS of a power jack called DC1, on a demo board, was not measured nor taken to it; and on another and on a private one, nine supply pins of the USB connectors, USB701 and USB1, were told as an IC's without a capacitor | a connector is known by the name of its footprint too, whatever its reference, and there is a single definition for the whole tool |
 | F101 | on a private board placed from scratch, the 1 µF of a microcontroller's VREF+ went 15.6 mm away, with room at 1.7: there it covered the exits of six pins, 3 mm of cost each, and two of them were of pins without a net | the pins that KiCad gives an `unconnected-…` net have no exit to keep. That capacitor is now 1.4 mm away, and the mean track to the pin on that board goes from 2.33 to 1.88 mm |
+| F102 | on five of KiCad's demos, routed and with axial resistors, `place` ended in an error: "The ordinate (last) dimension should be 2 or 3, got 0" | the pad 2 of those resistors is an oval as wide as it is tall, so it has no straight part, and the cross that stands for a pad in the quick filter came out empty; its corners were made before looking at that. Such a pad now goes with its real outline, like a round one |

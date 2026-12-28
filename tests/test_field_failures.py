@@ -5716,3 +5716,28 @@ def test_f101_a_pin_that_goes_nowhere_needs_no_exit(others, exits, centre):
     assert no_room == [] and assigned == {"C1": "U1:4"}
     assert math.dist((c1.x, c1.y), (pin.x, pin.y)) < centre
     assert _steps_on_exits(c1, around) == (0 if exits == 1 else 1)      # a signal keeps its room: it stays off all but one
+
+
+# ------------------------------------------------------------------ F102
+
+def test_f102_a_round_pad_drawn_as_an_oval():
+    """KiCad's axial resistors have their pad 2 as an oval as wide as it is tall: with tracks on the board, `place` ended
+    in an error (five of KiCad's demos). It is worked with as the same pad drawn as a circle."""
+    from kicad_placement.copper import _cross
+    from kicad_placement.model import Track
+    from kicad_placement.place import place
+
+    def placed(shape):
+        pads = [replace(_pad("1", 8, 0, "A", "thru_hole", 1.6, 1.6), shape="circle"),
+                replace(_pad("2", 15.6, 0, "B", "thru_hole", 1.6, 1.6), shape=shape)]
+        r1 = _footprint("R1", 11.8, 0, pads, cy=box(6.9, -1.5, 16.7, 1.5))
+        ics = [_footprint(ref, x, 8, [_pad("1", x, 8, net), _pad("2", x + 2, 8, "GND")], cy=box(x - 1, 7, x + 3, 9))
+               for ref, x, net in (("U1", -6, "A"), ("U2", 3, "B"))]
+        tracks = [Track(-10, y, 10, y, 0.25, "F.Cu", "GND") for y in (3.0, 5.0)]
+        found, _, no_room = place(Board("x", "", [r1, *ics], box(-20, -15, 20, 15), tracks=tracks), {})
+        assert no_room == [] and verify(found, {}).overlaps == []
+        r1 = found.by_ref()["R1"]
+        return r1.pads[1], (r1.x, r1.y, r1.angle)
+
+    pad, where = placed("oval")
+    assert _cross(pad) == [] and where == placed("circle")[1]

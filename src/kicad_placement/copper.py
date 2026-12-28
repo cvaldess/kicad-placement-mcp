@@ -88,8 +88,10 @@ def _cross(p: Pad) -> list[tuple[float, float, float, float]]:
     e = 1e-9
     cross = list({(x0 + e, y0 + r + e, x1 - e, y1 - r - e), (x0 + r + e, y0 + e, x1 - r - e, y1 - e)})
     cross = [c for c in cross if c[0] <= c[2] and c[1] <= c[3]]
+    if not cross or g.convex_hull.area - g.area > 1e-9:       # F102: none in a round pad drawn as an oval
+        return []
     corners = shapely.points([(a, b) for c in cross for a in (c[0], c[2]) for b in (c[1], c[3])])
-    if not cross or g.convex_hull.area - g.area > 1e-9 or not shapely.covers(g, corners).all():
+    if not shapely.covers(g, corners).all():
         return []
     return cross
 
