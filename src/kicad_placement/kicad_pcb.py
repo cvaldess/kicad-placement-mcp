@@ -4,6 +4,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import math
+import re
 from pathlib import Path
 
 from shapely.geometry import LineString, Point, Polygon
@@ -157,6 +158,17 @@ def _scale(n: sx.Node) -> tuple[float, float]:
     return (float(sc[1]), float(sc[2])) if sc is not None and len(sc) > 2 else (1.0, 1.0)
 
 
+# F98: the fields that hold the manufacturer's part number, in the order they are looked at, with only their letters. Not
+# those of a shop ("LCSC Part", "Supplier Part"): they hold a code of its own.
+PART_FIELDS = ("mpn", "manufacturerpartnumber", "manufacturerpart", "mfrpartnumber", "mfrpart", "mfrpn", "mfgpartnumber",
+               "mfpn", "manufacturerpn", "partnumber")
+
+
+def _part(props: dict[str, str]) -> str:
+    named = {re.sub(r"[^a-z]", "", k.lower()): v for k, v in props.items() if isinstance(v, str) and v.strip(" ~-")}
+    return next((named[k].strip() for k in PART_FIELDS if k in named), "")
+
+
 def _footprint(n: sx.Node, mask: float = 0.0) -> Footprint:
     x, y, ang = _origin(n)
     layer = sx.value(n, "layer", "F.Cu")
@@ -179,6 +191,7 @@ def _footprint(n: sx.Node, mask: float = 0.0) -> Footprint:
         net_tie=missing and _is_net_tie(n),
         sheet=sx.value(n, "sheetname", "") or props.get("Sheetname", ""),
         sheet_file=sx.value(n, "sheetfile", "") or props.get("Sheetfile", ""),
+        part=_part(props), description=str(props.get("Description") or props.get("ki_description") or ""),
         path=str(sx.value(n, "path", "") or ""),
         silk=_silk(n, "fp_", ang, props, mask),
     )

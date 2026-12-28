@@ -20,8 +20,28 @@ All versions so far are alphas. The same board may be placed differently by a ne
 - `measure` counts the references over pads, over other silkscreen or cut by the edge of the board, as `silk_clashes`, and
   names them in the problems. `place` and `orient` count them as `apply` will leave them. They do not change the score
   (F97).
+- **`measure` tells when an IC comes before the protection of its line.** An ESD or TVS diode does little if the line
+  meets a transistor or an IC on its way to it. The problems name that pad, `protections` has it in `after`, and the
+  summary counts them in `protections_after` (F98).
 - With KiCad 11.0.0-rc1, `apply` warns of the references that it will save turned to the angle of their part. It is a fault
   of that version, mended for the final 11.0.0 (F97).
+
+### Changed
+
+- **Many more ESD and TVS protections are recognised**, so they go to the connector they protect: 86 % of the ones in
+  JLCPCB's catalogue instead of 61 %. The name is also looked for in the field with the part number (`MPN`,
+  `Manufacturer Part Number`…), for the diodes that only have "5V" as their value, and in the description of the diodes
+  (F98).
+- A protection behind a 0 Ω link, a shunt or a ferrite goes next to it, as it did behind a fuse. If its line reaches
+  several connectors and only one is for a cable from outside (USB, HDMI, RJ45, a jack…), it goes to that one and nothing
+  is asked (F98).
+- The distance of a protection with several lines is now that of the farthest one, not the nearest. An array next to one
+  pad of its connector may be told as far because of another (F98).
+
+### Fixed
+
+- RS-232 and RS-485 drivers with `ESD` in the code of their reel (`MAX3232ESD+T`) and Zeners such as `SMBJ5342B` are no
+  longer taken for protections (F98).
 
 ## [0.1.0a30] - 2026-12-28
 

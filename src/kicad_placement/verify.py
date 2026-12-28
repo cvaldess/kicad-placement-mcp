@@ -16,6 +16,7 @@ from .model import ASSUMED_MARGIN, CHIP_MARGIN, Footprint, Pad, Board, is_power,
 
 EDGE_MM = 0.5
 PASSIVE_PREFIXES = ("R", "C", "L", "D", "LED", "F", "FB")    # what the placer may move
+PROTECTION_AFTER = 1.0     # F98: an IC nearer than its protection, by more than this, to where the line comes in: said
 PROTECTION_FAR = 10.0       # mm from the connector: a protection farther than this is told (F79)
 DECOUPLING_RADIUS = 6.0    # farther from its pin = reserve capacitor: its orientation is not judged
 WEIGHTS = {"overlap": 100, "overlap_mm2": 10, "edge": 20, "blocked": 50, "excess_mm": 10, "hpwl_signal": 0.1, "via": 100,
@@ -70,6 +71,7 @@ class Report:
             "pads_shut_in": len({k for x in self.left_out for k in x["shut"]}) + len(self.shut_in),
             "pairs_apart": len(self.pairs),
             "protections_far": sum(1 for d in self.protections if d["far"]),
+            "protections_after": sum(1 for d in self.protections if d["after"] and not d["far"]),
             "switch_node_mm": max((d["mm"] for d in self.switch), default=0.0),
             "loop_mm": max((d["input_mm"] for d in self.loops if d["input_mm"] is not None), default=0.0),
             "silk_clashes": len(self.silk),
@@ -1815,37 +1817,56 @@ def _homes(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:
     return ((p.number, pins[0][0].ref, pins[0][1].number, "serves"),)
 
 
-_PROTECTION = re.compile(r"ESD|TVS|(^|[^A-Z])(SM[ABCF]J\d|SMF\d|P[46]?KE\d|P4SMA|P6SMB|RCLAMP|USBLC|SRV0|TPD\d|PRTR|"
-                         r"SP0\d|SM712|PGB\d|NUP\d)", re.I)
+# F98: the families of protections of the parts catalogues, by the start of the part number (or after a maker's prefix).
+# Measured against them (DESIGN.md): what is left out is of small makers, or its name looks like another part's.
+_PROTECTION = re.compile(
+    r"^(?!(MAX|DS)\d|.*TVSOP).*?(ESD|TVS|"                      # (MAX3232ESD, DS1818…: +T is a reel; TVSOP is a package)
+    r"(^|[^A-Z])(SZ|TP|BN|CJ)?("                                # these also after a number: 1.0SMBJ12A
+    r"SM(AF|BF|[A-DF])J(?!\d{4})\d|SM[ABCF]\d{1,2}J\d|SMF(?!\d+N\d|47\d\d)\d|P[46]?KE\d|P[46]SM[A-DF]|TPSM[ABCD]\d|"
+    r"USBU?LC|TPD\d{1,2}([EFS]|V\d)|PRTR|P?SM712|SRV0|[A-Z]{0,2}CLAMP\d|PGB\d|NUP\d|SP0(5\d\d|\d{3}[BU]-|3-))|"
+    r"(^|[^A-Z0-9])(SZ|BN)?("
+    r"SM\d{1,2}[TSF]\d|SM(03|05|12|15|24|36)(?![\dB])|1SM[ABC]\d{1,2}[AC.]|1[._]5(KE|SMC)|(3|5|8|15|20|30)KPA?[\dx]|"
+    r"1N(5908|62(6[7-9]|[789x]\w)|630)|SM5908|SR(05|12|70)(?![\dS])|SD(03|05|08|12|15|18|24|36)(?!\d|OB|[AMU]\d)|SLVU|"
+    r"PUSB\d|IP42\d\d|[EP]CMF\d|SP(10|30|40)\d\d-\d\d|SP7538|MMBZ\d+V|CM(12(13|24|93)|1624)|D\dV\d[A-Z]{1,2}\d|"
+    r"SN[67]52[24]0|TSM\d\dA|[GP]SOT\d\d|DF2[BS]\d|CDSO[TD]\w*-|DT1240|K?LXES|(TP)?AZC?\d{3,4}-\d\d[A-Z]|AOZ8\d|"
+    r"(?<!-)H\d{1,2}V\d?[A-Z]+\d|GBLC\d|BSD\dC|ULC0\d|UDD32|BV0[35]|BDFN\dC|WE05|RLSD\d|PSD\d\dC|CPD[TQU]\w?\d|SEUC|"
+    r"SJD\d\d[AC]|JEN\d\d|TT0\d\d\d[A-Z]|DCE0\d))", re.I)
+_PROTECTS = re.compile(r"^(?!.*(\bLED|schottky|rectif)).*(\bTVS\b|transient[ -]voltage|(ESD|surge)[ -](protect|suppress))",
+                       re.I | re.S)
 _DIODE = re.compile(r"(D|LED|LD)\d")
 _BUTTON = re.compile(r"(SW|S|BTN|PB|KEY)\d", re.I)
 
 
 def is_protection(h: Footprint) -> bool:
     """F79: a protection against discharges and surges (ESD, TVS), by the name of the part or of its footprint: nothing
-    else on the board tells it from a clamp or a freewheeling diode, that go elsewhere."""
+    else on the board tells it from a clamp or a freewheeling diode, that go elsewhere. F98: the name is also the part
+    number, when the value is what the diode stands ("5V"), and a diode's description, that says what it is for (an IC's
+    may just boast of its own)."""
     return (not re.match(r"[RCL]\d", h.ref) and not _comes_in(h) and h.size >= 2 and any(is_ground(p.net) for p in h.pads)
-            and any(_PROTECTION.search(x) for x in (h.value, h.library.rsplit(":", 1)[-1])))
+            and (any(_PROTECTION.search(x) for x in (h.value, h.library.rsplit(":", 1)[-1], h.part))
+                 or re.match(r"(D|CR|ZD|TVS?)\d", h.ref) is not None and _PROTECTS.search(h.description) is not None))
 
 
 def _entry(net: str, nets) -> list[tuple[Footprint, Pad]]:
     """F79: the pads by which a discharge on line `net` comes in to the board: those of its only button, where someone
-    touches it, whatever connector it goes on to; or those of its only connector; or, behind a fuse, those of the fuse.
-    None with several: a protection is there for one of them, and there is no telling which (`questions` asks)."""
+    touches it, whatever connector it goes on to; or those of its only connector; or, behind a part in series, those of
+    the part (`_passes`). None with several: a protection is there for one of them, and there is no telling which
+    (`questions` asks)."""
     ends = _entries(net, nets)
     return ends if len({x.ref for x, _ in ends}) == 1 else []
 
 
 def _entries(net: str, nets) -> list[tuple[Footprint, Pad]]:
-    """The same, with all of them if there are several."""
+    """The same, with all of them if there are several. F98: of several connectors, those that take a cable from outside,
+    if any: between a USB one and that of a module, the discharge comes in by the USB one."""
     members = nets.get(net, []) if net else []
     for ends in ([(x, q) for x, q in members if _BUTTON.match(x.ref) and not _is_power_net(net, nets)],
                  [(x, q) for x, q in members if _comes_in(x)],
-                 [(x, q) for x, q in members if x.ref[:1] == "F" and x.ref[1:2].isdigit() and len(x.pads) == 2
+                 [(x, q) for x, q in members if _passes(x)
                   and any(_comes_in(y) for p in x.pads if p.net and p.net != net and not is_ground(p.net)
                           for y, _ in nets.get(p.net, []))]):
         if ends:
-            return ends
+            return [(x, q) for x, q in ends if _takes_a_cable(x)] or ends
     return []
 
 
@@ -1854,18 +1875,57 @@ def _comes_in(h: Footprint) -> bool:
                                   or "connector" in h.library.lower())
 
 
+_CABLE = re.compile(r"USB|TYPE-?C(?![A-Z])|HDMI|DisplayPort|RJ-?(9|1\d|45)|(^|[^A-Z])(SMA[-_]|BNC|PJ-?\d|DC-?(IN|0\d\d))|JACK|"
+                    r"D-?SUB|Terminal_?Block|Phoenix|Altech_AK", re.I)
+
+
+def _takes_a_cable(h: Footprint) -> bool:
+    """F98: a connector for a cable from outside, by the name of its footprint. A header or a JST may be either."""
+    return _comes_in(h) and _CABLE.search(h.library.rsplit(":", 1)[-1]) is not None
+
+
+def _passes(h: Footprint) -> bool:
+    """A part in series that lets a discharge through as it comes: a fuse or, F98, a ferrite or a resistor below 1 Ω (a
+    link, a shunt: "0R", "10m", "5 mΩ"). Not a larger one, that is a protection itself, nor one that is not fitted."""
+    if len(h.pads) != 2 or "dnp" in h.attributes or re.search(r"\bDN[PI]\b", h.value):
+        return False
+    return (re.match(r"F\d", h.ref) is not None or is_ferrite(h) or re.match(r"R\d", h.ref) is not None
+            and (re.match(r"[\d.,]+\s*m(R|Ω|[Oo]hms?)?\b", h.value) is not None or (r := ohms(h.value)) is not None and r < 1))
+
+
 def protections(board: Board) -> list[dict]:
-    """F79: each protection (also those with several lines), and how far it is from where the nearest of its lines comes in."""
+    """F79: each protection (also those with several lines), and how far it is from where its line comes in. F98: of
+    several lines, the one that is farthest, as each is protected on its own; and the IC that its line meets before it."""
     nets, out = board.nets(), []
     for h in board.footprints:
-        if is_protection(h):
-            at = [(p.polygon().distance(q.polygon()), p, x, q) for p in h.pads if p.net and not is_ground(p.net)
-                  for x, q in _entry(p.net, nets)]
-            if at:
-                mm, p, x, q = min(at, key=lambda t: t[0])
-                out.append({"ref": h.ref, "net": p.net, "at": f"{x.ref}:{q.number}", "mm": round(mm, 2),
-                            "far": mm > PROTECTION_FAR})
+        if not is_protection(h):
+            continue
+        lines = {}
+        for p in h.pads:
+            if p.net and not is_ground(p.net):
+                for x, q in _entry(p.net, nets):
+                    lines.setdefault(p.net, []).append((p.polygon().distance(q.polygon()), p, x, q))
+        if h.size > 2:                                 # an array's supply pin may be on a rail that comes in elsewhere
+            lines = {n: at for n, at in lines.items() if not _is_power_net(n, nets)} or lines
+        if lines:
+            mm, p, x, q = max((min(at, key=lambda t: t[0]) for at in lines.values()), key=lambda t: t[0])
+            out.append({"ref": h.ref, "net": p.net, "at": f"{x.ref}:{q.number}", "mm": round(mm, 2),
+                        "far": mm > PROTECTION_FAR, "after": _met_before(h, lines, nets)})
     return out
+
+
+def _met_before(h: Footprint, lines: dict[str, list[tuple]], nets) -> dict | None:
+    """F98: the IC or transistor on a line of protection `h` that is nearer than it to where the line comes in, by more
+    than PROTECTION_AFTER: the discharge gets there first."""
+    met = []
+    for net, at in lines.items():
+        mm = min(t[0] for t in at)
+        for x, p in nets[net]:
+            if re.match(r"(U|Q|IC)\d", x.ref) and x.size >= 3 and not _comes_in(x) and not is_protection(x):
+                k = min(p.polygon().distance(q.polygon()) for _, _, _, q in at)
+                if mm - k > PROTECTION_AFTER:
+                    met.append((mm - k, {"net": net, "pad": f"{x.ref}:{p.number}", "mm": round(k, 2)}))
+    return max(met, key=lambda t: t[0])[1] if met else None
 
 
 def _reader(h: Footprint, nets) -> tuple[tuple[str, str, str, str], ...]:

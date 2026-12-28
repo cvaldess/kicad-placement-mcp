@@ -98,6 +98,8 @@ class Footprint:
     net_tie: bool = False        # F76: a net tie with no courtyard, as KiCad's: bare copper, with no part soldered on it
     sheet: str = ""              # schematic sheetname ("/power_1/"; on repeated sheets, one per instance)
     sheet_file: str = ""         # sheetfile: the .kicad_sch holding its symbol (schematic.py)
+    part: str = ""               # F98: the manufacturer's part number, from the field that has it (kicad_pcb)
+    description: str = ""        # F98: its symbol's
     path: str = ""               # sheet instances / symbol ("/5E5AB76A/5E6BF56D"): on repeated sheets, the same symbol
     not_decoupling: bool = field(default=False, compare=False)   # F34: a "near" ties it to something else (verify)
     switch_pads: tuple[str, ...] | None = field(default=None, compare=False)   # F47: its pads on a converter's switch

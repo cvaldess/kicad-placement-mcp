@@ -3732,13 +3732,122 @@ def test_f79_the_protection_goes_to_the_connector():
 
 
 def test_f79_one_with_several_lines_is_measured_too():
-    """An array (USBLC6, RClamp…) is an anchor, with more than two pads: `measure` tells how far the nearest of its lines
-    is."""
+    """An array (USBLC6, RClamp…) is an anchor, with more than two pads: `measure` tells how far it is too."""
     u9 = Footprint("U9", "USBLC6-2SC6", "", 20, 30, 0, "F", [_pad("1", 18, 30, "LINE"), _pad("2", 20, 30, "GND"),
                                                              _pad("3", 22, 30, "OUT")], box(17, 28, 23, 32))
     x, = verify(_f79_board(u9)).protections
     assert (x["ref"], x["net"], x["at"], x["far"]) == ("U9", "LINE", "J1:3", True)
     assert not verify(_f79_board(u9.move_to(9.5, 23, 0))).protections[0]["far"]
+
+
+# ------------------------------------------------------------------ F98
+
+@pytest.mark.parametrize("value, it_is", [
+    ("PUSB3F96X", True), ("D5V0H1B2LP-7B", True), ("SM712.TCT", True), ("SZSMF4L5.0AT3G", True), ("1.5KE33CA", True),
+    ("SP3012-06UTG", True), ("IP4220CZ6", True), ("GSOT05C", True), ("AZ1045-04F.R7G", True), ("1.0SMBJ12A", True),
+    ("MAX3232ESD+T", False), ("TPSM8S6C24MOYR", False), ("SMBJ5342B-TP", False), ("SMF10N65", False), ("SR560", False),
+    ("SMF47A", True), ("SMF4754", False), ("BAT54S", False), ("BAR66", False), ("SS14", False), ("BZT52H-C5V1", False),
+    ("SML-H12V8TT86", False)])
+def test_f98_the_families_of_the_catalogues(value, it_is):
+    """Half of the names of the catalogues were missing. Nor an RS-232 driver in a reel of its maker (ESD+T), a module, a
+    Zener called SMBJ5xxx, a MOSFET, a rectifier or a clamp."""
+    from kicad_placement.verify import is_protection
+    assert is_protection(_esd(value=value)) == it_is
+    assert not is_protection(replace(_esd(value="x"), library="Package_SO:TVSOP-14_3.6x4.4mm_P0.4mm", ref="U3"))
+
+
+def test_f98_the_part_number_and_the_description_say_it_too():
+    """A public board: the value is the voltage of the diode, "5V", its footprint D_0402, and only the MPN tells what it
+    is. A description is looked at only on a diode: those of many ICs boast of their own protection."""
+    from kicad_placement.verify import is_protection
+    d = replace(_esd(value="5V"), library="Diode_SMD:D_0402_1005Metric")
+    assert not is_protection(d) and is_protection(replace(d, part="D5V0H1B2LP-7B"))
+    says = lambda text, ref="D1": is_protection(replace(d, ref=ref, description=text))
+    assert says("Bidirectional transient-voltage-suppression diode") and says("TVS diode") and says("ESD protection diode")
+    assert not says("RS-485 transceiver, 15 kV ESD protection", "U1") and not says("Schottky diode with surge protection")
+    assert not says("RGB LED with ESD protection") and not says("Schottky diode")
+
+
+def test_f98_the_fields_with_the_part_number():
+    from kicad_placement.kicad_pcb import _part
+    assert _part({"Value": "5V", "MPN": "D5V0H1B2LP-7B"}) == _part({"Manufacturer Part Number": " D5V0H1B2LP-7B "}) == "D5V0H1B2LP-7B"
+    assert _part({"MPN": "~", "Mfr. Part #": "SMAJ12A"}) == _part({"Part Number": "X", "MPN": "SMAJ12A"}) == "SMAJ12A"
+    assert _part({"LCSC Part": "C12345", "Supplier Part": "C12345", "MPN": ""}) == ""
+
+
+def test_f98_the_part_number_is_read_from_the_board(tmp_path):
+    f = tmp_path / "b.kicad_pcb"
+    f.write_text('''(kicad_pcb (version 20241229) (net 0 "") (net 1 "LINE") (net 2 "GND")
+      (footprint "Diode_SMD:D_0402" (layer "F.Cu") (at 5 5)
+        (property "Reference" "D1") (property "Value" "5V") (property "MPN" "D5V0H1B2LP-7B") (property "Description" "a diode")
+        (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "LINE"))
+        (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "GND")))
+      (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts")))''', encoding="utf-8")
+    d, = read_board(f).footprints
+    assert (d.part, d.description) == ("D5V0H1B2LP-7B", "a diode")
+
+
+def _f98_connector(ref, library, x, net="LINE"):
+    return Footprint(ref, "", library, x, 6, 0, "F", [_pad("1", x, 5, net), _pad("2", x, 7, "GND")], box(x - 1, 4, x + 1, 8))
+
+
+def test_f98_the_line_comes_in_through_a_part_in_series():
+    """A link of 0 Ω, a shunt or a ferrite lets a discharge through as a fuse does; 22 Ω do not, and are a protection
+    themselves; and nothing comes in by a part that goes to no connector."""
+    at = lambda *parts, line="IN": _f75_homes(_f79_board(_esd(), *parts, line=line)).get("D1")
+    for ref, value in (("R1", "0"), ("R1", "0R"), ("R1", "10m"), ("R1", "5 mΩ"), ("R1", "R010"), ("FB1", "600R@100MHz"), ("F1", "1A")):
+        assert at(_r(ref, "IN", "LINE", 12, 20, value)) == [f"1 {ref}:2 protects"], value
+    assert all(at(_r("R1", "IN", "LINE", 12, 20, value)) is None for value in ("22R", "10M", "1", "DNP", "0R DNP"))
+    assert at(replace(_r("R1", "IN", "LINE", 12, 20, "0"), attributes=frozenset({"smd", "dnp"}))) is None
+    assert at(_r("R1", "OTHER", "LINE", 12, 20, "0")) is None
+    assert at(_r("R1", "OTHER", "LINE", 12, 20, "0"), line="LINE") == ["1 J1:1 protects"]              # straight at one, there
+    two = _r("R1", "IN", "LINE", 12, 20, "0"), _r("R2", "IN", "LINE", 12, 30, "0")
+    assert at(*two) is None                                                                            # either: it is asked
+
+
+def test_f98_of_several_connectors_the_one_with_a_cable():
+    """Between a USB connector and that of a module, the discharge comes in by the USB one. With two of them, or none that
+    tells it, there is no telling."""
+    usb, module = "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12", "Connector_JST:JST_PH_B2B-PH-K_1x02"
+    at = lambda *libraries: _f75_homes(_f79_board(_esd(), *(_f98_connector(f"J{i}", x, 5 * i) for i, x in enumerate(libraries, 2)),
+                                                  line="ELSE")).get("D1")
+    assert at(module, usb) == ["1 J3:1 protects"] and at(usb, module) == ["1 J2:1 protects"]
+    assert at(usb, usb) is None and at(module, module) is None and at(module) == ["1 J2:1 protects"]
+
+
+def _f98_array(x, y, *nets, value="TPD4E05U06DQA"):
+    pads = [_pad(str(i), x + 1.0 * i, y, n) for i, n in enumerate((*nets, "GND"), 1)]
+    return Footprint("U9", value, "", x, y, 0, "F", pads, box(x, y - 1, x + len(pads) + 1, y + 1))
+
+
+def test_f98_the_worst_line_of_an_array():
+    """Each line is protected on its own: an array by the pad of one of them left the other 22 mm away, and nothing was
+    said. Its supply pin does not count, that may be on a rail that comes in elsewhere."""
+    j2 = _f98_connector("J2", "", 38, "OUT")
+    x, = verify(_f79_board(_f98_array(8, 20, "LINE", "OUT"), j2)).protections
+    assert (x["net"], x["at"], x["far"]) == ("OUT", "J2:1", True) and x["mm"] > 20
+    x, = verify(_f79_board(_f98_array(8, 20, "LINE", "+5V"), _f98_connector("J2", "", 38, "+5V"))).protections
+    assert (x["net"], x["at"][:3], x["far"]) == ("LINE", "J1:", False)
+    x, = verify(_f79_board(_f98_array(8, 20, "+5V"), _f98_connector("J2", "", 38, "+5V"))).protections   # nothing else: it does
+    assert (x["net"], x["at"], x["far"]) == ("+5V", "J2:1", True)
+
+
+def test_f98_an_ic_before_the_protection_is_told():
+    """A private board: a transistor 3.3 mm from the fuse, and the TVS at 8.5. It is not far, but the discharge meets the
+    transistor first."""
+    q1 = Footprint("Q1", "", "", 9, 20, 0, "F", [_pad("1", 9, 20, "LINE"), _pad("2", 9, 22, "GND"), _pad("3", 10, 22, "Y")], box(8, 19, 11, 23))
+    b = _f79_board(_esd(at=(13, 20, 0)), q1)
+    x, = verify(b).protections
+    assert not x["far"] and x["after"]["pad"] == "Q1:1" and x["after"]["net"] == "LINE" and x["after"]["mm"] < x["mm"] - 1
+    assert [p for p in actions.problems(verify(b)) if p.startswith("protection D1 after Q1:1 on LINE: ")]
+    assert verify(b).summary()["protections_after"] == 1
+    far = verify(_f79_board(_esd(at=(24, 30, 0)), q1))                                          # told once
+    assert far.protections[0]["after"] and far.summary()["protections_after"] == 0 and far.summary()["protections_far"] == 1
+    assert len([p for p in actions.problems(far) if p.startswith("protection D1")]) == 1
+    for ok in (_f79_board(_esd(at=(8, 24, 0)), q1.move_to(16, 20, 0)),                        # the diode first
+               _f79_board(_esd(at=(13, 20, 0)), replace(q1, ref="J5", library="Connector:X")),     # a connector is an entry too
+               _f79_board(_esd(at=(13, 20, 0)), replace(q1, value="SM712"))):                       # another protection
+        assert all(x["after"] is None for x in verify(ok).protections)
 
 
 # ------------------------------------------------------------------ F80

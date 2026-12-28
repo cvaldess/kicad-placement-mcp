@@ -322,8 +322,9 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
 - A resistor in series with a line (up to 120 Ω) goes to the pin that drives it only if the schematic says which one
   does: a pin of type output or tri-state, or the only bidirectional one of a line to a connector or to inputs. Between
   two bidirectional pins, tie it with a `near` to the pin (`U1:53`, not `U1`).
-- An ESD or TVS diode goes to its connector only if its value or its footprint says what it is (`ESD5Z6.0T1G`, `D_TVS`,
-  `SMBJ18CA`…) and its line reaches a single connector. If not, tie it with a `near`.
+- An ESD or TVS diode goes to its connector only if its value, its footprint, its part number (a field such as `MPN`) or
+  its description says what it is (`ESD5Z6.0T1G`, `D_TVS`, `SMBJ18CA`…), and its line reaches a single connector, or a
+  single one for a cable (USB, HDMI, a jack…). If not, tie it with a `near`.
 - A footprint without a courtyard gets an outline assumed from its pads, so an overlap with it may not be real, or one
   may be missed. `measure` says how many there are. To be sure, draw the courtyard in the footprint.
 - On the silkscreen, only the reference texts are looked at, and `place` does not leave parts further apart to make room
@@ -364,7 +365,7 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F97 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F98 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
 - 893 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,

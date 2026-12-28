@@ -216,6 +216,8 @@ def problems(rep: Report, maximum: int = 40) -> list[str]:
             + (f", {x['along']} further along" if x["along"] else "") for x in rep.pairs]
     out += [f"protection {x['ref']} ({x['net']}) {x['mm']} mm from {x['at']}, where its line comes in"
             for x in rep.protections if x["far"]]               # F79
+    out += [f"protection {x['ref']} after {a['pad']} on {a['net']}: that pad is nearer ({a['mm']} mm) to where the line comes in"
+            for x in rep.protections if (a := x["after"]) and not x["far"]]      # F98 (if it is far, that is what to tell)
     for x in rep.left_out:                                      # F65
         for k in x["shut"]:
             other = next(e for e in x["track"].split(" → ") if e != k)

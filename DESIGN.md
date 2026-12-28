@@ -235,7 +235,10 @@ usually goes wrong: the orientation of the passives and the decoupling.
   capacitor each.
 - The protections against discharges and surges (F79, `protections`; `protections_far` counts those told, not in the
   score): the gap from each one to where its line comes in, a connector, a button or the fuse behind the connector. One
-  farther than 10 mm is told. One with several lines (USBLC6, RClamp…) counts by the nearest of them.
+  farther than 10 mm is told. One with several lines (USBLC6, RClamp…) counts by the farthest of them, as each is
+  protected on its own; its supply pin, only if no other line comes in (F98). `after` is the IC or transistor on the line
+  that is nearer than the protection, by more than 1 mm, to where the line comes in: the discharge meets it first. It is
+  told if the protection is not already told as far (`protections_after`).
 - HPWL by net class (signal, power), and a weighted score.
 
 ## Orientation (`orient`)
@@ -470,10 +473,13 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    them, and one of an SMA input, without a rule, 50 mm (the designer: 0.9 to 3.7). `measure` said nothing either. Now
    the pad of the line pulls to the nearest pad of its connector, with the weight of F75.
    - Only the name tells such a diode from a clamp or a freewheeling one, that go elsewhere: ESD, TVS, SMBJ, SMAJ, P6KE,
-     RClamp, USBLC… in the value or in the name of the footprint.
-   - Behind a fuse, it goes at the fuse. With a button on the line, at the button: that is what someone touches.
-   - With several connectors on the line there is no telling which one it protects, and it is placed as before. The same
-     for one in a matching network (M9), that is placed with it. The rules rule, as in F75.
+     RClamp, USBLC… in the value, in the name of the footprint or in the field with the part number (F98, below).
+   - Behind a fuse, a ferrite or a resistor below 1 Ω that is fitted, it goes at that part: they let a discharge through
+     as it comes. With a button on the line, at the button: that is what someone touches.
+   - With several connectors on the line, it goes at the one that takes a cable from outside, by the name of its
+     footprint (USB, HDMI, RJ45, SMA, a jack, a terminal block…), if there is only one (F98). If not, there is no telling
+     which one it protects, and it is placed as before. The same for one in a matching network (M9), that is placed with
+     it. The rules rule, as in F75.
 
    Of 64 boards looked at (private ones and KiCad's demos), 19 have such a part on a line with a single entry. On 12 of
    them all are within 5 mm of it: on one demo board, 14 of 16 at 0.4 mm. Those farther than 10 mm are nearly all on
@@ -483,6 +489,21 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    another, 0.5 mm instead of 6.7. Everything else `measure` counts stays the same on both, and the boards without such
    parts do not change. `conservative` moves two parts, both closer: one from 8.5 to 4.4 mm of its fuse, turned to face
    it, and another from 2.3 to 0.6.
+   **Which parts are protections** (F98, `verify._PROTECTION`). The list of F79 had 61 % of the 34,079 parts that JLCPCB
+   sells as TVS or ESD protections (77 % by the units in stock), and 233 of the 351 in KiCad's symbol libraries. It also
+   took 755 other parts for one: RS-232 drivers whose reel ends in "ESD+T", Zeners called SMBJ5xxx. With the families of
+   the catalogues it has 86 % (95 %) and 300, and 242 others, most of them Zeners, filters and surge arresters.
+   - What is left out is of small makers, or its name could be any other part's. KiCad's 51 are mostly transient
+     blocking units (TBU), PolyZen and overvoltage switches, that go in series with the line.
+   - A value may say only what the diode stands ("5V"). The part number is read then, from the field that has it (MPN,
+     Manufacturer Part Number…; not a shop's code), and the description of the symbol, but only a diode's: the ones of
+     many ICs boast of their own protection.
+   - Guessing it from the connections alone (a diode from a line of a connector to ground) was left out: with these
+     names, no protection of the 64 boards needs it, and the clamps, and the reverse diodes at the inputs of one
+     board, would be taken for one.
+
+   On the 64 boards, the 188 it knew are all still there, with six more: the three of an HDMI connector, two that said
+   only "5V" and one of a small maker.
    **The resistor that sets a pin** (F80, `verify._setter`). A current limit, a bias current or a frequency is set by one
    resistor from a pin to ground, and the datasheets ask for it at the pin. Its ground pad finds ground anywhere, so it
    went where there was room: 10 mm from the pin on a private board (the designer: 2.5). Alone on the net of a single IC
@@ -1030,8 +1051,9 @@ protections' were nowhere. The assistant had to work out the rule from the sente
 - **What is asked**: which part a capacitor goes with, if a pin of another IC is as near as its own (F91) or, for a bulk
   one, if its owner in the schematic is in doubt (F19); which pin the capacitor of a reset shared by two ICs goes to
   (F22); which gate a resistor goes next to, if its net reaches several (F24); and which connector the line of a
-  protection comes in by, if it goes to several (F79). A protection whose line reaches no connector is not asked about:
-  there is no answer to offer. Neither is a converter and its inductor, as both answers are the same pad (F86).
+  protection comes in by, if it goes to several and none, or more than one, takes a cable (F79, F98). A protection whose
+  line reaches no connector is not asked about: there is no answer to offer. Neither is a converter and its inductor, as
+  both answers are the same pad (F86).
 - **Each answer has its rule**, a `decoupling` or a `near` of 5 mm: designers put a gate's resistor 2 to 5 mm from it. It
   also has the distance on the board that was read and the one in the schematic. Those are hints: for 100 nF the
   schematic is not to be trusted, as they are drawn in blocks. The pin the tool took is always one of the answers.
@@ -1247,9 +1269,11 @@ times including reading the board.)
   anyway.
 - The resistor that sets a pin (F80) is known by being alone on it: one in series with a capacitor, or two in series or
   in parallel, are placed by track length.
-- A protection (F79) is known by its name only: one called by a part number of its own ("D5V0L1B2") is placed by track
-  length, and a Zener used as one too. The connector is known by its reference (J, CN, USB, CON, P) or by the library of
-  its footprint. A connector between two boards counts as any other, although no one touches it.
+- A protection (F79) is known by its name, its part number or its description only: one of a maker that is not in the
+  list, with nothing else that says it (F98), is placed by track length, and a Zener used as one too. That an IC comes
+  before it is judged by the gap to where the line comes in, not by the track. The connector is known by its reference
+  (J, CN, USB, CON, P) or by the library of its footprint. A connector between two boards counts as any other, although
+  no one touches it.
 - The copper that joins the pads of a net tie is taken as the shape around them; one drawn wider than its pads is not
   read.
 - One side; anchors are not placed; flipping through IPC is untested.
@@ -1418,3 +1442,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F95 | with some ICs still outside the board, `place` from scratch took their parts to the point of the edge nearest to them, up to 94 mm from the pin they were "next to". Those ICs also took capacitors from the ones on the board: seven 100 nF of a microcontroller went to the memory outside, found no room there, and ended at another memory, most of them about 20 mm from their pins | an anchor not placed yet draws no part. What goes only with it stays where it is and is listed in `waiting`, with the reason. On that board, 27 parts wait, the seven capacitors are at the microcontroller's pins, and the mean decoupling route goes from 13.85 to 1.21 mm. Its converters are not measured either |
 | F96 | when the value of an inductor was its part number (LQP03HQ2N4B02D), the matching inductors of an antenna were taken for a converter's: six of the ten switch nodes that `measure` gave on a private board. They went next to their pin only for that: with the value written as 2n4 two of them went 5.5 and 6.6 mm away, as the radio's network was not seen as one | the value is read from the part numbers of known RF series, and an inductor at a pin called RFI, RFO, RF or ANT is no converter's. The network is laid from the radio's pin, though the symbol does not say which of its pins is the supply of its output stage. An inductor of nH before a supply pin, with capacitors to ground there, is that pin's filter. On that board the four real switch nodes are left, and the 18 parts of the radio's networks are 0.8 mm from the designer's on average instead of 2.0. Also ferrites of two more makers, and antenna connectors by their name or footprint, with the inductor that feeds an active antenna on their line |
 | F97 | the reference texts travel with their parts, and after `apply` they were over the pads and the silkscreen of the new neighbours: with the two public boards placed from scratch, KiCad's DRC gave 64 and 73 clashes of references, to mend by hand one by one | `apply` moves the ones that clash to another place next to their part, in the same commit, and `measure` counts them. On those two boards none is left, nor new ones in conservative mode; saved by KiCad and checked with its DRC (10.0.9 and the 11 nightly of 12-17), with no footprint different from its library because of it |
+| F98 | the ESD arrays of an HDMI connector (`PUSB3F96X`) and two diodes with "5V" as their value were not known as protections, on two demo boards; nor were 39 % of the ones in JLCPCB's catalogue, while RS-232 drivers and Zeners were. One behind a 0 Ω link or a ferrite had nowhere to go. An array counted by its nearest line, so a line far from it was not told | the families of the catalogues (86 % of them, 95 % by stock), the field with the part number, and a diode's description. A fitted link, shunt or ferrite counts as the fuse did, and of several connectors, the only one that takes a cable. `measure` counts the farthest line, and tells the IC that a line meets before its protection |
