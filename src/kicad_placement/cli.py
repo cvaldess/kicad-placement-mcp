@@ -124,8 +124,11 @@ def _applied(rep, proposal) -> None:
 
 
 def _warnings(rep) -> None:
+    from .questions import line
     for a in rep.warnings:                   # to stderr: the normal output may be JSON
         print("warning:", a, file=sys.stderr)
+    for q in getattr(rep, "questions", []):  # (`apply` has none)
+        print("question:", line(q), file=sys.stderr)
 
 
 if __name__ == "__main__":

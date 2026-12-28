@@ -23,13 +23,20 @@ from .rules import FORMAT
 
 INSTRUCTIONS = """\
 Component placement tool for KiCad boards (.kicad_pcb). Workflow:
-1. `measure`: metrics and problems of the current placement.
+1. `measure`: metrics and problems of the current placement, and `questions`: what the board does not tell.
 2. `place` (places the 2-pad passives around the anchors) or `orient` (only rotates): they propose, they touch nothing.
    Compare the before/after summary and explain to the user what changes and what is still wrong.
 3. `apply`: takes the proposal to the board open in KiCad (one commit = one Ctrl+Z; it does not save). Only when the
    user asks for it; KiCad has to be open with the IPC API server enabled and the PCB editor open.
 Proposals and views are written to the placement/ folder next to the board. Do not look at the image (PNG) unless the
-user asks for it. The board's rules (anchors, decoupling, constraints, isolation barriers) go in
+user asks for it.
+Each of the `questions` has the possible answers, those that would move a part the most first, and the rule to add for
+each. `mm` (on the board) and `schematic_mm` are hints, not answers. Look first in the schematic and the datasheets, and
+add the rule of what they say to the rules file, with the reason in a "_why" key. Ask the user only what they do not
+say. Parts in the same question may have different answers. If what the tool took is right, or no answer fits, put the
+part in "settled" with the reason. `place` from scratch may ask more than `measure`, as it does not look at where the
+parts were: add those rules too and run it again.
+The board's rules (anchors, decoupling, constraints, isolation barriers) go in
 placement/<board>.rules.json (format below); if `warnings` says the .kicad_dru has a clearance the rules do not
 cover, add the "barrier" before trusting the placer. Any placement the user considers wrong is a failure of the tool or
 of the rules: help the user report it (https://github.com/cvaldess/kicad-placement-mcp/issues) instead of fixing it by
@@ -40,6 +47,9 @@ hand on the board.
 server = MCPServer("kicad-placement", instructions=INSTRUCTIONS)
 
 _PROPOSES = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+
+
+QUESTIONS = 10       # in the answer of a tool
 
 
 @contextmanager
@@ -77,6 +87,12 @@ def _rules(p: Path, rules: str | None) -> tuple[dict | None, str | None]:
     return (actions.read_rules(r), str(r)) if r.is_file() else (None, None)
 
 
+def _questions(rep) -> dict:
+    """The questions that matter the most; the rest are in the JSON (a demo board of KiCad has 30)."""
+    more = len(rep.questions) - QUESTIONS
+    return {"questions": rep.questions[:QUESTIONS]} | ({"more_questions": f"{more} more in the JSON"} if more > 0 else {})
+
+
 def _refs(text: str | None) -> set[str] | None:
     return {x.strip() for x in text.split(",") if x.strip()} if text else None
 
@@ -87,7 +103,8 @@ def measure(board: str, rules: str | None = None) -> dict:
 
     board: path of the .kicad_pcb. rules: path of the rules JSON (default: placement/<board>.rules.json if it exists;
     its format is in the server instructions, and a wrong key is an error that names it).
-    Returns the summary, the problems (one line each), warnings and the paths of the JSON report and the PNG view.
+    Returns the summary, the problems (one line each), warnings, questions and the paths of the JSON report and the PNG
+    view.
     """
     with _clear_errors():
         p = _board(board)
@@ -95,7 +112,7 @@ def measure(board: str, rules: str | None = None) -> dict:
         j, png = _outputs(p, "measure")
         rep = actions.measure(p, r, j, png)
         return {"board": str(p), "rules": r_path, "summary": rep.summary(), "problems": actions.problems(rep),
-                "warnings": rep.warnings, "json": str(j), "png": str(png)}
+                "warnings": rep.warnings, **_questions(rep), "json": str(j), "png": str(png)}
 
 
 @server.tool(annotations=_PROPOSES)
@@ -113,7 +130,7 @@ def orient(board: str, rules: str | None = None, only: str | None = None) -> dic
         res, after = actions.orient(p, r, _refs(only), j, png)
         rotations = [f"{g['ref']} {g['angle_before']:g}° → {g['angle_after']:g}°: {g['reason']}" for g in res["rotations"]]
         return {"board": str(p), "rules": r_path, "rotations": rotations, "summary": res["summary"],
-                "problems": actions.problems(after), "warnings": after.warnings,
+                "problems": actions.problems(after), "warnings": after.warnings, **_questions(after),
                 "proposal": str(j), "png": str(png)}
 
 
@@ -129,7 +146,7 @@ def place(board: str, rules: str | None = None, movable: str | None = None, cons
     force: place even if the .kicad_dru has an isolation clearance the rules do not cover (by default it refuses).
     It may take a few minutes on large boards.
     Returns the parts that change (with how much they move), those that stay, those with no room, the before/after
-    summary, the problems left and the paths; the JSON is the proposal that `apply` reads.
+    summary, the problems left, the questions and the paths; the JSON is the proposal that `apply` reads.
     """
     with _clear_errors():
         p = _board(board)
@@ -142,6 +159,7 @@ def place(board: str, rules: str | None = None, movable: str | None = None, cons
         return {"board": str(p), "rules": r_path, "changed": changed, "unchanged": res["unchanged"],
                 "no_room": [f"{r}: {res['no_room_why'].get(r) or 'no room'}" for r in res["no_room"]],
                 "summary": res["summary"], "problems": actions.problems(after), "warnings": after.warnings,
+                **_questions(after),
                 "proposal": str(j), "png": str(png)}
 
 

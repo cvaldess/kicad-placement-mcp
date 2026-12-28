@@ -17,7 +17,7 @@ _RECT = "[x0, y0, x1, y1]"
 
 TOP = {"anchors": _LIST, "movable": _LIST, "decoupling": 'an object such as {"C8": "U3:16"}',
        "decoupling_exempt": _LIST, "overlap_exempt": "a list", "edge_exempt": _LIST, "edge_mm": _NUM,
-       "constraints": "a list of objects, each with a \"type\""}
+       "settled": 'an object such as {"R27": "why"}', "constraints": "a list of objects, each with a \"type\""}
 
 # type → (required keys, optional keys, example). A tuple of keys in `required` means "at least one of them".
 TYPES: dict[str, tuple[dict, dict, str]] = {
@@ -47,6 +47,7 @@ Rules file: a JSON object; every key is optional. Distances in mm, edge to edge.
 - "anchors": ["C1"] (2-pad parts that must not move), "movable": ["TP3"] (other parts that may move)
 - "decoupling": {"C8": "U3:16"} (the pin a capacitor decouples), "decoupling_exempt": ["U10:5"]
 - "overlap_exempt": ["J7", "J2–J3"], "edge_exempt": ["J1"], "edge_mm": 0.5
+- "settled": {"R27": "why"} (parts whose question is closed: what the tool does with them is right)
 - "constraints": a list of objects, each with a "type":
 """ + "\n".join(f"  {ex}" for _, _, ex in TYPES.values()) + """
 A barrier comes from an isolation clearance rule of the .kicad_dru: "dru" is the rule's name, "min" its clearance, and

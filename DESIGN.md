@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F91 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F92 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py)) or
@@ -620,8 +620,8 @@ Places the 2-pad passives (R, C, L, D, LED, F, FB…) around the fixed anchors.
    connector) is not decoupling: the `near` rules, unless a `decoupling` rule ties it to a pin (F34).
 3. **Owner from the schematic** (F19, bulk capacitors only): the part of its sheet, with a pin on the net, drawn nearest
    to it (IC, connector, buzzer or output inductor). If the second is almost as close (< 1.5×), it is not decided and
-   the placer warns, naming the pin it chose and, when it is neither candidate, why (F28). Small capacitors ignore
-   the schematic: they are usually drawn in blocks far from their IC.
+   it is asked (*Questions*, below), with the pin the placer chose and, when it is neither candidate, why (F28). Small
+   capacitors ignore the schematic: they are usually drawn in blocks far from their IC.
    **A transistor is not the owner if there is an IC** (F84, `verify._supplies_an_ic`). A supply often comes in through
    a transistor (reverse polarity, a load switch), and the capacitor of the IC behind is drawn between the two. The
    transistor only passes the current on. So neither it nor a resistor network owns a capacitor when an IC of its sheet
@@ -955,6 +955,33 @@ For placements done by hand: it starts from the current one.
 
 On BY1515, conservative mode changes 3 parts out of 47 (constraints missed 2 → 0, blocked decoupling 1 → 0).
 
+## Questions
+
+What the tool cannot tell from the board, as a list with the rule to write for each answer (F92,
+[questions.py](src/kicad_placement/questions.py)). They were sentences in the warnings, some only in `place`, and the
+protections' were nowhere. The assistant had to work out the rule from the sentence.
+
+- **What is asked**: which part a capacitor goes with, if a pin of another IC is as near as its own (F91) or, for a bulk
+  one, if its owner in the schematic is in doubt (F19); which pin the capacitor of a reset shared by two ICs goes to
+  (F22); which gate a resistor goes next to, if its net reaches several (F24); and which connector the line of a
+  protection comes in by, if it goes to several (F79). A protection whose line reaches no connector is not asked about:
+  there is no answer to offer. Neither is a converter and its inductor, as both answers are the same pad (F86).
+- **Each answer has its rule**, a `decoupling` or a `near` of 5 mm: designers put a gate's resistor 2 to 5 mm from it. It
+  also has the distance on the board that was read and the one in the schematic. Those are hints: for 100 nF the
+  schematic is not to be trusted, as they are drawn in blocks. The pin the tool took is always one of the answers.
+- **One question for the capacitors of a net with the same candidates**, though each may have its own answer. The one
+  whose candidates are farthest apart goes first, because its answer moves a part the most. The answer of an MCP tool
+  has the first ten, and the JSON has them all.
+- **Not asked if the board already answers**: the part is within 6 mm of one candidate and the next one is more than
+  twice as far. Whoever placed it there knew. `place` from scratch does ask, as it does not look at where the parts were.
+- **`settled`** in the rules closes a question when what the tool does is right and there is no rule to write, with the
+  reason. The pin of that capacitor is not counted as ambiguous either.
+- **They change no placement**: the tool goes on with its choice, as before. On 65 boards without their rules, `measure`
+  asks 77 questions and `place` from scratch would ask 131. Every answer, written as a rule, closes its question and is a rule
+  that can be applied.
+
+An isolation clearance of the `.kicad_dru` without its `barrier` is still a warning, and `place` still refuses (below).
+
 ## Isolation barriers
 
 After applying a placement on BY1515, the user saw R14, C4, C3 and R13 on the isolation strip. That strip is not drawn:
@@ -999,7 +1026,7 @@ BY1515 in one commit, undone by one Ctrl+Z).
 ## MCP server
 
 - Official `mcp` SDK 2.x (`MCPServer`, stdio). Tools `measure`, `orient`, `place` (they propose) and `apply` (marked
-  destructive). They return a summary, one line per problem (always naming the parts: F1), warnings and paths; the
+  destructive). They return a summary, one line per problem (always naming the parts: F1), warnings, questions and paths; the
   image is not returned.
 - Outputs next to the board, in `placement/<board>.<action>.{json,png}`; rules in `placement/<board>.rules.json`.
 - The server's instructions carry the rules format ([rules.py](src/kicad_placement/rules.py), `FORMAT`): an assistant
@@ -1184,7 +1211,7 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F25 | pads placed on tracks of other nets | tracks at the class clearance; own routing excluded |
 | F26 | conservative: a short lost its site or stayed | minimal nudge first; a short never stays |
 | F27 | applied rotations differed from the library by 1 nm (kipy) | exact 90° rotations, KiCad's rounding at other angles; footprint shape checked |
-| F28 | the doubtful-owner warning did not say where the capacitor went | chosen pin and why in the warning |
+| F28 | the doubtful-owner warning did not say where the capacitor went | chosen pin and why in the warning (since F92, in the question) |
 | F29 | with only the MCP server, an assistant could not write a barrier: no format in sight, wrong keys ignored | format in the server's instructions; rules checked when read; the refusal gives the exact constraint |
 | F30 | a part placed by a `near` only said "pads towards their net" | the reason gives each `near`, measured where the part ended up |
 | F31 | `apply` put back, without a word, a part moved by hand that the conservative proposal leaves | parts left where they are are checked against KiCad too |
@@ -1247,4 +1274,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F88 | with that resistor there, two capacitors tied to a supply pin of the PHY ended up farther from it. A later search, for a track left out, found how to put them back with nothing worse, and threw it away because it did not free that track | the last search for a track left out, if it frees none, keeps a way that leaves the parts nearer to the rules they break. At the end, each part that breaks a rule is looked at again on its own, and moves if that leaves no more tracks out. Both only to meet one more, or to come 0.1 mm nearer in all |
 | F89 | on a private board with the footprints of a reference design, 160 of 245 without a courtyard, `measure` told 73 overlaps that were not there, and the real ones were lost among them. In conservative, `place` moved 43 parts because of them, out of 50. Each of those parts had been given a box 0.25 mm around its pads, in the axes of the board | the outline is assumed as the part is turned, with 0.1 mm around a chip, and without the corners of a part with pads on its four sides. 7 of the 73 are left, 5 of them on a courtyard that is drawn, and conservative moves 16 parts, 7 for an overlap. `measure` tells how many parts have no courtyard and which overlaps are a guess, after the others. A new site leaves the room of KiCad's footprints |
 | F90 | on the same board, `apply` said `ok: false` with the parts where they had to be: a capacitor's footprint, converted from another program, had polygons with their first point repeated at the end, and KiCad 10.0.9 drops it | a repeated point is no change. The part is listed in `library_mismatch_risk`, since the library still has the point |
-| F91 | the README said that an ambiguous match is told, and `measure` never did: `decoupling_ambiguous` was always 0. The doubt was only looked for in capacitors without a pin, and since the matching (F13) all have one. On 64 boards, 36 capacitors on 9 of them have a pin of another IC less than 1 mm farther than their own, or even nearer | a warning names each of them with its two pins and the distance to each, and the report has them in `other` and `other_mm`. A `decoupling` rule, or a `near` to the IC, settles it. After `place`, a pin is in doubt only if it was read from where the capacitor was, not if the placer chose it. The doubt changes no placement: the pin of the matching is still taken |
+| F91 | the README said that an ambiguous match is told, and `measure` never did: `decoupling_ambiguous` was always 0. The doubt was only looked for in capacitors without a pin, and since the matching (F13) all have one. On 64 boards, 36 capacitors on 9 of them have a pin of another IC less than 1 mm farther than their own, or even nearer | a question (F92) has its two pins and the distance to each, and the report has them in `other` and `other_mm`. A `decoupling` rule, or a `near` to the IC, settles it. After `place`, a pin is in doubt only if it was read from where the capacitor was, not if the placer chose it. The doubt changes no placement: the pin of the matching is still taken |
+| F92 | what the board does not tell was said in sentences: the assistant had to work out the rule from them, some were only said by `place`, and the protections whose line goes to several connectors were not told. Once the assistant knew that the choice of the tool was right, there was no way to close the doubt | `questions` in `measure`, `place` and `orient`: the candidates, the pin taken, the distances and the rule to write for each answer. `settled` closes one without a rule. Placements do not change |

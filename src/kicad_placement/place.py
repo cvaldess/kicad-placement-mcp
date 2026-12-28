@@ -45,7 +45,7 @@ from .local_routing import Raster, Tiles
 from .pairs import (beside as beside_each_other, find as find_pairs, flipped, join, joined, joined_rules, like,
                     separated, sites as pair_sites, split, tied_by_rules, unjoined)
 from .verify import (EDGE_MM, PASSIVE_PREFIXES, DECOUPLING_RADIUS, _sides, _counts, _is_power_net, overlap_area,
-                     tie_shapes, gate_warning, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
+                     tie_shapes, decoupling, schematic_owner, overlap_exempt, farads, is_bulk, decoupling_pads,
                      fb_pin, gate_pin, pins_without_decoupling, decoupling_net, converter_output, outside_zone,
                      applicable, mark_not_decoupling, assign_decoupling, rf_choke, rf_feeds, _is_capacitor, tee_line,
                      tee_margin, rf_chains, is_fanned, fan_pins, fan_tracks, fan_through, wrap, out_of_order, segments_cross,
@@ -128,8 +128,7 @@ def place(board: Board, rules: dict | None = None, movable: set[str] | None = No
           assignment: dict | None = None, report: dict | None = None) -> tuple[Board, list[Placed], list[str]]:
     """`assignment`: if a dict is given, it is filled with the pin each capacitor was worked with, to measure the result
     with the same one (F16: otherwise, the measurement afterwards recomputes it and may share them out differently).
-    `report`: if a dict is given, it is filled with `no_room` (ref → why) and `warnings` (doubtful owners in the
-    schematic).
+    `report`: if a dict is given, it is filled with `no_room` (ref → why).
 
     F64: the two series parts of a differential pair (`pairs.find`) are placed as one, side by side; if one of them does
     not move, the other goes beside it. A pair that so has no room, or breaks a rule it meets one at a time, is placed
@@ -210,7 +209,6 @@ def _place_paired(board: Board, rules: dict, movable: set[str], pairs: list, opt
     twin = {x.a: (x.a, x.b) for x in both}
     rep["no_room"] = {r: unjoined(rep["no_room"][a], both) for a in no_room for r in twin.get(a, (a,))}
     no_room = list(rep["no_room"])
-    rep["warnings"] = [unjoined(w, both) for w in rep["warnings"]]
     ill = {}
     for x in both:
         moved = any(out[r] is not hs[r] for r in (x.a, x.b))
@@ -978,18 +976,9 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                         lambda x, f, rest: constraints(x, f, rest) + surroundings(x))
     if assignment is not None:
         assignment.update(assigned)
-    warnings = []               # F19: bulk caps with a doubtful owner in the schematic, among those placed (no rule ties them),
-    nets0 = board.nets()        # with the pin they went to (F28); F24: resistors of a net with several gates, without a "near"
-    for ref in sorted(set(done) - staying - tied, key=lambda r: (len(r), r)):
-        net = _decoupling_of(pend[ref], nets0)
-        if net and is_bulk(pend[ref]) and (a := schematic_owner(board, pend[ref], net, nets0, assigned.get(ref))[1]):
-            warnings.append(a)
-        elif not any(r[0] == "near" for r in _constraints_of(ref, rules)) and (a := gate_warning(pend[ref], nets0)):
-            warnings.append(a)
     if report is not None:
         report["no_room"] = {r: reasons.get(r, "") + ("; it stays where it was, and the others go round it" if r in home else "")
                              for r in no_room}
-        report["warnings"] = warnings
     if listing:
         refs = [c.ref for c in listing]
         before, after = _costs(board, refs, assigned, rules, exempt), _costs(result, refs, assigned, rules, exempt)

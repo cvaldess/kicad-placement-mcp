@@ -42,6 +42,7 @@ class Report:
     switch: list[dict] = field(default_factory=list)        # converters' switch nodes, pin → inductor (F47)
     loops: list[dict] = field(default_factory=list)         # converters' input and output loops, to their ground (F49)
     protections: list[dict] = field(default_factory=list)   # ESD and surge ones, to where their line comes in (F79)
+    questions: list[dict] = field(default_factory=list)     # what the board does not tell (questions.py, F92)
     warnings: list[str] = field(default_factory=list)
 
     def summary(self) -> dict:
@@ -96,6 +97,10 @@ def verify(board: Board, rules: dict | None = None, doubts: dict | None = None) 
     from .local_routing import Raster
     raster = Raster(board) if any(h.pads for h in board.footprints) else None
     rep.decoupling = decoupling(board, fixed, raster, doubts=doubts)
+    settled = _expand(board, rules.get("settled", {}))           # F92
+    for d in rep.decoupling:
+        if d["ref"] in settled:
+            d.update(ambiguous=False, other=None, other_mm=None)
     rep.no_decoupling = pins_without_decoupling(board, rules.get("decoupling_exempt", ()))
     rep.hpwl = hpwl(board)
     rep.constraints = [_constraint(board, r) for r in rules.get("constraints", [])]
@@ -116,7 +121,7 @@ def verify(board: Board, rules: dict | None = None, doubts: dict | None = None) 
     rep.warnings = empty_warning(board) or \
         [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \
         + dru_warnings(board, rules) + routed_warning(board) + courtyard_warning(board) \
-        + decoupling_warnings(board, rules) + ambiguous_warning(rep.decoupling) + not_applied
+        + decoupling_warnings(board, rules) + settled_warnings(board, rules) + not_applied
     return rep
 
 
@@ -404,17 +409,6 @@ def rival(h: Footprint, ic: Footprint, number: str, nets) -> str | None:
     others = [(pin_distance(h, x, p.number), f"{x.ref}:{p.number}") for x, p in decoupling_pins(net, nets, h) if x.ref != ic.ref]
     far, pin = min(others, default=(math.inf, None))
     return pin if far - pin_distance(h, ic, number) < AMBIGUOUS_MM else None
-
-
-def ambiguous_warning(found: list[dict]) -> list[str]:
-    """F91: the capacitors whose pin is in doubt, each with its two candidates (`rival`)."""
-    if not (doubts := [d for d in found if d["ambiguous"]]):
-        return []
-    each = ", ".join(f"{d['ref']} ({d['ic']}:{d['pin']} at {d['pin_mm']:.1f} mm or {d['other']} at {d['other_mm']:.1f})"
-                     for d in doubts)
-    return [f"{len(doubts)} capacitor{'s' if len(doubts) > 1 else ''} may decouple either of two pins, and the position does "
-            f"not tell which: {each}. The first pin is the one taken. Look for the right one in the schematic, and tie "
-            "the capacitor to it with \"decoupling\" in the rules"]
 
 
 def decoupling(board: Board, assigned: dict | None = None, raster=None, only=None, doubts=None) -> list[dict]:
@@ -1291,39 +1285,30 @@ def rf_feeds(net: str, nets) -> list[tuple[Footprint, Pad]]:
     return [(hh, p) for hh, p in nets.get(net, []) if (r := rf_choke(hh, nets)) is not None and r[2] is p]
 
 
-def schematic_owner(board: Board, h: Footprint, net: str, nets, placed_at: str | None = None) -> tuple[str | None, str]:
+def schematic_owner(board: Board, h: Footprint, net: str, nets) -> tuple[str | None, tuple[str, ...]]:
     """Hint from the schematic for a capacitor on `net`: the part on its same sheet with a pin on the net whose pin is
     drawn closest to its own (IC, connector, buzzer or a buck's output inductor; not passives or TPs, nor a transistor
     if an IC takes its supply from the net: F84).
-    → (ref, "") if clear; (None, warning) if the second candidate is almost as close; (None, "") without a schematic.
+    → (ref, ()) if clear; (None, the two candidates) if the second one is almost as close (`questions` asks: F92);
+    (None, ()) without a schematic.
     In some schematics the capacitors are drawn in blocks, 30-100 mm from their IC: for 100 nF ones it is useless (they
-    came out as belonging to an inductor); for bulk ones it works (buck input → the buck, output → its inductor).
-    `placed_at` ("U2:1"): the pin the placer gave it, said in the warning, with why if it is neither candidate (F28)."""
+    came out as belonging to an inductor); for bulk ones it works (buck input → the buck, output → its inductor)."""
     dist = _schematic_distances(board, h, net, nets)
-    if not dist:
-        return None, ""
     order = sorted(dist, key=dist.get)
     if len(order) > 1 and dist[order[1]] < SCHEMATIC_MARGIN * dist[order[0]]:
-        head = (f"{h.ref} ({h.value}): doubtful owner in the schematic ({order[0]} at {dist[order[0]]:.0f} mm, "
-                f"{order[1]} at {dist[order[1]]:.0f} mm)")
-        if not placed_at:
-            return None, f"{head}: tie it with \"decoupling\" in the rules"
-        return None, (f"{head}; placed at {placed_at}{_why_there(placed_at, order[:2], net, nets)}: tie it with "
-                      f"\"decoupling\" in the rules if it belongs to another pin")
-    return order[0], ""
+        return None, (order[0], order[1])
+    return (order[0] if order else None), ()
 
 
-def _why_there(pin: str, candidates: list[str], net: str, nets) -> str:
+def why_there(pin: str, net: str, nets) -> str:
     """Why a doubtful bulk capacitor went to `pin` ("U2:1") when it is neither schematic candidate: bulk capacitors go
     to the sources of their net (F28: C6 of BY1515, candidates U5 and U4, at U2:1, the regulator's output)."""
     ref, number = pin.split(":", 1)
-    if ref in candidates:
-        return ""
     for hh, p in nets.get(net, []):
         if hh.ref == ref and p.number == number:
             if _is_inductor(hh) or is_source(hh) or is_switcher(hh, nets):
-                return f", the source of {net}"
-            return f", a power pin of {net}"
+                return f"the source of {net}"
+            return f"a power pin of {net}"
     return ""
 
 
@@ -1367,13 +1352,14 @@ def _supplies_an_ic(net: str, nets, own: Footprint) -> bool:
 _IC_REF = re.compile(r"(U|IC)\d")
 
 
-def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tuple[Footprint, Pad]], list[tuple[Footprint, Pad]]]:
+def decoupling_pads(board: Board, h: Footprint, net: str, nets,
+                    owner: str | None = None) -> tuple[list[tuple[Footprint, Pad]], list[tuple[Footprint, Pad]]]:
     """Which pads capacitor `h` on `net` may go to when the placer places it (F19) → (preferred, allowed).
     Only for placing: `measure` stays physical (what the designer put next to a pin is its decoupling, whatever the
     schematic says), and the placer passes it its assignment (F16).
     - Allowed: the IC power pins of the net and, if it is bulk, the output of the bucks (the inductor); only those of
       its schematic sheet, if there is any (a buck's input capacitor went to an IC on another sheet).
-    - Bulk with a clear owner in the schematic: only its owner's pads.
+    - Bulk with a clear owner in the schematic, or with the `owner` given: only its owner's pads.
     - Preferred: bulk ones, to the sources (regulators, converters, bucks and their inductor); small ones, to the
       consuming ICs. If there is none of that kind, any of the allowed ones."""
     if (r := reset_pin(net, nets)) is not None:         # F22: the reset one, to the pin that receives it
@@ -1390,7 +1376,7 @@ def decoupling_pads(board: Board, h: Footprint, net: str, nets) -> tuple[list[tu
     if mine := h.sheet_instance:      # M8: in KiCad 5, by the path (4ch-RF-FE: a 100 nF of channel 0 went to channel 1)
         every = [x for x in every if x[0].sheet_instance == mine] or every
     if thick:
-        owner, _ = schematic_owner(board, h, net, nets)
+        owner = owner or schematic_owner(board, h, net, nets)[0]
         if owner:
             theirs = [x for x in every if _output_pad(*x) and x[0].loop[0] == owner] \
                 or [x for x in every if x[0].ref == owner] \
@@ -1437,7 +1423,7 @@ def reset_pins(net: str, nets) -> list[tuple[Footprint, Pad]]:
 
 def reset_pin(net: str, nets) -> tuple[Footprint, Pad] | None:
     """The reset pin the net's capacitor goes to (F22: ST asks for it right at NRST, it filters what comes in along the
-    track). If there are several (a reset shared by two ICs), none: it has to be tied with "decoupling" in the rules."""
+    track). If there are several (a reset shared by two ICs), none: `questions` asks which."""
     ps = reset_pins(net, nets)
     return ps[0] if len(ps) == 1 else None
 
@@ -1457,7 +1443,7 @@ def decoupling_pins(net: str, nets, own: Footprint | None) -> list[tuple[Footpri
 
 def decoupling_warnings(board: Board, rules: dict | None) -> list[str]:
     """"decoupling" rules that cannot be met (they used to be ignored silently: a capacitor tied to a pin on a signal
-    net) and reset capacitors with several possible pins (F22)."""
+    net)."""
     rules = rules or {}
     hs, nets = board.by_ref(), board.nets()
     fixed = rules.get("decoupling", {})
@@ -1481,17 +1467,14 @@ def decoupling_warnings(board: Board, rules: dict | None) -> list[str]:
         else:
             continue
         out.append(f"\"decoupling\" rule {c} → {dest}: {why_not}")
-    seen = set()
-    for h in board.footprints:
-        if not _is_capacitor(h) or h.ref in fixed or h.not_decoupling or is_ground(h.pads[0].net) == is_ground(h.pads[1].net):
-            continue
-        pv = next(p for p in h.pads if not is_ground(p.net))
-        ps = reset_pins(pv.net, nets)
-        if len(ps) > 1 and pv.net not in seen:
-            seen.add(pv.net)
-            out.append(f"{h.ref} ({h.value}): the reset net {pv.net.rsplit('/', 1)[-1]} reaches several pins "
-                       f"({', '.join(f'{a.ref}:{q.number}' for a, q in ps)}): tie it with \"decoupling\" in the rules")
     return out
+
+
+def settled_warnings(board: Board, rules: dict | None) -> list[str]:
+    """F92: what "settled" names and is not on the board. A pattern that matches nothing is not told."""
+    refs = board.by_ref()
+    return [f"\"settled\" {r}: not on the board" for r in (rules or {}).get("settled", {})
+            if r not in refs and not set("*?[") & set(r)]
 
 
 _FB = re.compile(r"^(V?FB|ADJ|V?SENSE|FBK)\d*(_\d+)?$", re.I)
@@ -1539,18 +1522,14 @@ def gate_pin(h: Footprint, p: Pad, nets) -> tuple[Footprint, Pad] | None:
     """The gate (or base) of which `h` is the resistor to ground, to a power net or to the source: it goes next to it,
     as designers place them (2-5 mm: R10, R7 and R12 of BY1515, R20 of PRUEBA_INA). F24: a pull-down was left next to
     the series resistor, 13 mm from the gate: for track length, any point between the two was the same. If the net
-    reaches several gates, none: a warning is given (`gate_warning`)."""
+    reaches several gates, none: `questions` asks which (`several_gates`)."""
     ctl = _gates(h, p, nets)
     return ctl[0] if len(ctl) == 1 else None
 
 
-def gate_warning(h: Footprint, nets) -> str | None:
-    for p in h.pads:
-        if len(ctl := _gates(h, p, nets)) > 1:
-            return (f"{h.ref} ({h.value}): the net {p.net.rsplit('/', 1)[-1]} reaches several gates "
-                    f"({', '.join(f'{t.ref}:{g.number}' for t, g in ctl)}): placed by track length; if it goes "
-                    f"next to one, tie it with a \"near\"")
-    return None
+def several_gates(h: Footprint, nets) -> list[tuple[Footprint, Pad]]:
+    """The gates that the net of resistor `h` reaches, if there are several: it goes by track length, next to none."""
+    return next((ctl for p in h.pads if len(ctl := _gates(h, p, nets)) > 1), [])
 
 
 # ------------------------------------------------------------------ the parts that go at one pin (F75, F77, F80)
@@ -1660,7 +1639,13 @@ def is_protection(h: Footprint) -> bool:
 def _entry(net: str, nets) -> list[tuple[Footprint, Pad]]:
     """F79: the pads by which a discharge on line `net` comes in to the board: those of its only button, where someone
     touches it, whatever connector it goes on to; or those of its only connector; or, behind a fuse, those of the fuse.
-    None with several: a protection is there for one of them, and there is no telling which."""
+    None with several: a protection is there for one of them, and there is no telling which (`questions` asks)."""
+    ends = _entries(net, nets)
+    return ends if len({x.ref for x, _ in ends}) == 1 else []
+
+
+def _entries(net: str, nets) -> list[tuple[Footprint, Pad]]:
+    """The same, with all of them if there are several."""
     members = nets.get(net, []) if net else []
     for ends in ([(x, q) for x, q in members if _BUTTON.match(x.ref) and not _is_power_net(net, nets)],
                  [(x, q) for x, q in members if _comes_in(x)],
@@ -1668,7 +1653,7 @@ def _entry(net: str, nets) -> list[tuple[Footprint, Pad]]:
                   and any(_comes_in(y) for p in x.pads if p.net and p.net != net and not is_ground(p.net)
                           for y, _ in nets.get(p.net, []))]):
         if ends:
-            return ends if len({x.ref for x, _ in ends}) == 1 else []
+            return ends
     return []
 
 

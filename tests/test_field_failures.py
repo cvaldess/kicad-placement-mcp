@@ -16,6 +16,7 @@ from kicad_placement import actions
 from kicad_placement.apply import Move, apply, read_moves
 from kicad_placement.kicad_pcb import read_board
 from kicad_placement.model import Footprint, Pad, Board, Via
+from kicad_placement.questions import ask, line
 from kicad_placement.verify import Report, overlaps, verify
 from kicad_placement.copper import pads_on_vias
 from boards import BY1515 as BY, BY1515_RULES as RULES_BY, INA
@@ -468,7 +469,7 @@ def test_f22_place_reset_and_rule_on_a_signal_net():
 
 
 def test_f22_shared_reset_warns():
-    """A reset that reaches two micros: it is not chosen automatically; a warning asks to tie it in the rules."""
+    """A reset that reaches two micros: it is not chosen automatically; a question offers both (F92)."""
     from dataclasses import replace
     from kicad_placement.verify import reset_pin
     p = _f22_board()
@@ -476,9 +477,12 @@ def test_f22_shared_reset_warns():
     u6 = replace(u6, pads=[replace(q, pin_type="input") if q.number == "4" else q for q in u6.pads])
     p = replace(p, footprints=[u6 if h.ref == "U6" else h for h in p.footprints])
     assert reset_pin("NRST", p.nets()) is None
-    assert any(a.startswith("C24 (100n): the reset net NRST reaches several pins (U8:21, U6:4)") or
-               a.startswith("C24 (100n): the reset net NRST reaches several pins (U6:4, U8:21)")
-               for a in verify(p).warnings)
+    q, = [q for q in ask(p, {}, []) if q["about"] == "reset"]
+    assert q["refs"] == ["C24"] and {a["to"] for a in q["answers"]} == {"U8:21", "U6:4"} and q["taken"] == {"C24": None}
+    for a in q["answers"]:
+        assert a["rule"] == {"decoupling": {"C24": a["to"]}}
+        assert not any(x["about"] == "reset" for x in ask(p, a["rule"], []))
+
 
 
 # ------------------------------------------------------------------ F24: the gate resistor
@@ -532,9 +536,9 @@ def test_f24_pull_down_next_to_the_gate():
 
 def test_f24_open_drain_pull_up_and_several_gates():
     """If the net has an open-drain output, the resistor is its pull-up (like the FAN pin of an EMC2101); if it reaches
-    two gates, none is chosen and a warning is given."""
+    two gates, none is chosen and a question offers both (F92)."""
     from dataclasses import replace
-    from kicad_placement.verify import gate_warning, gate_pin
+    from kicad_placement.verify import several_gates, gate_pin
     p = _f24_board()
     u2 = Footprint("U2", "EMC2101", "MSOP-8", 20, 5, 0, "F", [
         Pad("4", "FAN_G", 19, 5, 0.4, 0.8, 0, "rect", "smd", ("F.Cu",), pin_type="open_collector", function="FAN"),
@@ -545,17 +549,22 @@ def test_f24_open_drain_pull_up_and_several_gates():
     two = replace(p, footprints=p.footprints + [_q("Q3", 30, 30, "FAN_G", "GND", "FAN_N")])
     r35 = two.by_ref()["R35"]
     assert not any(gate_pin(r35, q, two.nets()) for q in r35.pads)
-    assert gate_warning(r35, two.nets()).startswith("R35 (100k): the net FAN_G reaches several gates (Q2:1, Q3:1)")
+    assert [f"{t.ref}:{g.number}" for t, g in several_gates(r35, two.nets())] == ["Q2:1", "Q3:1"]
+    q, = [q for q in ask(two, {}, [], scratch=True) if q["about"] == "gate"]
+    assert q["question"] == "which control pin on FAN_G does R35 (100k) go next to?" and q["taken"] == {"R35": None}
+    assert [a["rule"] for a in q["answers"]] == [
+        {"constraints": [{"type": "near", "a": "R35", "b": to, "max": 5.0}]} for to in ("Q2:1", "Q3:1")]
+    assert not any(ask(two, a["rule"], [], scratch=True) for a in q["answers"])
 
 
 @missing_by
 def test_f24_by1515_gates():
     """On the designer's hand placement, the resistors with a gate are found."""
-    from kicad_placement.verify import gate_warning, gate_pin
+    from kicad_placement.verify import several_gates, gate_pin
     p = read_board(BY)
     nets = p.nets()
     out = {h.ref: f"{x[0].ref}:{x[1].number}" for h in p.footprints for q in h.pads if (x := gate_pin(h, q, nets))}
-    assert (out, {h.ref for h in p.footprints if gate_warning(h, nets)}) == (
+    assert (out, {h.ref for h in p.footprints if several_gates(h, nets)}) == (
         {"R10": "Q3:1", "R7": "Q2:1", "R12": "Q4:1"}, set())
 
 
@@ -633,21 +642,19 @@ def test_f26_a_short_never_stays():
 
 @missing_by
 def test_f28_doubtful_owner_says_where_it_went():
-    """F28: the warning of a doubtful owner named only the two schematic candidates, not the pin the placer chose. C6 of
-    BY1515 (candidates U5 and U4) goes, rightly, to U2:1, the regulator's output: the warning now says so, and why."""
-    from kicad_placement.verify import schematic_owner, _why_there
+    """F28: the doubt about an owner named only the two schematic candidates, not the pin the placer chose. C6 of BY1515
+    (candidates U5 and U4) goes, rightly, to U2:1, the regulator's output: the question has it first, and why."""
+    from kicad_placement.verify import schematic_owner, why_there
     res, rep = actions.place(BY, actions.read_rules(RULES_BY), {"C6"})
     assert [c["reason"] for c in res["placed"]] == ["decoupling of U2:1"]
-    assert [a for a in rep.warnings if a.startswith("C6 ")] == [
-        "C6 (2.2uF): doubtful owner in the schematic (U5 at 226 mm, U4 at 241 mm); placed at U2:1, the source of "
-        "/+3V3_TC: tie it with \"decoupling\" in the rules if it belongs to another pin"]
+    q, = [q for q in rep.questions if q["refs"] == ["C6"]]
+    assert q["taken"] == {"C6": "U2:1"} and [a["to"].split(":")[0] for a in q["answers"]] == ["U2", "U5", "U4"]
+    assert [a.get("why") for a in q["answers"]] == ["the source of /+3V3_TC", None, None]
+    assert [round(a["schematic_mm"]["C6"]) for a in q["answers"][1:]] == [226, 241]
     p = read_board(BY)
     nets, hs = p.nets(), p.by_ref()
-    assert schematic_owner(p, hs["C6"], "/+3V3_TC", nets)[1].endswith("U4 at 241 mm): tie it with \"decoupling\" in the rules")
-    assert schematic_owner(p, hs["C4"], "/+5V_TC", nets, "U2:8")[1].endswith(
-        "U1 at 407 mm); placed at U2:8: tie it with \"decoupling\" in the rules if it belongs to another pin")
-    assert _why_there("U4:5", ["U5", "U4"], "/+3V3_TC", nets) == ""                    # a candidate: nothing to explain
-    assert _why_there("U3:16", ["U5", "U4"], "/+3V3_TC", nets) == ", a power pin of /+3V3_TC"
+    assert schematic_owner(p, hs["C6"], "/+3V3_TC", nets) == (None, ("U5", "U4"))
+    assert why_there("U3:16", "/+3V3_TC", nets) == "a power pin of /+3V3_TC"
 
 
 # ------------------------------------------------------------------ F29
@@ -4135,8 +4142,7 @@ def test_f84_who_else_does_not_keep_it(monkeypatch):
     assert _f84_owner(_f84_input(monkeypatch, j1, drawn={"J1": 5})) == ("J1", ["J1:1"])
     u2 = _f84_ic("U2", 40, 40, {**net, "1": ("VIN", -1, 0, "power_in")})
     b = _f84_input(monkeypatch, u2, drawn={"U2": 55})
-    owner, warning = schematic_owner(b, b.by_ref()["C1"], "VIN", b.nets())
-    assert owner is None and "doubtful owner in the schematic (U1 at 50 mm, U2 at 55 mm)" in warning
+    assert schematic_owner(b, b.by_ref()["C1"], "VIN", b.nets()) == (None, ("U1", "U2"))
 
 
 def test_f84_the_capacitor_goes_to_the_ic(monkeypatch):
@@ -4499,7 +4505,7 @@ def test_f86_the_owner_is_the_converter(monkeypatch):
     at = {"C2": 0, "U1": 10, "L1": 40, "U2": 90}
     monkeypatch.setattr(schematic, "pins",
                         lambda b, h: {p.number: (at[h.ref], 0.0) for p in h.pads} if h.ref in at else None)
-    assert schematic_owner(b, b.by_ref()["C2"], "+5V", b.nets()) == ("U1", "")
+    assert schematic_owner(b, b.by_ref()["C2"], "+5V", b.nets()) == ("U1", ())
     assert _f86_pads(b) == ["L1:2"]
     at.update(U1=90, U2=10)
     assert _f86_pads(b) == ["U2:1"]                                                         # drawn at the load: its own
@@ -4969,8 +4975,8 @@ def _f91_board(*caps) -> Board:
                                               box(x - 1, y - 0.5, x + 1, y + 0.5)) for r, x, y in caps], box(0, 0, 30, 25))
 
 
-def _f91_doubts(rep) -> list[str]:
-    return [w for w in rep.warnings if "may decouple either of two pins" in w]
+def _f91_ask(board, rules=None) -> list[str]:
+    return [line(q) for q in ask(board, rules, verify(board, rules).decoupling)]
 
 
 def test_f91_measure_says_which_two_pins_a_capacitor_may_decouple():
@@ -4981,15 +4987,14 @@ def test_f91_measure_says_which_two_pins_a_capacitor_may_decouple():
     d, = rep.decoupling
     assert (d["ic"], d["pin"], d["pin_mm"], d["other"], d["other_mm"]) == ("U1", "1", 3.44, "U2:1", 3.77)
     assert rep.summary()["decoupling_ambiguous"] == 1
-    w, = _f91_doubts(rep)
-    assert w.startswith("1 capacitor may ") and "C1 (U1:1 at 3.4 mm or U2:1 at 3.8)" in w and '"decoupling"' in w
+    assert _f91_ask(board) == ["which part does C1 (100n) go with on VCC? U1:1 (3.4 mm away, taken) or U2:1 (3.8 mm away)"]
     for rules in ({"decoupling": {"C1": "U1:1"}}, {"decoupling": {"C1": "U2:1"}},       # a rule settles it, whichever it is,
                   {"constraints": [{"type": "near", "a": "C1", "b": "U2:1", "max": 5}]}):   # and so does a "near" (F48)
         rep = verify(board, rules)
-        assert rep.summary()["decoupling_ambiguous"] == 0 and _f91_doubts(rep) == []
+        assert rep.summary()["decoupling_ambiguous"] == 0 and _f91_ask(board, rules) == []
         assert (rep.decoupling[0]["other"], rep.decoupling[0]["other_mm"]) == (None, None)
-    clear = verify(_f91_board(("C1", 12.3, 8.0)))                                       # 3.05 and 4.21 mm
-    assert clear.summary()["decoupling_ambiguous"] == 0 and _f91_doubts(clear) == []
+    clear = _f91_board(("C1", 12.3, 8.0))                                               # 3.05 and 4.21 mm
+    assert verify(clear).summary()["decoupling_ambiguous"] == 0 and _f91_ask(clear) == []
 
 
 def test_f91_in_doubt_too_when_the_other_ic_is_nearer():
@@ -5007,18 +5012,144 @@ def test_f91_place_keeps_the_doubt_of_a_pin_read_from_the_position(tmp_path, mon
     monkeypatch.setattr(actions, "read_board", lambda _: board)
     res, rep = actions.place("x", conservative=True)
     assert res["summary"]["decoupling_ambiguous"] == {"before": 1, "after": 1}
-    assert rep.decoupling[0]["ic"] == "U1" and "U2:1" in _f91_doubts(rep)[0]
+    q, = rep.questions
+    assert rep.decoupling[0]["ic"] == "U1" and q["taken"] == {"C1": "U1:1"} and res["questions"] == [q]
+    assert q["answers"][0]["mm"] == {"C1": 3.4}                                         # on the board that was read
     res, rep = actions.place("x")
     assert res["changed"] == 1 and res["summary"]["decoupling_ambiguous"] == {"before": 1, "after": 0}
-    assert _f91_doubts(rep) == []
+    assert rep.questions == []
     res, rep = actions.place("x", {"anchors": ["C1"]})                                  # it cannot move: as it was
-    assert res["summary"]["decoupling_ambiguous"] == {"before": 1, "after": 1} and _f91_doubts(rep)
+    assert res["summary"]["decoupling_ambiguous"] == {"before": 1, "after": 1} and rep.questions
 
 
 @missing_by
 def test_f91_on_a_public_board():
     """BY1515: C8 is 2.45 mm from U3:16 and 3.34 from U5:8 (the README's example of a "decoupling" rule)."""
     rules = actions.read_rules(RULES_BY)
-    w, = _f91_doubts(verify(read_board(BY), rules))
-    assert "C8 (U3:16 at 2.5 mm or U5:8 at 3.3)" in w
-    assert _f91_doubts(verify(read_board(BY), {**rules, "decoupling": {"C8": "U3:16"}})) == []
+    q, = [q for q in actions.measure(BY, rules).questions if q["refs"] == ["C8"]]
+    assert [(a["to"], a["mm"]["C8"]) for a in q["answers"]] == [("U3:16", 2.4), ("U5:8", 3.3)]
+    assert not any("C8" in q["refs"] for q in actions.measure(BY, {**rules, **q["answers"][0]["rule"]}).questions)
+
+
+# ------------------------------------------------------------------ F92: what the board does not tell, with the rule for each answer
+
+def _f92_board(monkeypatch, drawn: dict, *caps) -> Board:
+    """U1, a regulator's load, at (10, 10) and U2 at (40, 10) on VCC; bulk capacitors at `caps` (ref, x, y); `drawn`: how far
+    along the sheet each part is."""
+    from kicad_placement import schematic
+    ics = [_footprint(r, x, 13, [replace(_pad("1", x, 10, "VCC", w=0.6, h=0.6), pin_type="power_in"),
+                                 _pad("2", x - 1, 14, "GND"), _pad("3", x + 1, 14, "GND")], cy=box(x - 1.5, 9.5, x + 1.5, 15))
+           for r, x in (("U1", 10), ("U2", 40))]
+    cs = [Footprint(r, "10u", "", x, y, 0, "F", [_pad("1", x - 0.5, y, "VCC", w=0.5, h=0.6),
+                                                 _pad("2", x + 0.5, y, "GND", w=0.5, h=0.6)],
+                    box(x - 1, y - 0.5, x + 1, y + 0.5)) for r, x, y in caps]
+    monkeypatch.setattr(schematic, "pins",
+                        lambda b, h: {p.number: (drawn[h.ref], 0.0) for p in h.pads} if h.ref in drawn else None)
+    return Board("f92", "0", ics + cs, box(0, 0, 50, 30))
+
+
+def test_f92_a_doubtful_owner_is_asked_with_the_rule_of_each_answer(monkeypatch):
+    board = _f92_board(monkeypatch, {"C1": 0, "C2": 0, "U1": 50, "U2": 60}, ("C1", 25, 20), ("C2", 26, 24))
+    q, = ask(board, {}, [])                                      # the two capacitors, in one question
+    assert (q["about"], q["refs"], q["net"], q["moves_mm"]) == ("decoupling", ["C1", "C2"], "VCC", 30.0)
+    assert q["question"] == "which part do C1 and C2 (10u) go with on VCC?" and q["taken"] == {"C1": None, "C2": None}
+    assert [(a["to"], a["schematic_mm"], a["rule"]) for a in q["answers"]] == [
+        (f"{u}:1", {"C1": mm, "C2": mm}, {"decoupling": {"C1": f"{u}:1", "C2": f"{u}:1"}}) for u, mm in (("U1", 50), ("U2", 60))]
+    q, = ask(board, {"decoupling": {"C1": "U2:1"}}, [])          # each may have its own answer
+    assert q["refs"] == ["C2"]
+    assert ask(board, {"decoupling": {"C1": "U2:1", "C2": "U1:1"}}, []) == []
+
+
+def test_f92_not_asked_if_the_board_answers_unless_from_scratch(monkeypatch):
+    """By one of the candidates and far from the other, whoever placed it knew. `place` from scratch does not look at that."""
+    drawn = {"C1": 0, "U1": 50, "U2": 60}
+    board = _f92_board(monkeypatch, drawn, ("C1", 13, 10))
+    assert ask(board, {}, []) == []
+    q, = ask(board, {}, [], scratch=True)
+    assert [a["mm"]["C1"] for a in q["answers"]] == [3.0, 27.0]
+    assert ask(board, {}, [], placed=set(), scratch=True) == []                          # not among those placed
+    monkeypatch.setattr(actions, "read_board", lambda _: board)
+    assert actions.measure("x").questions == [] == actions.place("x", conservative=True)[1].questions
+    res, rep = actions.place("x")
+    assert [q["refs"] for q in rep.questions] == [["C1"]] and res["questions"] == rep.questions
+    for x, asked in ((24, True), (26, False)):                    # 5 mm from U1:1; at 9 from U2:1 it is asked, at 11 it is not
+        two = _f92_board(monkeypatch, drawn, ("C1", 15, 10))
+        two = replace(two, footprints=[h.move_to(x, h.y, 0) if h.ref == "U2" else h for h in two.footprints])
+        assert bool(ask(two, {}, [])) == asked
+    clear = _f92_board(monkeypatch, {**drawn, "U2": 80}, ("C1", 25, 20))                 # the schematic answers
+    assert ask(clear, {}, [], scratch=True) == []
+
+
+def test_f92_not_placed_yet_has_no_distance(monkeypatch):
+    """In the pile KiCad leaves outside the board, how far it is from a pin means nothing."""
+    q, = ask(_f92_board(monkeypatch, {"C1": 0, "U1": 50, "U2": 60}, ("C1", 60, 10)), {}, [])
+    assert [a["mm"] for a in q["answers"]] == [{"C1": None}] * 2
+    assert line(q) == "which part does C1 (10u) go with on VCC? U1:1 (50 in the schematic) or U2:1 (60 in the schematic)"
+
+
+def test_f92_settled_closes_a_question(monkeypatch):
+    from kicad_placement.rules import check
+    board = _f92_board(monkeypatch, {"C1": 0, "U1": 50, "U2": 60}, ("C1", 25, 20))
+    rules = {"settled": {"C1": "the reserve of the whole rail"}}
+    assert check(rules) == [] and check({"settled": ["C1"]}) == ['"settled" must be an object such as {"R27": "why"}']
+    assert ask(board, {}, []) and ask(board, rules, []) == ask(board, {"settled": {"C?": "why"}}, []) == []
+    doubt = _f91_board(("C1", 12.8, 8.0))                                                 # also those of F91
+    rep = verify(doubt, rules)
+    assert rep.summary()["decoupling_ambiguous"] == 0 and rep.decoupling[0]["other"] is None and _f91_ask(doubt, rules) == []
+    assert verify(doubt).summary()["decoupling_ambiguous"] == 1
+    assert '"settled" C9: not on the board' in verify(doubt, {"settled": {"C9": "why"}}).warnings
+
+
+def test_f92_a_protection_with_several_connectors():
+    """A line that goes on from one connector to another: which one a discharge comes in by, the board does not tell."""
+    d1 = Footprint("D1", "SMAJ12A", "Diode_SMD:D_SMA", 25, 10, 0, "F", [_pad("1", 23, 10, "VIN", w=1, h=1), _pad("2", 27, 10, "GND", w=1, h=1)],
+                   box(22, 9, 28, 11))
+    js = [Footprint(r, "", "Connector:X", x, 10, 0, "F", [_pad("1", x, 10, "VIN", w=1, h=1), _pad("2", x, 12, "GND", w=1, h=1),
+                                                          _pad("3", x, 14, "GND", w=1, h=1)], box(x - 1, 9, x + 1, 15))
+          for r, x in (("J1", 3), ("J2", 45))]
+    board = Board("f92", "0", [d1, *js], box(0, 0, 50, 30))
+    q, = ask(board, {}, [])
+    assert q["question"] == "where does the line that D1 (SMAJ12A) protects on VIN come in?"
+    assert [a["rule"]["constraints"] for a in q["answers"]] == [
+        [{"type": "near", "a": "D1", "b": f"{j}:1", "max": 5.0}] for j in ("J1", "J2")]
+    assert ask(board, q["answers"][1]["rule"], []) == []
+    assert ask(replace(board, footprints=[d1, js[0]]), {}, []) == []                      # one: there it comes in
+    assert ask(replace(board, footprints=[d1]), {}, []) == []                             # none: no answer to offer
+
+
+def test_f92_those_that_move_a_part_the_most_go_first(monkeypatch):
+    """C8, between two pins 6 mm apart, after C1, between two 30 mm apart."""
+    board = _f92_board(monkeypatch, {"C1": 0, "U1": 50, "U2": 60}, ("C1", 25, 20))
+    near = _footprint("U3", 16, 13, [replace(_pad("1", 16, 10, "VCC", w=0.6, h=0.6), pin_type="power_in"),
+                                     _pad("2", 15, 14, "GND"), _pad("3", 17, 14, "GND")], cy=box(14.5, 9.5, 17.5, 15))
+    board = replace(board, footprints=[*board.footprints, near, _f91_board(("C8", 12.8, 8.0)).by_ref()["C8"]])
+    qs = ask(board, {}, verify(board).decoupling)
+    assert [(q["refs"], q["moves_mm"]) for q in qs] == [(["C1"], 30.0), (["C8"], 6.0)]
+
+
+@missing_by
+def test_f92_every_answer_on_a_public_board_closes_its_question():
+    from kicad_placement.rules import check
+    board = read_board(BY)
+    qs = ask(board, {}, [], scratch=True)
+    assert len(qs) >= 3 and all(len(q["answers"]) > 1 for q in qs)
+    for q in qs:
+        for a in q["answers"]:
+            assert check(a["rule"]) == []
+            assert not {r for x in ask(board, a["rule"], [], scratch=True) for r in x["refs"]} & set(q["refs"])
+
+
+def test_f92_the_answer_of_a_tool_has_the_first_ten(monkeypatch):
+    from types import SimpleNamespace
+    from kicad_placement.mcp_server import _questions
+    qs = [{"refs": [f"C{i}"]} for i in range(12)]
+    assert _questions(SimpleNamespace(questions=qs)) == {"questions": qs[:10], "more_questions": "2 more in the JSON"}
+    assert _questions(SimpleNamespace(questions=qs[:10])) == {"questions": qs[:10]}
+
+
+@missing_by
+def test_f92_the_command_line_says_them(capsys):
+    from kicad_placement.cli import main
+    assert main(["measure", str(BY), "--rules", str(RULES_BY)]) == 0
+    err = capsys.readouterr().err
+    assert "question: which part does C8 (100nF) go with on +3V3_TC? U3:16 (2.4 mm away, " in err

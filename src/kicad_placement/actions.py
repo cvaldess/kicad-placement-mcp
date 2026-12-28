@@ -9,6 +9,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .kicad_pcb import read_board
+from .questions import ask
 from .verify import Report, by_ref, verify
 
 
@@ -38,6 +39,7 @@ def _before_after(before: dict, after: dict) -> dict:
 def measure(board_path, rules: dict | None = None, json_path=None, png_path=None) -> Report:
     board = read_board(board_path)
     rep = verify(board, rules)
+    rep.questions = ask(board, rules, rep.decoupling)
     _write(rep.to_dict(), json_path)
     if png_path:
         from .render import draw
@@ -69,7 +71,7 @@ def place(board_path, rules: dict | None = None, movable: set[str] | None = None
     doubts = {d["ref"]: d["other"] for d in rep0.decoupling if d["ambiguous"] and asg.get(d["ref"]) == f"{d['ic']}:{d['pin']}"
               and (conservative or (were[d["ref"]].x, were[d["ref"]].y) == (now[d["ref"]].x, now[d["ref"]].y))}
     after = verify(new, {**(rules or {}), "decoupling": asg}, doubts)     # F16: with the placer's assignment
-    after.warnings += extra.get("warnings", [])                           # F19: doubtful owners in the schematic
+    after.questions = ask(board, rules, after.decoupling, asg, {c.ref for c in placed} | set(no_room), not conservative)   # F92
     before = rep0.summary()
     pairs0 = {frozenset((x["a"], x["b"])) for x in rep0.overlaps}
     fresh = [f"{x['a']}–{x['b']}" for x in after.overlaps if frozenset((x["a"], x["b"])) not in pairs0]
@@ -89,7 +91,8 @@ def place(board_path, rules: dict | None = None, movable: set[str] | None = None
            "changed": len(rows) - len(still), "unchanged": still,
            "summary": {**_before_after(before, after.summary()),
                        "local_cost": {k: round(sum(c.cost[k] for c in placed if c.cost), 1)
-                                      for k in ("before", "after")}}}
+                                      for k in ("before", "after")}},
+           "questions": after.questions}
     _write(res, json_path)
     if png_path:
         from .render import draw
@@ -103,7 +106,9 @@ def orient(board_path, rules: dict | None = None, only: set[str] | None = None,
     board = read_board(board_path)
     new, changes = _orient(board, rules, only=only)
     before, after = verify(board, rules).summary(), verify(new, rules)
-    res = {"rotations": [asdict(c) for c in changes], "summary": _before_after(before, after.summary())}
+    after.questions = ask(board, rules, after.decoupling)
+    res = {"rotations": [asdict(c) for c in changes], "summary": _before_after(before, after.summary()),
+           "questions": after.questions}
     _write(res, json_path)
     if png_path:
         from .render import draw

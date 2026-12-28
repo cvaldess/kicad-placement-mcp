@@ -177,7 +177,7 @@ what is wrong in my placement without moving the rest"* (conservative mode), *"a
 
 | Action | What it does | Touches the board? |
 |---|---|---|
-| `measure` | metrics and problems of the current placement | no |
+| `measure` | metrics and problems of the current placement, and questions about what the board does not tell | no |
 | `place` | proposes positions for the two-pad parts that are not anchors, or only for those you list (`movable`). `conservative` keeps the ones that already comply (one may move up to 0.3 mm if a pad next to it cannot be routed) | no |
 | `orient` | proposes rotations only | no |
 | `apply` | takes the last proposal to the board open in KiCad, as one change (one Ctrl+Z). It does not save | yes |
@@ -186,6 +186,13 @@ Every action writes its result next to the board, in a `placement/` folder: `<bo
 `<board>.place.json`, `<board>.orient.json` and a `.png` picture of each, overwritten each time. The JSON of `place`
 says, for each part, where it was, where it goes, how far it moves and why (*"decoupling of U3:16"*, *"next to the
 control pin Q2:1"*, *"stays: already complies where it is"*…), plus a before/after summary.
+
+Some things cannot be read from the board, such as which of two ICs a capacitor belongs to when it is drawn as near one
+as the other, or by which of two connectors a surge comes in. `measure`, `place` and `orient` ask them as `questions`.
+Each one comes with the possible answers, how far the part is from each, and the [rule](#rules) to add for it. The
+assistant looks for the answer in the schematic and the datasheets, and asks you the rest. Until there is an answer,
+the tool goes on with its own choice, and says which. It does not ask when the part is already next to one of the
+candidates and far from the others, except in `place` from scratch, which does not look at where the parts were.
 
 If the board uses a sheet more than once (a channel drawn once and repeated), `place` gives every copy the placement
 of the first one, moved like its connectors and ICs, wherever it fits (*"as C40, its twin in the first copy of the
@@ -232,6 +239,7 @@ warns, skips it and applies the others.
   "overlap_exempt": ["J7", "J2–J3"],
   "edge_exempt": ["J1"],
   "edge_mm": 0.5,
+  "settled": {"R27": "a gate resistor for the two transistors, halfway on purpose"},
   "constraints": [
     {"type": "near", "a": "C19", "b": "D3", "max": 1.5, "source": "input protection next to the connector"},
     {"type": "separate", "a": ["J7:1", "J7:2"], "b": ["*"], "min": 2.0},
@@ -253,6 +261,7 @@ warns, skips it and applies the others.
 | `decoupling_exempt` | power pins that need no capacitor next to them, because the datasheet says so (for example, an eFuse output) |
 | `overlap_exempt` | parts, or pairs `"A–B"` / `["A", "B"]`, that are meant to overlap |
 | `edge_exempt`, `edge_mm` | parts allowed closer to the board edge, and the clearance for the rest (0.5 mm) |
+| `settled` | parts whose question is closed because what the tool does with them is right, each with the reason. It is not asked again |
 | `constraints` | a list of rules, each with a `type` (below) |
 
 | Constraint `type` | Meaning |
@@ -317,10 +326,10 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F91 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F92 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 675 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 688 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
 - 65 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11

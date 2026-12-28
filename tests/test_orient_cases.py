@@ -25,11 +25,11 @@ def test_c8_as_the_designer_would_rotate_it():
 
 
 @missing_by
-def test_c8_with_explicit_assignment_does_not_warn():
-    """Without the rule, the doubt is said by the report of the board (F91), not by the reason of each rotation."""
-    said = [[w for w in actions.orient(BY1515, rules, {"C8"})[1].warnings if "C8 (U3:16 at" in w]
+def test_c8_with_explicit_assignment_is_not_asked_about():
+    """Without the rule, the doubt is a question of the board (F91, F92), not in the reason of each rotation."""
+    said = [[q for q in actions.orient(BY1515, rules, {"C8"})[0]["questions"] if q["refs"] == ["C8"]]
             for rules in (None, {"decoupling": {"C8": "U3:16"}})]
-    assert len(said[0]) == 1 and said[1] == []
+    assert [q["taken"] for q in said[0]] == [{"C8": "U3:16"}] and said[1] == []
 
 
 @missing_by

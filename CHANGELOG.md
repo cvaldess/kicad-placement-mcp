@@ -9,12 +9,27 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ## [Unreleased]
 
+### Added
+
+- **The tool asks what the board does not tell, with the rule to write for each answer.** For example, which of two ICs
+  a capacitor belongs to when it is drawn as near one as the other. `measure`, `place` and `orient` return them as
+  `questions`: the possible answers, how far the part is from each, the one the tool took and the rule to add for each.
+  The answers that would move a part the most go first. They were sentences in the warnings, and some were only said by
+  `place`. Where parts are placed does not change (F92).
+- It also asks by which connector a surge comes in, when the line of a protection goes to several (F92).
+- `settled`, a new key of the rules file, closes a question when what the tool does is right:
+  `"settled": {"R27": "why"}` (F92).
+
+### Changed
+
+- The warnings about a doubtful owner of a capacitor, a reset with several pins and a net with several gates are now
+  questions. In the JSON of `place` and `orient` there is a new list, `questions` (F92).
+
 ### Fixed
 
 - **`measure` says when it is not clear which IC a capacitor decouples**, as the README promised. It gives the two pins
-  and how far each one is, for example *C8 (U3:16 at 2.5 mm or U5:8 at 3.3)*. A `decoupling` rule settles it. Until now
-  the count, `decoupling_ambiguous`, was always 0. On 64 boards, 36 capacitors on 9 of them get the warning. Where
-  parts are placed does not change (F91).
+  and how far each one is, for example C8, 2.4 mm from U3:16 and 3.3 from U5:8. Until now the count,
+  `decoupling_ambiguous`, was always 0. On 64 boards, 36 capacitors on 9 of them are in doubt (F91).
 
 ## [0.1.0a28] - 2026-12-28
 
