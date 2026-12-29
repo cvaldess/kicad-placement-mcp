@@ -1,5 +1,6 @@
 """Placer with synthetic cases: an IC with two +3V3 pins, two capacitors and a resistor."""
 import pytest
+from shapely.affinity import rotate, translate
 from shapely.geometry import box
 
 from kicad_placement.model import Footprint, Pad, Board
@@ -166,6 +167,23 @@ def test_quick_filter_all_pairs_at_once_says_what_pair_by_pair_says():
     want &= ok
     assert np.array_equal(got, want), np.flatnonzero(got != want)
     assert want.any() and (ok & hit.any(axis=1) & ~want).any()     # clashes, and boxes that overlap without them
+
+
+def test_f104_the_boxes_leave_out_nothing_that_overlaps():
+    """Most candidates are discarded by their boxes, without looking at the separating axes: it has to say the same as
+    the shapes themselves, with a corner inside the other's box, and touching along a side."""
+    import numpy as np
+    from kicad_placement.place import _overlap_sat, _piece
+    a, b = box(-1, -0.5, 1, 0.5), rotate(box(-1.5, -0.4, 1.5, 0.4), 30, origin=(0, 0))
+    X, Y = (m.ravel() for m in np.meshgrid(np.arange(-4, 4, 0.13), np.arange(-3, 3, 0.11)))
+    got = _overlap_sat(_piece(a), _piece(b), X, Y)
+    deep = np.array([translate(a, x, y).intersection(b).area for x, y in zip(X, Y)])
+    assert got[deep > 1e-3].all() and not got[deep == 0].any()
+    x0, y0, x1, y1 = b.bounds
+    boxes = (X - 1 < x1) & (X + 1 > x0) & (Y - 0.5 < y1) & (Y + 0.5 > y0)
+    assert got.any() and (boxes & ~got).any() and (~boxes).any()
+    side = _overlap_sat(_piece(a), _piece(a), np.array([2.0, 2.0 - 5e-5, 2.0 - 5e-4, -2.0, 0.0]), np.zeros(5))
+    assert side.tolist() == [False, False, True, False, True]      # touching is not overlapping
 
 
 def _test_point(ref, x, y):

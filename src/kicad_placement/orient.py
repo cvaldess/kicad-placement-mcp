@@ -145,20 +145,23 @@ def rotations(board: Board, h: Footprint, nets: dict, ics=(), also=(), own: floa
 
 
 def orient(board: Board, rules: dict | None = None, passes: int = 3,
-           only: set[str] | None = None) -> tuple[Board, list[Change]]:
-    """`only`: limit to these references (the rest is not rotated, but counts as surroundings)."""
+           only: set[str] | None = None, copper: BoardCopper | None = None) -> tuple[Board, list[Change]]:
+    """`only`: limit to these references (the rest is not rotated, but counts as surroundings). `copper`: the vias and
+    tracks, as `place` counts them."""
     rules, _ = applicable(board, rules)                             # F73 (`verify` tells which are not)
     board = mark_homes(mark_switch(mark_not_decoupling(board, rules)), rules)      # F34, F49, F75
     fixed = set(rules.get("anchors", []))
     assigned = assign_decoupling(board, decoupling_rules(board, rules))   # the rules' ones rule (F48: and the "near"
                                                                           # ones); the rest, F13
     footprints = {h.ref: h for h in board.footprints}
+    fixed |= board.repeated()
     order = [h.ref for h in board.footprints if len(h.pads) == 2 and not h.locked and h.ref not in fixed
              and h.ref[:1].isalpha() and h.pads[0].net != h.pads[1].net and (only is None or h.ref in only)]
     changes: dict[str, Change] = {}
     exempt = set(overlap_exempt(rules)[0])              # modules mounted above: they do not count as neighbours
     bodies = {r: h.body() for r, h in footprints.items() if _counts(h) and r not in exempt}
-    vias = BoardCopper(board)   # a rotation cannot put a pad on a via either (C37 of a private board) nor on a track (F25)
+    vias = BoardCopper(board) if copper is None else copper
+    # ^ a rotation cannot put a pad on a via either (C37 of a private board) nor on a track (F25)
     keepouts = [a for a in board.keepouts if a.forbids & {"footprints", "pads"}]   # nor put it in a keepout (F18)
     current = nets = None                           # rebuilt only when something rotates
     raster = Raster(board) if order else None       # copper of the whole board, painted once
@@ -172,7 +175,7 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
         changed = False
         for ref in order:
             if current is None:
-                current = replace(board, footprints=list(footprints.values()))
+                current = board.changed(footprints)
                 nets = current.nets()
             h = footprints[ref]
             objs, reason = _targets(current, h, nets, assigned.get(ref), assigned)
@@ -231,7 +234,7 @@ def orient(board: Board, rules: dict | None = None, passes: int = 3,
         if not changed:
             break
     final = [c for c in changes.values() if abs(((c.angle_after - c.angle_before) + 180) % 360 - 180) > 0.1]
-    return replace(board, footprints=list(footprints.values())), final
+    return board.changed(footprints), final
 
 
 # ------------------------------------------------------------------ where each pad has to reach

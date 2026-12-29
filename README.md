@@ -210,6 +210,7 @@ Before applying, `apply` checks two things, and applies nothing if one of them f
   part you moved by hand, and that the proposal leaves or only rotates, goes back to where the file has it; `apply`
   lists those parts.
 - No part to be moved has tracks connected, because the routing would be left behind. `--force-routed` applies anyway.
+  Then delete the tracks left behind before routing again: there may be pads on them.
 
 Accepting one does not accept the other. Afterwards `apply` reads the pads back and checks that every footprint is
 unchanged except for its position and its reference text. If anything differs, it says so and reports `ok: false`. Parts
@@ -310,7 +311,10 @@ You can write the file yourself, or have the assistant add to it with `add_rules
   that must stay near another also has to be farther from it. You decide which of the two stays.
 - The reason is kept in a `_why` key: in the constraint itself or, for a `decoupling`, in a list by capacitor.
 
-Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the board. They need no rules.
+Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the board. They need no rules. On a routed
+board, `place` from scratch only keeps clear of the tracks and vias that will still join something with the parts in
+their new places, and of the loose vias. `warnings` says how many are left without use, and of which nets. In
+conservative mode, it keeps clear of all of them.
 
 ## Limitations
 
@@ -319,6 +323,8 @@ Keepout areas drawn in KiCad, vias, tracks and copper zones are read from the bo
   While one is still outside the board, the parts that go only with it stay where they are. `place` lists them in
   `waiting`, with the anchor each one waits for. Place it and run `place` again.
 - Test points move only if a rule says so.
+- Parts that share a reference (`REF**`, the copies of a panel) stay where they are, as they cannot be told apart. If they
+  should move, annotate the schematic and update the board.
 - A resistor in series with a line (up to 120 Ω) goes to the pin that drives it only if the schematic says which one
   does: a pin of type output or tri-state, or the only bidirectional one of a line to a connector or to inputs. Between
   two bidirectional pins, tie it with a `near` to the pin (`U1:53`, not `U1`).

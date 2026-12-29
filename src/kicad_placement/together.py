@@ -730,7 +730,7 @@ def place_together(board: Board, result: Board, done: dict, movable: set, assign
         if g.nearer:
             why = f"nearer to their rules; {why}"
         by = {h.ref: h for h in best}
-        footprints = [by[h.ref] for h in footprints]
+        footprints = [by[h.ref] if h.ref in done else h for h in footprints]
         after = replace(board, footprints=footprints)
         nets = after.nets()
         for ref in group + loose:

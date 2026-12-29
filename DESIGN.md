@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F103 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F107 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
@@ -159,6 +159,7 @@ usually goes wrong: the orientation of the passives and the decoupling.
   not placed yet.
 - Pads on vias or tracks of other nets, at the net-class clearance (F3, F25). A part's own routing does not count:
   what leaves its pads along tracks of its net up to the first branch or another part's pad, with the vias on the way.
+  Nor does, for any part, the routing that a proposal leaves without use (F104, see "The tracks left behind").
 - Parts in keepout areas drawn in KiCad (F18): `footprints` forbids the courtyard on its side, `pads` the copper.
 - Decoupling: each capacitor's pin, the local route from the pin to the capacitor, whether the capacitor's own pad
   blocks it, and the other candidate if its pin is in doubt (F91). IC power pins without a capacitor within 6 mm.
@@ -664,6 +665,7 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    is inside and the pin keeps its capacitor. A `decoupling` rule tying a capacitor to a tap gets a warning. While
    placing, each capacitor goes to a pin without one of its kind (bulk or small), and a
    bulk one with a doubtful owner leaves the pins another capacitor is bound to, by a rule or by its owner (F33).
+   Once the sources of its rail are taken, it goes to one of the two ICs in doubt, not to any load of the rail (F104).
    A capacitor that does not move already counts as the decoupling of its pin (F37). Among the pins left, a pin on
    the capacitor's own side comes first: on the other side it could sit right under the pin, and the via it needs is
    not counted (F38).
@@ -1036,6 +1038,36 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    where each part keeps its own site for itself. On 144 random boards, small and crowded, ten had a part without a
    site and 23 overlaps; now one has a part without a site, and none has overlaps. On six private boards without their
    tracks, every part already found a site: nothing changes there.
+
+   **A second turn** (F104). With tracks all around, the only sites at a pin may be the ones the parts of the finished
+   board had. A part that goes first takes half of two of them, for little or nothing, and those that fitted there end
+   up far away: on a private board, a 1 nF capacitor sent two of 1 µF 17 and 19 mm from their pins. Once all are placed,
+   those that ended up more than 6 mm from their pin, and would have a site at it but for parts that are not larger, go
+   first. The ones in their way are placed again after them. Several ways are tried: each of those left out before the
+   others, or all of them on the sites they had. The one that leaves fewest parts far from their pin is kept, and among
+   those, the one that costs least; if none is better, nothing changes. Nor is one kept that leaves more pins without a
+   capacitor, or more capacitors far from theirs: on another private board, a resistor took the site of the only 10 µF of
+   a supply pin. It takes both, as each alone misses some of 440 small random cases, and with both none gets worse. There
+   may still be one left out: on the first board it is a 100 nF capacitor, the second of its pin. Only from scratch, and
+   on a board with tracks or vias.
+
+   **The tracks left behind** (F104, `copper.Routing`). On a routed board, the vias and tracks of other nets are in the
+   way (F25). Around a converter, though, nearly all of them join parts that are being placed again: once these move,
+   that copper joins nothing, and whoever routes the board deletes it. Until then it took the best sites. From scratch, a
+   track or a via now counts only while it is on a way between two ends that are where they were. An end is a pad, a zone
+   that a via enters or, so as not to judge a routing half done, a track that ended nowhere and a via with tracks on one
+   layer only. The copper of each net is a graph, cut where something touches a track, and what is on some way between
+   two ends are its biconnected blocks. Loose vias always count: they survive a new routing. With every part in its
+   place nothing is left behind, on any of the 62 routed boards tried.
+   What counts is looked at again as parts are placed: one without a site that stays where it was has its routing back.
+   At the end, a part on copper that counts again is placed once more. The pads may end up on tracks without use, so
+   `warnings` says how many there are and of which nets, to delete them before routing again. `measure` and `orient`
+   count the same copper as `place`. In `conservative` it all counts, as there the routing is worth keeping.
+   On 33 routed boards placed from scratch, the capacitors more than 6 mm from every pin they could serve go from 46
+   to 24, and from 11 to 1 on the board that showed it. The score is better on 20 boards, worse on 6 and the same on 7.
+   The one clear loss is a crowded board with 41 overlaps, which gets one more. No placed part is on copper that counts.
+   In `conservative`, the 21 boards tried come out identical, part by part. It costs time, as there are more sites to
+   try and more groups to lay together: five of the boards took 738 s in all, and now 1,484.
 7. **Repeated sheets** (M8): a sheet used several times (a channel) gives its parts the same symbol under each sheet
    instance, in the footprints' paths. The first copy is the one with the lowest reference. Another copy counts as a
    copy if its fixed parts (at least two) sit where the first copy's do, all moved alike: one translation and one
@@ -1197,7 +1229,8 @@ goes on refusing.
    rotated do, and so do parts the proposal leaves where they are (F31: conservative mode lists them too, and a part
    moved by hand in KiCad went back to its place in the file without a word). `force_mismatched` applies anyway; the
    parts moved by hand that go back are then listed (`moved_back`).
-2. Locked parts, repeated or missing references: not touched, reported (`locked_refs`, `not_found`, `duplicated`);
+2. Locked parts, repeated or missing references: not touched, reported (`locked_refs`, `not_found`, `duplicated`; `place`
+   and `orient` leave the repeated ones where they are, F107);
    locking a part is the user's decision, so it does not make `ok` false.
 3. Parts with connected tracks: refused (`routed`), unless `force_routed`. The two are accepted separately (F63): on a
    routed board this one is always needed, and it must not hide that the board has changed.
@@ -1498,3 +1531,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F101 | on a private board placed from scratch, the 1 µF of a microcontroller's VREF+ went 15.6 mm away, with room at 1.7: there it covered the exits of six pins, 3 mm of cost each, and two of them were of pins without a net | the pins that KiCad gives an `unconnected-…` net have no exit to keep. That capacitor is now 1.4 mm away, and the mean track to the pin on that board goes from 2.33 to 1.88 mm |
 | F102 | on five of KiCad's demos, routed and with axial resistors, `place` ended in an error: "The ordinate (last) dimension should be 2 or 3, got 0" | the pad 2 of those resistors is an oval as wide as it is tall, so it has no straight part, and the cross that stands for a pad in the quick filter came out empty; its corners were made before looking at that. Such a pad now goes with its real outline, like a round one |
 | F103 | on a private board placed from scratch, the resistor of a Zener clamp and the diode in series with it went over 80 mm from the Zener (the designer: 7 and 11): their two nets cross the whole board, and nothing said that the three work together | the resistor that feeds a Zener goes to it, and what is in series with it, to the resistor, which until then looks through it to the net behind. The two are now 2.7 and 2.8 mm from the designer's place, without a rule |
+| F104 | on a private board placed from scratch, three capacitors of a converter went 7 to 9 mm from their pins, with room next to them: the tracks and vias there were the old ones of those same parts, which the proposal itself left joining nothing | a track or a via counts only while it joins two things that are still in their place. The three are now at about 1 mm. `warnings` says what to delete before routing again. Those left far from their pin get a second turn, and a capacitor of doubtful owner goes to one of its two ICs |
+| F107 | `measure` told 726 overlaps on a public panel that has none: its parts repeat their references, and since F49 all those of a reference took the place of the last one. `place` and `orient` lost all but one | each part is kept as it is. Those that share a reference do not move, as `apply` does not touch them either, and a warning gives the passives among them |

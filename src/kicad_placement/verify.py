@@ -126,7 +126,7 @@ def verify(board: Board, rules: dict | None = None, doubts: dict | None = None) 
     from .kicad_pcb import OUTLINE_WARNINGS, outline_warning    # the reader's speak of the board as read: measure the current one
     rep.warnings = empty_warning(board) or \
         [a for a in board.warnings if not a.startswith(OUTLINE_WARNINGS)] + outline_warning(board) \
-        + dru_warnings(board, rules) + routed_warning(board) + courtyard_warning(board) \
+        + dru_warnings(board, rules) + routed_warning(board) + courtyard_warning(board) + repeated_warning(board) \
         + decoupling_warnings(board, rules) + settled_warnings(board, rules) + not_applied
     return rep
 
@@ -160,13 +160,30 @@ def courtyard_warning(board: Board) -> list[str]:
             "the rest, so an overlap with one of them may not be real. Draw the courtyard in the footprint to be sure"]
 
 
+def repeated_warning(board: Board) -> list[str]:
+    """F107: the passives that would move if no other part had their reference."""
+    twice = board.repeated()
+    if not (some := by_ref({h.ref for h in board.footprints if h.ref in twice and h.size == 2 and len({p.net for p in h.pads}) > 1})):
+        return []
+    return [f"several parts share a reference ({', '.join(r or 'without one' for r in some[:8])}{'…' if len(some) > 8 else ''}): "
+            "they stay where they are, and `apply` does not touch them. Annotate the schematic and update the board"]
+
+
 def routed_warning(board: Board) -> list[str]:
     if not board.tracks:
         return []
+    from .copper import left_behind
     loose = sum(v.loose for v in board.vias)
-    return [f"routed board: {len(board.tracks)} track pieces and {len(board.vias)} vias ({loose} loose): moving a part "
-            "leaves its tracks unconnected (apply refuses unless told to); the placer puts no pads on vias or on "
-            "tracks of other nets"]
+    out = [f"routed board: {len(board.tracks)} track pieces and {len(board.vias)} vias ({loose} loose): moving a part "
+           "leaves its tracks unconnected (apply refuses unless told to); the placer puts no pads on vias or on "
+           "tracks of other nets that still join something"]
+    n, behind = len(board.vias), left_behind(board)
+    if behind.any():                                          # F104
+        nets = sorted({x.net for x, b in zip([*board.vias, *board.tracks], behind) if b})
+        out.append(f"with the parts moved, {int(behind[n:].sum())} track pieces and {int(behind[:n].sum())} vias no longer join "
+                   "anything. They do not count here, and there may be pads on them: delete them before routing again (nets "
+                   f"{', '.join(nets[:12])}{f' and {len(nets) - 12} more' if len(nets) > 12 else ''})")
+    return out
 
 
 def dru_warnings(board: Board, rules: dict | None) -> list[str]:
@@ -913,7 +930,7 @@ def mark_switch(board: Board) -> Board:
         ret = ((ins.number, gnd.number, q.number),) if ins is not None else ()
         out[ic.ref] = replace(ic, taps=tuple(dict.fromkeys(ic.taps + taps)),
                               returns=tuple(dict.fromkeys(ic.returns + ret)))
-    return replace(board, footprints=[out[h.ref] for h in board.footprints])
+    return board.changed(out)
 
 
 def _mark_rf_supplies(board: Board) -> Board:

@@ -16,6 +16,8 @@ of its net up to the first junction (three or more pieces) or another part's pad
 the pad. The rest of its nets does count: the +3V3 trunk under a capacitor's GND pad is a short. Loose vias (ground
 stitching, no track) always count: they survive a new routing. It is computed on reading, with the file's positions,
 and `measure` uses the same, so as not to flag in a proposal what the new routing undoes.
+Nor counts, for any part, what no longer joins anything (F104, `Routing`): with several parts moved, the tracks between
+them stay on the board with nothing at their ends, and they are deleted before routing again.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ import heapq
 import math
 from collections import defaultdict
 from dataclasses import replace
+from itertools import chain
 
 import numpy as np
 import shapely
@@ -96,9 +99,205 @@ def _cross(p: Pad) -> list[tuple[float, float, float, float]]:
     return cross
 
 
+JOINED_MM = 0.02        # centre lines that meet this close are joined there: neither needs the width of the other
+
+
+class Routing:
+    """F104: what the tracks and vias of a routed board join. One counts while it is on a way between two ends that are
+    still there; if a part of the way is gone, the rest is left behind, and whoever routes the board again deletes it.
+
+    The ends: the pads, the zones a via enters and, so as not to judge a routing half done, a track that ended nowhere
+    and a via with tracks on one layer only (its plane is not drawn yet). Two pieces touch if their copper does, not only
+    if they end at the same point. What joined nothing on the board as read (a guard ring tied at one point) counts as it
+    did: with every pad in its place, nothing is left behind.
+
+    "On a way between two ends" is exact: with one more node, joined to every end, the ways between two ends are the
+    cycles through it, so the pieces are those of the biconnected blocks that node is in."""
+
+    def __init__(self, board: Board):
+        self.vias, self.tracks, self.zones = board.vias, board.tracks, board.zones
+        self.pads: dict[str, list[tuple]] = defaultdict(list)                 # net → (where, pad)
+        for h in board.footprints:
+            for p in h.pads:
+                if p.copper and p.net:
+                    self.pads[p.net].append((_key(p.x, p.y), p))
+        self.of_net: dict[str, tuple[list[int], list[int]]] = {}                      # net → its vias, its tracks
+        for k, some in enumerate((self.vias, self.tracks)):
+            for i, x in enumerate(some):
+                self.of_net.setdefault(x.net, ([], []))[k].append(i)
+        self._graphs: dict[str, tuple] = {}
+        self._behind: dict[tuple, list[int]] = {}
+
+    def left_behind(self, board: Board) -> np.ndarray:
+        """Which vias and tracks of `board` (one after the other, as in `BoardCopper`) no longer join anything, with the
+        pads it has now: never a loose via. A pad is still there if one of its net is where it was."""
+        n = len(self.vias)
+        out = np.zeros(n + len(self.tracks), dtype=bool)
+        if not self._is_of(board):
+            return out
+        there = {(p.net, *_key(p.x + dx, p.y + dy)) for h in board.footprints for p in h.pads if p.copper and p.net
+                 for dx in (-2e-4, 2e-4) for dy in (-2e-4, 2e-4)}               # (either side of a rounding)
+        for net, pads in self.pads.items():
+            gone = frozenset(at for at, _ in pads if (net, *at) not in there)
+            if gone and net in self.of_net:
+                if (net, gone) not in self._behind:
+                    self._behind[net, gone] = sorted(self._joining(net) - self._joining(net, gone))
+                out[self._behind[net, gone]] = True
+        return out & ~np.array([v.loose for v in self.vias] + [False] * len(self.tracks), dtype=bool)
+
+    def _is_of(self, board: Board) -> bool:
+        """Whether `board` has this routing (`replace` may have given it another one)."""
+        def same(a: list, b: list, what) -> bool:
+            return a is b or len(a) == len(b) and all(x is y or what(x) == what(y) for x, y in zip(a, b))
+        return (same(board.vias, self.vias, lambda v: (v.net, v.x, v.y))
+                and same(board.tracks, self.tracks, lambda t: (t.net, t.layer, t.x0, t.y0, t.x1, t.y1)))
+
+    def _joining(self, net: str, gone: frozenset = frozenset()) -> set[int]:
+        """The pieces on a way between two ends, without the pads that were at `gone`."""
+        if net not in self._graphs:
+            self._graphs[net] = self._graph(net)
+        links, ends, pieces = self._graphs[net]
+        without = {("pad", at) for at in gone}
+        return {i for e in _between(links, ends - without, without) for i in pieces[e]}
+
+    def _graph(self, net: str) -> tuple[dict, set, list]:
+        """The copper of `net`: node → [(node, edge)], the nodes that are ends, and the pieces each edge needs. A track is
+        cut where something touches it."""
+        n = len(self.vias)
+        vias, tracks = self.of_net[net]
+        lines, half = [self.tracks[i].line() for i in tracks], np.array([self.tracks[i].width / 2 for i in tracks])
+        layer, widest = [self.tracks[i].layer for i in tracks], half.max(initial=0.0)
+        tree = shapely.STRtree(lines)
+        cuts: list[set[float]] = [{0.0, line.length} for line in lines]
+        reached: set[tuple[int, float]] = set()                                # ends of a track with something there
+        one, joints = [], []                                                   # nodes that are the same; (node, node, pieces)
+
+        def on(k: int, g, reach: float) -> tuple:
+            """The node of track k where `g` touches it: its end, if it gets there (a track may go a bit too far)."""
+            t, line = self.tracks[tracks[k]], lines[k]
+            at = line.project(nearest_points(line, g)[0]) if line.length else 0.0
+            tips = [s for s, x, y in ((0.0, t.x0, t.y0), (line.length, t.x1, t.y1)) if g.distance(Point(x, y)) <= reach]
+            reached.update((k, s) for s in tips)
+            at = min(tips, key=lambda s: abs(s - at)) if tips else round(at, 4)
+            cuts[k].add(at)
+            return "track", k, at
+
+        def where(node: tuple) -> Point:
+            _, k, at = node
+            return lines[k].interpolate(at) if at else Point(lines[k].coords[0])                # (some have no length)
+
+        def touching(node: tuple, g, reach: float, layers, own: tuple = ()) -> None:
+            for k in map(int, tree.query(g, predicate="dwithin", distance=reach + widest)) if lines else ():
+                if layers(layer[k]) and lines[k].distance(g) <= reach + half[k] + 1e-6:
+                    joints.append((node, on(k, g, reach + half[k] + 1e-6), (*own, n + tracks[k])))
+
+        for a, b in tree.query(lines, predicate="dwithin", distance=2 * widest + 1e-6).T if lines else ():
+            if a < b and layer[a] == layer[b]:
+                reach = half[a] + half[b] + 1e-6
+                if lines[a].distance(lines[b]) <= reach:
+                    x, y = on(int(a), lines[b], reach), on(int(b), lines[a], reach)
+                    if where(x).distance(where(y)) < JOINED_MM:
+                        one.append((x, y))
+                    else:
+                        joints.append((x, y, (n + tracks[a], n + tracks[b])))
+        centres = [Point(self.vias[j].x, self.vias[j].y) for j in vias]
+        radius = np.array([self.vias[j].diameter / 2 for j in vias])
+        sides: dict[int, set[str]] = defaultdict(set)                          # via → layers something reaches it on
+        discs = shapely.STRtree(centres)
+        for j, q, r in zip(vias, centres, radius):
+            had = len(joints)
+            touching(("via", j), q, r, lambda c: True, (j,))
+            sides[j] |= {layer[x[1][1]] for x in joints[had:]}
+        for a, b in discs.query(centres, predicate="dwithin", distance=2 * radius.max()).T if vias else ():
+            if a < b and centres[a].distance(centres[b]) <= radius[a] + radius[b]:
+                joints.append((("via", vias[a]), ("via", vias[b]), (vias[a], vias[b])))
+        ends = set()
+        for u, z in enumerate(z for z in self.zones if z.net == net):
+            for k in np.flatnonzero(shapely.dwithin(z.polygon, centres, radius)) if vias else ():
+                joints.append((("via", vias[k]), ("zone", u), (vias[k],)))
+                ends.add(("zone", u))
+                sides[vias[k]] |= {"zone", ""}
+        for at, p in self.pads.get(net, ()):
+            g = p.polygon()
+            ends.add(("pad", at))
+            touching(("pad", at), g, 0.0, lambda c, p=p: _on_layer(p, c))
+            for k in discs.query(g, predicate="dwithin", distance=radius.max()) if vias else ():
+                if g.distance(centres[k]) <= radius[k]:
+                    joints.append((("pad", at), ("via", vias[k]), (vias[k],)))
+                    sides[vias[k]] |= {c for c in ("F.Cu", "B.Cu") if _on_layer(p, c)}
+        ends |= {("via", j) for j in vias if len(sides[j]) == 1}
+        ends |= {("track", k, s) for k, line in enumerate(lines) for s in (0.0, line.length) if (k, s) not in reached}
+
+        spans = []
+        for k, some in enumerate(cuts):
+            some = sorted(some)
+            for a, b in zip(some, some[1:]):
+                if b - a < 2 * TOL_MM:
+                    one.append((("track", k, a), ("track", k, b)))
+                else:
+                    spans.append((("track", k, a), ("track", k, b), (n + tracks[k],)))
+        parent: dict[tuple, tuple] = {}
+
+        def root(x: tuple) -> tuple:
+            while parent.setdefault(x, x) != x:
+                parent[x] = x = parent[parent[x]]
+            return x
+
+        for x, y in one:
+            parent[root(x)] = root(y)
+        links, pieces = defaultdict(list), []
+        for x, y, some in spans + joints:
+            x, y = root(x), root(y)
+            if x != y:
+                links[x].append((y, len(pieces)))
+                links[y].append((x, len(pieces)))
+                pieces.append(some)
+        return links, {root(x) for x in ends}, pieces
+
+
+def _between(links: dict, ends: set, without: set) -> set[int]:
+    """The edges on some way, without repeating a node, between two of `ends`: those of the biconnected blocks of a node
+    joined to all of them (None). Tarjan's algorithm, without recursion."""
+    def around(x):
+        if x is None:
+            return ((y, ("end", y)) for y in ends)
+        mine = (e for e in links.get(x, ()) if e[0] not in without)
+        return chain(mine, ((None, ("end", x)),)) if x in ends else mine
+
+    order, low = {None: 0}, {None: 0}
+    path, pile, out = [(None, None, iter(around(None)))], [], set()
+    while path:
+        x, came, rest = path[-1]
+        for y, e in rest:
+            if e == came:
+                continue
+            if y not in order:
+                order[y] = low[y] = len(order)
+                pile.append(e)
+                path.append((y, e, iter(around(y))))
+                break
+            if order[y] < order[x]:
+                pile.append(e)
+                low[x] = min(low[x], order[y])
+        else:
+            path.pop()
+            if path:
+                back = path[-1][0]
+                low[back] = min(low[back], low[x])
+                if low[x] >= order[back]:                                      # the last ones are a block; None's, it is in it
+                    at = len(pile) - 1 - pile[::-1].index(came)
+                    if back is None:
+                        out.update(k for k in pile[at:] if isinstance(k, int))
+                    del pile[at:]
+    return out
+
+
 def mark_own_routing(board: Board) -> None:
     """Fills `Track.owners` and `Via.owners` with the parts whose routing each track piece or via is (see the module
-    docstring). Once per board: derived boards (`replace`) share tracks and vias, and with them the marks."""
+    docstring), and `Board.routing`. Once per board: derived boards (`replace`) share tracks and vias, and with them the
+    marks."""
+    if board.routing is None and (board.tracks or board.vias):
+        board.routing = Routing(board)
     if board.routing_marked:
         return
     board.routing_marked = True
@@ -200,6 +399,12 @@ def laid(board: Board, a: Pad, b: Pad, limit: float) -> bool:
     return False
 
 
+def left_behind(board: Board) -> np.ndarray:
+    """F104: which of the vias and then the tracks of `board` its routing no longer needs (`Routing.left_behind`)."""
+    mark_own_routing(board)
+    return np.zeros(0, dtype=bool) if board.routing is None else board.routing.left_behind(board)
+
+
 class BoardCopper:
     """The board's vias and tracks as an obstacle for pads. For placing, each pad box is compared only with what is
     near (tree), without unions (with 408 vias and one union per combination of nets, a large board went from ~2 to
@@ -240,6 +445,7 @@ class BoardCopper:
         self._r_ext = np.array([v.diameter / 2 * _R_EXT for v in vias] + [t.width / 2 for t in tracks])
         self._r_int = np.array([v.diameter / 2 * _R_INT for v in vias] + [t.width / 2 for t in tracks])
         self._counted: dict[str, np.ndarray] = {}
+        self.look_at(board)
         self._layers: dict[tuple, np.ndarray] = {}
         self._copper: dict[int, object] = {}
         self._trees: dict[frozenset, tuple] = {}
@@ -247,10 +453,15 @@ class BoardCopper:
     def __bool__(self) -> bool:
         return bool(self.geom)
 
+    def look_at(self, board: Board) -> None:
+        """F104: from now on, only what still joins something with the pads of `board` counts."""
+        self._behind = left_behind(board)
+        self._counted.clear()
+
     def _counted_for(self, ref: str) -> np.ndarray:
-        """What counts for part `ref`: everything but its own routing (loose vias, always)."""
+        """What counts for part `ref`: everything but its own routing (loose vias, always) and what is left behind."""
         if ref not in self._counted:
-            self._counted[ref] = self._loose | np.array([ref not in d for d in self._owners], dtype=bool)
+            self._counted[ref] = self._loose | ~self._behind & np.array([ref not in d for d in self._owners], dtype=bool)
         return self._counted[ref]
 
     def _on_layers(self, p: Pad) -> np.ndarray:

@@ -960,8 +960,9 @@ def test_f33_two_capacitors_of_one_pin():
     assert c["C5"]["reason"] == "decoupling of U2:8"
     # F44: 59.0 before, with 3 tracks crossing leaving U2 and U5; now none. F64: 59.9 before, with the filter resistors
     #      of each thermocouple 2.4 and 2.5 mm apart; now they are side by side. F75: 59.8 before.
-    #      F101: 59.2 before
-    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.1
+    #      F101: 59.2 before. F104: 59.1 before, with LED1 and its resistor R5 at the other end of the +5V of R5: from
+    #      there it is as near to it, and R5 is placed before LED1, which is the only one that ties it to a place
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 64.1
 
 @missing_by
 def test_f33_two_capacitors_of_one_pin_the_other_way_round(monkeypatch):
@@ -985,8 +986,8 @@ def test_f33_two_capacitors_of_one_pin_the_other_way_round(monkeypatch):
     assert (c["C5"]["x"], c["C5"]["y"], c["C5"]["angle"]) == (71.5, 71.0, 180.0)
     assert c["C4"]["reason"] == ("decoupling of U2:8 (placed again before C5, of the same pin, so that neither "
                                  "blocks the other)")
-    # the score: F44, F64, F75, F101
-    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.6
+    # the score: F44, F64, F75, F101, F104
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 63.7
 
 
 # ------------------------------------------------------------------ F34
@@ -5861,3 +5862,242 @@ def test_f103_the_resistor_does_not_step_on_the_copper_of_the_net_behind():
     done, _, no_room = place(b, {})
     assert no_room == [] and pads_on_vias(done) == []
     assert done.by_ref()["R1"].pads[0].polygon().distance(done.by_ref()["D1"].pads[0].polygon()) < 2
+
+
+# ------------------------------------------------------------------ F104: tracks that no longer join anything
+
+BRANCHED = [(0, 0, 5, 0), (5, 0, 10, 0), (5, 0, 5, 5)]         # from A to B, and a branch to C
+
+
+def _f104_net(lines, gone=(), pads=(("A", 0, 0), ("B", 10, 0), ("C", 5, 5)), vias=(), zones=(), back=()):
+    """Net N, with a pad in each of `pads` and these tracks (those of `back`, on B.Cu) → which vias and tracks nothing
+    needs, once read, without the parts `gone`."""
+    from kicad_placement.copper import left_behind
+    from kicad_placement.model import Track
+    tracks = [Track(*p, 0.2, "B.Cu" if i in back else "F.Cu", "N") for i, p in enumerate(lines)]
+    b = Board("x", "", [_footprint(r, x, y, [_pad("1", x, y, "N", w=0.6, h=0.6)]) for r, x, y in pads], None,
+              tracks=tracks, vias=[Via(x, y, 0.6, "N", loose) for x, y, loose in vias], zones=list(zones))
+    assert not left_behind(b).any()                                # with every part in its place, all of them count
+    out = left_behind(replace(b, footprints=[h for h in b.footprints if h.ref not in gone]))
+    return [f"v{i}" if i < len(vias) else i - len(vias) for i in map(int, np.flatnonzero(out))]
+
+
+@pytest.mark.parametrize("gone, behind", [("C", [2]), ("B", [1]), ("BC", [0, 1, 2]), ("ABC", [0, 1, 2])])
+def test_f104_a_track_counts_while_it_joins_two_ends(gone, behind):
+    assert _f104_net(BRANCHED, gone) == behind
+
+
+def test_f104_what_the_tracks_of_a_net_join():
+    from kicad_placement.model import Zone
+    through = (("A", 0, 0), ("C", 5, 0), ("B", 10, 0))
+    assert _f104_net(BRANCHED[:2], "C", through) == []             # C was half way: its tracks go on from A to B
+    # they touch by their width only, end to end and side by side
+    aside = (("A", 0, 0), ("B", 10, 0), ("C", 2, 5))
+    for a, b in ((5, 5), (6, 4)):
+        assert _f104_net([(0, 0, a, 0), (b, 0.15, 10, 0.15), (2, 0, 2, 5)], "C", aside) == [2]
+        assert _f104_net([(0, 0, a, 0), (b, 0.15, 10, 0.15), (2, 0, 2, 5)], "B", aside) == [1]
+    assert _f104_net([(0, 0, 4.7, 0), (5, 0, 10, 0)], "B") == [1]  # they do not touch: the first goes to an end of its own
+    # a loop between A and B, with C on one of its sides
+    loop = [(0, 0, 5, 5), (5, 5, 10, 0), (0, 0, 10, 0)]
+    assert _f104_net(loop, "C") == [] and _f104_net(loop, "BC") == [0, 1, 2]
+    # a routing half done: an open end is something to join, and a via whose plane is not drawn yet, too
+    assert _f104_net([*BRANCHED, (5, 5, 5, 9)], "C") == []
+    assert _f104_net(BRANCHED, "C", vias=[(5, 5, False)]) == []
+    assert _f104_net([(0, 0, 3, 0)], "A", vias=[(3, 0, False)]) == ["v0", 0]
+    # through two vias and the other side; then, down to a zone
+    under = [(0, 0, 3, 0), (3, 0, 7, 0), (7, 0, 10, 0)]
+    assert _f104_net(under, "C", vias=[(3, 0, False), (7, 0, False)], back={1}) == []
+    assert _f104_net(under, "BC", vias=[(3, 0, False), (7, 0, False)], back={1}) == ["v0", "v1", 0, 1, 2]
+    plane = [Zone("N", ("B.Cu",), box(2, -2, 12, 2))]
+    down = [(0, 0, 3, 0), (10, 0, 11, 0)]
+    assert _f104_net(down, "B", vias=[(3, 0, False), (11, 0, False), (6, 1, True)], zones=plane) == ["v1", 1]
+    for x, gone in ((6, "ABC"), (10, "B")):                        # a loose via always counts, also that of a pad
+        assert _f104_net([], gone, vias=[(x, 0, True)], zones=plane) == []
+
+
+def test_f104_a_pad_is_there_if_one_of_its_net_is():
+    """The part may turn round, or another take its place: what matters is a pad of that net at the end of the track."""
+    from kicad_placement.copper import left_behind
+    from kicad_placement.model import Track
+    r1 = _r("R1", "N", "N", 5, 0)
+    b = Board("x", "", [r1, _footprint("U1", 0, 0, [_pad("1", 0, 0, "N")])], None,
+              tracks=[Track(0, 0, 4.5, 0, 0.2, "F.Cu", "N")])
+    assert not left_behind(b).any()
+    turned, moved = (replace(b, footprints=[r1.move_to(x, 0, 180), b.footprints[1]]) for x in (5, 5.3))
+    assert [left_behind(p).tolist() for p in (turned, moved)] == [[False], [True]]
+
+
+def _f104_board(r1=(16, 14), out=()):
+    """U1 with VDD and SIG on its right. The track of SIG goes to R1 past the front of VDD, where C1 (100 nF) goes. `out`:
+    the tracks of the other side of R1."""
+    from kicad_placement.model import Track
+    u1 = Footprint("U1", "", "IC", 10, 20, 0.0, "F",
+                   [_pin("1", "VDD", 12.5, 20, "power_in", 0.8, 0.4), _pin("2", "GND", 7.5, 20, "power_in", 0.8, 0.4),
+                    _pin("3", "SIG", 12.5, 21, "output", 0.8, 0.4)], box(7, 17, 13, 23))
+    j1 = Footprint("J1", "", "Conn", 35, 30, 0.0, "F", [_pin("1", "OUT", 34, 30, "passive", 1, 1),
+                                                         _pin("2", "GND", 36, 30, "passive", 1, 1)], box(33, 29, 37, 31))
+    x, y = r1
+    way = [(12.5, 21, 13.8, 21), (13.8, 21, 13.8, y), (13.8, y, x - 0.5, y)]
+    return Board("x", "", [u1, j1, _r("R1", "SIG", "OUT", x, y, "33"), _r("C1", "VDD", "GND", 25, 10, "100n")],
+                 box(0, 0, 40, 40), tracks=[Track(*p, 0.2, "F.Cu", "SIG") for p in way]
+                 + [Track(*p, 0.2, "F.Cu", "OUT") for p in out])
+
+
+def _f104_gap(board):
+    hs = board.by_ref()
+    return hs["C1"].pads[0].polygon().distance(hs["U1"].pads[0].polygon())
+
+
+def test_f104_the_tracks_of_what_moves_are_not_in_the_way():
+    """F104 (a private board, routed, placed again from scratch): the input capacitors of a converter went 7 and 11 mm
+    from it. There was no room at its pins, between tracks that joined them only to parts that had moved too."""
+    from kicad_placement.copper import BoardCopper, pads_on_tracks
+    from kicad_placement.place import place
+    b = _f104_board()
+    clear, _, _ = place(replace(b, tracks=[]), {})
+    done, _, no_room = place(b, {})
+    assert no_room == [] and [(h.ref, h.x, h.y, h.angle) for h in done.footprints] == [
+        (h.ref, h.x, h.y, h.angle) for h in clear.footprints]
+    assert _f104_gap(done) < 0.6 and pads_on_tracks(done) == []
+    # with R1 in its place, the track is needed: C1 goes round it. With `conservative`, all of them count, as R1 moves
+    # only if it is worth it
+    near = {"constraints": [{"type": "near", "a": "C1", "b": "U1:1", "max": 3}]}
+    for rules, kw in (({}, {"movable": {"C1"}}), ({}, {"conservative": True}), (near, {"conservative": True})):
+        kept, _, no_room = place(b, rules, **kw)
+        assert no_room == [] and _f104_gap(kept) > _f104_gap(done) + 0.3
+        assert next(BoardCopper(b).clashes(kept.by_ref()["C1"]), None) is None
+
+
+def test_f104_a_part_that_ends_up_where_it_was_needs_its_tracks():
+    """R1 has no site that meets its rule and stays: its track counts again, and C1, which was on it, moves away."""
+    from kicad_placement.copper import pads_on_tracks
+    from kicad_placement.place import place
+    b, rep = _f104_board(), {}
+    done, placed, no_room = place(b, {"constraints": [{"type": "zone", "refs": ["R1"], "rect": [8, 18, 9, 19]}]}, report=rep)
+    assert no_room == ["R1"] and done.by_ref()["R1"] == b.by_ref()["R1"] and "it stays where it was" in rep["no_room"]["R1"]
+    assert [c.ref for c in placed] == ["C1"] and pads_on_tracks(done) == [] and verify(done).overlaps == []
+    assert "placed again: R1, without another site, stays there" in placed[0].reason
+
+
+@pytest.mark.parametrize("improvements", [0, 2])
+def test_f104_the_best_site_of_a_part_may_be_the_one_it_had(improvements):
+    """R1 goes back to its very site, chosen after that of C1, on the track of the other side of R1: it counts again."""
+    from kicad_placement.copper import pads_on_tracks
+    from kicad_placement.place import place
+    b = _f104_board((14, 21.5), out=[(14.5, 21.5, 14.5, 15), (14.5, 15, 34, 15), (34, 15, 34, 30)])
+    clear, _, _ = place(replace(b, tracks=[]), {}, improvements=improvements)
+    done, placed, no_room = place(b, {}, improvements=improvements)
+    r1, c1 = (done.by_ref()[r] for r in ("R1", "C1"))
+    assert no_room == [] and (r1.x, r1.y, r1.angle) == (14, 21.5, 0) and c1 != clear.by_ref()["C1"]
+    assert pads_on_tracks(replace(clear, tracks=b.tracks, routing=b.routing)) != [] == pads_on_tracks(done)
+    assert _f104_gap(done) < 3 and verify(done).overlaps == []
+
+
+def test_f104_the_warning_tells_what_to_delete():
+    from kicad_placement.place import place
+    from kicad_placement.verify import routed_warning
+    b = _f104_board()
+    done, _, _ = place(b, {})
+    assert len(routed_warning(b)) == 1 and "that still join something" in routed_warning(b)[0]
+    assert routed_warning(done)[1].startswith("with the parts moved, 3 track pieces and 0 vias no longer join anything")
+    assert "delete them before routing again (nets SIG)" in routed_warning(done)[1]
+
+
+def _f104_room(end, half, *caps, outputs=()):
+    """U1 with VA, VO and VB on its right, in a field of vias. The only room there is as far as x = `end`, `half` mm up
+    and down. The parts, (ref, net, value), come from outside the field. `outputs`: which of the three is not a supply."""
+    from kicad_placement.place import place
+    u1 = Footprint("U1", "", "IC", 10, 20, 0.0, "F",
+                   [_pin(n, n, 12.5, y, "output" if n in outputs else "power_in", 0.8, 0.4)
+                    for n, y in (("VA", 18.8), ("VO", 20.0), ("VB", 21.2))]
+                   + [_pin("4", "GND", 7.5, 20, "power_in", 0.8, 0.4)], box(7, 17, 13, 23))
+    field = [Via(float(x), float(y), 0.6, "W", True) for x in np.arange(5, 22, 0.8) for y in np.arange(10.4, 30, 0.8)
+             if not (6.6 < x < 13.4 and 16.6 < y < 23.4) and not (13 < x < end and abs(y - 20) < half)]
+    parts = [_r(ref, net, "GND", 30, 8 + 4 * k, value) for k, (ref, net, value) in enumerate(caps)]
+    done, log, no_room = place(Board("x", "", [u1, *parts], box(0, 0, 40, 40), vias=field), {})
+    pads = {p.net: p.polygon() for p in done.by_ref()["U1"].pads}
+    assert no_room == []
+    return ({ref: done.by_ref()[ref].pads[0].polygon().distance(pads[net]) for ref, net, _ in caps},
+            [c.ref for c in log if "needed the room" in c.reason])
+
+
+@pytest.mark.parametrize("end, far", [(16.2, []), (15.4, ["C3"])])
+def test_f104_the_part_of_least_value_does_not_split_the_room_of_two(end, far):
+    """F104 (a private board): among the vias of a routed board, the only room at three pins was that of two 1 µF. The
+    1 nF of the pin in the middle goes first, stood across both and sent them 17 and 19 mm away. The 1 µF go now first,
+    and the 1 nF behind them, or farther if there is no room for the three."""
+    mm, again = _f104_room(end, 1.0, ("C1", "VA", "1u"), ("C2", "VB", "1u"), ("C3", "VO", "1n"))
+    assert [r for r, d in mm.items() if d > 6] == far and mm["C1"] < 0.5 and mm["C2"] < 0.5
+    assert again == (far or ["C1", "C3"])
+
+
+def test_f104_with_room_for_one_the_first_one_keeps_it():
+    """C2 would fit where C1 is, but then C1 would be the one far away: nothing is gained, and all stays as it was."""
+    mm, again = _f104_room(15.4, 0.7, ("C1", "VA", "1u"), ("C2", "VB", "1u"))
+    assert mm["C1"] < 1 and mm["C2"] > 6 and again == []
+
+
+@pytest.mark.parametrize("end, half, parts, far", [
+    (15.4, 0.7, [("C1", "VA", "1u"), ("R1", "VO", "10k")], "R1"),
+    (15.0, 1.1, [("R1", "VA", "10k"), ("C1", "VB", "1u"), ("C2", "VB", "1u")], "R1"),                  # the second one of VB
+    (16.2, 1.0, [("C1", "VA", "10u"), ("C2", "VA", "100n"), ("C3", "VA", "100n"), ("C4", "VO", "100n")], "C1")])     # C4's pin
+def test_f104_a_second_turn_does_not_take_the_capacitor_of_a_pin(end, half, parts, far):
+    """F104 (a private board): a resistor went nearer to its pin on the site of the only 10 µF of a supply input, which
+    ended up 6.9 mm away. Nor does another capacitor of a pin that has one already leave a pin without its only one."""
+    mm, again = _f104_room(end, half, *parts, outputs={net for ref, net, _ in parts if ref[0] == "R"})
+    assert [r for r, d in mm.items() if d > 6] == [far] and again == []
+
+
+def test_f104_a_board_with_tracks_can_be_pickled():
+    """What the tracks join goes with the board: a board that was read is saved and sent to other processes."""
+    import pickle
+    from kicad_placement.copper import BoardCopper
+    b = _f104_board()
+    BoardCopper(b)
+    again = pickle.loads(pickle.dumps(b))
+    assert b.routing is not None and again.tracks == b.tracks and [h.ref for h in again.footprints] == [h.ref for h in b.footprints]
+
+
+def test_f104_with_the_source_taken_a_doubtful_owner_is_one_of_the_two(monkeypatch):
+    """A 10 µF drawn between two ICs goes to the source of its net (F28). If another one is there, to one of those two:
+    on a private board, with the tracks out of the way, it went to a gate with the room next to it."""
+    from kicad_placement.place import _target_pins
+    b = _f92_board(monkeypatch, {"C1": 0, "U1": 50, "U2": 60}, ("C1", 25, 20), ("C2", 26, 24))
+    more = [_footprint(r, x, 23, [replace(_pad("1", x, 23, "VCC", w=0.6, h=0.6), pin_type=kind), _pad("2", x, 25, "GND"),
+                                  _pad("3", x + 1, 25, "GND")], cy=box(x - 1.5, 22, x + 2, 26))
+            for r, x, kind in (("U3", 10, "power_out"), ("U4", 40, "power_in"))]
+    b = replace(b, footprints=b.footprints + more)
+
+    def to(assigned):
+        served = {tuple(v.split(":")) for v in assigned.values()}
+        return sorted(k[0] for k, _ in _target_pins(b, b.nets(), b.by_ref()["C1"], "VCC", assigned, served))
+    assert to({}) == ["U3"] and to({"C2": "U3:1"}) == ["U1", "U2"]
+    assert to({"C2": "U3:1", "C1": "U4:1"}) == ["U4"]                                       # a rule comes first
+
+
+def test_f107_parts_that_share_a_reference():
+    """F107 (public boards: a panel and one with 133 stitching vias named STITCH1): since F49 `measure` saw all of them
+    where the last one is, with thousands of overlaps that do not exist, and `place` and `orient` lost them."""
+    from kicad_placement.copper import left_behind
+    from kicad_placement.model import Track
+    from kicad_placement.orient import orient
+    from kicad_placement.place import place
+    holes = [_footprint("TP", x, y, [_pad("1", x, y, "GND")]) for x, y in ((14, 24), (30, 5), (5, 35))]
+    b = _f104_board((14, 21.5), out=[(14.5, 21.5, 14.5, 15), (14.5, 15, 34, 15), (34, 15, 34, 30)])
+    b = replace(b, footprints=[*holes[:2], *b.footprints, holes[2]],
+                tracks=[*b.tracks, *(Track(*p, 0.2, "F.Cu", "GND") for p in ((30, 5, 38, 5), (38, 5, 38, 30), (38, 30, 36, 30)))])
+    assert b.repeated() == {"TP"} and verify(b).overlaps == [] and not any("share a ref" in w for w in verify(b).warnings)
+    pair = {"constraints": [{"type": "near", "a": "C1", "b": "R1", "max": 5}]}
+    for done in (orient(b, {})[0], place(b, {})[0], place(b, pair)[0], place(b, {}, conservative=True)[0]):
+        assert [(h.x, h.y) for h in done.footprints if h.ref == "TP"] == [(14, 24), (30, 5), (5, 35)]
+        assert len(done.footprints) == len(b.footprints) and verify(done).overlaps == []
+        assert not left_behind(done)[6:].any()                     # nor are the tracks of the one at (30, 5) left behind
+    two = _f64_board(extra=[_footprint("TP", x, 9, [_pad("1", x, 9, "GND")]) for x in (-10, 10)])           # with pairs
+    assert [h.x for h in place(two, {})[0].footprints if h.ref == "TP"] == [-10, 10]
+    # two resistors with one reference, the wrong way round: `apply` could not tell which one to move
+    b = _f104_board()
+    b = replace(b, footprints=[*b.footprints, *(_r("R9", "OUT", "SIG", 20, y, "33") for y in (24, 26))])
+    assert any("share a reference (R9)" in w for w in verify(b).warnings)
+    for done, changes in (orient(b, {}), place(b, {})[:2]):
+        assert [(h.x, h.y, h.angle) for h in done.footprints if h.ref == "R9"] == [(20, 24, 0), (20, 26, 0)]
+        assert "R9" not in {c.ref for c in changes}

@@ -14,6 +14,24 @@ All versions so far are alphas. The same board may be placed differently by a ne
 - **The resistor that feeds a Zener goes next to it**, and what is in series with it goes next to the resistor, without
   a rule. On a private board where those nets cross the whole board, the two went over 80 mm away from the Zener. Now they
   are 4 and 8 mm away. The Zener is recognised by its value, footprint, part number or description (F103).
+- **On a routed board, `place` from scratch no longer keeps clear of the tracks that its own proposal leaves without use.**
+  A track or a via counts while it joins two things that are still in their place. Before, the old tracks of a converter
+  kept its capacitors away from it: on a private board, three of them were 7 to 9 mm from their pins, and now they are at
+  about 1 mm. On 33 routed boards, the capacitors more than 6 mm from every pin they could serve go from 46 to 24.
+  With more sites to try it takes longer: on five of those boards, about twice as long, and three times on one (F104).
+- **A part left far from its pin gets a second turn**: those that took its room are placed again after it, if that leaves
+  fewer of them far away or costs less. It never does so by taking a capacitor away from its pin. And a capacitor that may
+  be of either of two ICs goes to one of the two, not to a third one on the same rail (F104).
+- **Delete the tracks left behind before routing again**, as there may be pads on them now. `warnings` says how many track
+  pieces and vias no longer join anything, and of which nets. Loose vias always count, and conservative mode keeps clear of
+  all the copper, as before (F104).
+
+### Fixed
+
+- **Parts that share a reference are no longer taken for one** (`REF**`, `G***`, the copies of a panel). Since 0.1.0a15,
+  `measure` put all of them where the last one is: a public panel had 726 overlaps that were not there. Now `place` and
+  `orient` leave them where they are, as `apply` cannot tell them apart. A warning gives the ones that would have moved:
+  annotate the schematic and update the board (F107).
 
 ## [0.1.0a31] - 2026-12-28
 

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -12,6 +12,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely import affinity
 
 if TYPE_CHECKING:
+    from .copper import Routing
     from .silk import Silk
 
 TRACK = 0.2                # mm: width of KiCad's Default net class (when there is no .kicad_pro)
@@ -146,7 +147,6 @@ class Footprint:
         result depends only on (x, y, angle). Before, the same pose reached from another site or rotation differed by
         1e-14 mm, enough to break exact ties between sites the other way: the proposal depended on where and how
         the parts were dropped (PRUEBA_INA from its pile with the library rotations or at 0°)."""
-        from dataclasses import replace
         import shapely
         if angle is None:
             angle = self.angle
@@ -177,7 +177,6 @@ class Footprint:
         footprints do, not the least it is measured with. A pair as one part (F64) already has that of its two."""
         if not self.no_courtyard or self.net_tie or self.twins or not self.pads:
             return self
-        from dataclasses import replace
         return replace(self, courtyard=assumed_courtyard(self, room=True))
 
     def body(self, margin: float = 0.1) -> BaseGeometry:
@@ -222,7 +221,6 @@ def assumed_courtyard(h: Footprint, room: bool = False) -> BaseGeometry:
     of 245 without a courtyard, `measure` told 73 overlaps that were not there, and `place` took apart what was right.
     With pads on its four sides (a QFP, a QFN), without the corners, where there is nothing: the hull of the pads. Not
     with fewer: the hull of a SOT-23 leaves out two corners of its body. `room`: for a new site (`with_room`)."""
-    from dataclasses import replace
     from shapely.geometry import MultiPolygon
     flat = replace(h, courtyard=None).move_to(0.0, 0.0, 0.0)
     bounds = [p.polygon().bounds for p in flat.pads]
@@ -354,6 +352,7 @@ class Board:
     silk_clearance: float = 0.0                                     # its least silkscreen clearance (mm), from the .kicad_pro
     routing_marked: bool = False                                    # Track.owners and Via.owners already computed
     routed_pads: frozenset = frozenset()                            # (net, x, y) of the pads then: what the tracks were laid for
+    routing: "Routing | None" = field(default=None, repr=False, compare=False)     # F104: what they join (copper.py)
 
     def clearance(self, net: str) -> float:
         """Copper clearance of `net`'s class (Default if it has none; KiCad's default if there is no .kicad_pro)."""
@@ -366,6 +365,18 @@ class Board:
 
     def by_ref(self) -> dict[str, Footprint]:
         return {h.ref: h for h in self.footprints}
+
+    def repeated(self) -> set[str]:
+        """F107: the references several parts share (logos, mounting holes, the stitching vias of a panel): none of them moves,
+        as `apply` could not tell which one to move."""
+        seen: set[str] = set()
+        return {h.ref for h in self.footprints if h.ref in seen or seen.add(h.ref)}
+
+    def changed(self, parts: dict[str, Footprint]) -> "Board":
+        """This board with `parts` (by reference) instead of its own. Of those that share a reference, only the one
+        `by_ref` gives changes (F107: all of them became that one, or were lost)."""
+        mine = self.by_ref()
+        return replace(self, footprints=[parts.get(h.ref, h) if h is mine[h.ref] else h for h in self.footprints])
 
     def nets(self) -> dict[str, list[tuple[Footprint, Pad]]]:
         out: dict[str, list[tuple[Footprint, Pad]]] = {}
