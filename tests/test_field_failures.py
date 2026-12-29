@@ -6075,6 +6075,86 @@ def test_f104_with_the_source_taken_a_doubtful_owner_is_one_of_the_two(monkeypat
     assert to({"C2": "U3:1", "C1": "U4:1"}) == ["U4"]                                       # a rule comes first
 
 
+def _f105_board(w, h, fixed, output):
+    """A buck converter, its parts around it and what cannot move (x, y, width, height)."""
+    x, y = w / 2, h / 2
+    pins = (("1", "GND", "power_in", -1.25, -0.95), ("2", "SW", "power_out", -1.25, 0), ("3", "VIN", "power_in", -1.25, 0.95),
+            ("4", "FB", "input", 1.25, 0.95), ("5", "EN", "input", 1.25, 0), ("6", "BST", "passive", 1.25, -0.95))
+    u1 = Footprint("U1", "", "SOT-23-6", x, y, 0.0, "F",
+                   [_pin(n, net, x + dx, y + dy, kind, 0.9, 0.5) for n, net, kind, dx, dy in pins], box(x - 2, y - 1.7, x + 2, y + 1.7))
+    small, large = (dict(size=s, pitch=p, y=h + 10) for s, p in (((0.8, 0.95), 1.6), ((1.15, 1.8), 3.0)))
+    parts = [_two("L1", "4u7", 4, ("SW", "VOUT"), (1.5, 4.0), 3.75, y=h + 10), _two("C1", "10u", 12, ("VIN", "GND"), **large),
+             _two("C3", "100n", 30, ("BST", "SW"), **small), _two("R1", "53k6", 34, ("VOUT", "FB"), **small),
+             _two("R2", "10k", 38, ("FB", "GND"), **small)] + [_two("C2", "22u", 20, ("VOUT", "GND"), **large)] * output
+    parts += [Footprint(f"J{k}", "", "Conn", a + c / 2, b + d / 2, 0.0, "F",
+                        [_pin("1", "", a + c / 2, b + d / 2, "passive", 0.5, 0.5)], box(a, b, a + c, b + d))
+              for k, (a, b, c, d) in enumerate(fixed, 1)]
+    return Board("x", "", [u1, *parts], box(0, 0, w, h))
+
+
+_F105 = [(16, 12, [(10, 2, 6, 1.5), (4.5, 3.5, 1, 1.5)], True),              # this one, only from the opposite order
+         (16, 12, [(4, 8, 2, 3.5)], True),                                   # only from what there is, and the input loop grows
+         (18, 14, [(3.5, 1, 6, 4)], True),                                   # none far from its pin: nothing to do
+         (16, 12, [], False)]                                                # the input capacitor, in the improvement after it
+
+
+def _f105_mm(done):
+    at = {p.net: (p.x, p.y) for p in done.by_ref()["U1"].pads}
+    return {ref: max(math.dist((p.x, p.y), at[p.net]) for p in done.by_ref()[ref].pads if p.net in nets) for ref, nets in
+            (("L1", {"SW"}), ("C1", {"VIN"}), ("C3", {"SW", "BST"}), ("R1", {"FB"}), ("R2", {"FB"}))}
+
+
+@pytest.mark.parametrize("it", _F105)
+def test_f105_the_parts_of_a_converter_keep_their_room_at_it(it):
+    """F105 (a private board): the bootstrap capacitor and the feedback of a buck converter go last in the greedy order,
+    and found the room at their pins taken by the inductor and the input capacitor. On these small boards it is the
+    inductor that was left far from its pin: placed again together, it goes from 6.3, 6.1 and 7 mm to 3.1, pad to pad."""
+    from kicad_placement.place import place
+    done, _, no_room = place(_f105_board(*it), {})
+    mm = _f105_mm(done)
+    assert no_room == [] and verify(done).overlaps == []
+    assert max(mm.values()) < 6 and mm["C1"] < 4.5, mm                        # not at the expense of the input capacitor
+
+
+def test_f105_never_at_the_expense_of_the_input_loop():
+    """On a public board, the parts of a converter placed again together took its input loop from 2 to 4.2 mm for next to
+    nothing. Here the inductor would come from 6.1 to 3.1 mm from its pin, with the input loop from 0.7 to 5.4 mm."""
+    from kicad_placement.place import place
+    from kicad_placement.together import _hot
+    loops = {k[1]: mm for k, mm in _hot(place(_f105_board(16, 12, [(1.5, 9, 5.5, 3)], True), {})[0]).items()}
+    assert loops["input_mm"] < 1, loops
+
+
+def test_f105_with_a_single_improvement_and_never_in_the_conservative_mode():
+    from kicad_placement.place import place
+    assert max(_f105_mm(place(_f105_board(*_F105[1]), {}, improvements=1)[0]).values()) < 6
+    greedy = place(_f105_board(*_F105[0]), {}, improvements=0)[0]
+    assert max(_f105_mm(greedy).values()) > 6                                 # it has what to do
+    kept = place(greedy, {}, conservative=True)[0]
+    assert [(h.ref, h.x, h.y, h.angle) for h in kept.footprints] == [(h.ref, h.x, h.y, h.angle) for h in greedy.footprints]
+
+
+def test_f105_no_capacitor_is_left_with_its_way_blocked(monkeypatch):
+    """On a public board, the parts of a converter placed again together left an output capacitor with the way to its pin
+    blocked, and no other site for it. Here C1 moves unless told that it would be blocked anywhere else."""
+    from kicad_placement import place as p
+    measured, had = p.decoupling, []
+
+    def only_there(board, *args, **more):
+        out, c1 = measured(board, *args, **more), board.by_ref().get("C1")
+        if more.get("only") is not None and c1 is not None:                  # the first time, what there was
+            had.append((c1.x, c1.y, c1.angle))
+            out = [{**d, "blocked": d["ref"] == "C1" and had[-1] != had[0]} for d in out]
+        return out
+
+    def c1():
+        h = p.place(_f105_board(*_F105[0]), {})[0].by_ref()["C1"]
+        return h.x, h.y, h.angle
+    free = c1()
+    monkeypatch.setattr(p, "decoupling", only_there)
+    assert c1() == had[0] != free
+
+
 def test_f107_parts_that_share_a_reference():
     """F107 (public boards: a panel and one with 133 stitching vias named STITCH1): since F49 `measure` saw all of them
     where the last one is, with thousands of overlaps that do not exist, and `place` and `orient` lost them."""

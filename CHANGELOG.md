@@ -22,6 +22,13 @@ All versions so far are alphas. The same board may be placed differently by a ne
 - **A part left far from its pin gets a second turn**: those that took its room are placed again after it, if that leaves
   fewer of them far away or costs less. It never does so by taking a capacitor away from its pin. And a capacitor that may
   be of either of two ICs goes to one of the two, not to a third one on the same rail (F104).
+- **The bootstrap capacitor and the feedback of a converter keep their room at its pins.** They go last, and the inductor
+  and the capacitors had taken it. When a part ends up far from its converter pin, `place` from scratch now places again
+  all those around that converter together, and keeps the arrangement that suits them best as a whole, unless it leaves
+  a pin without its capacitor, more capacitors far from theirs or with the way blocked, or a longer switch node and input
+  loop. On a private board, the bootstrap capacitor goes from 6 to 3 mm from the switch pin, and two of the three feedback
+  resistors, from 7 and 15 to 2 and 4 mm. Not all of them fit there: the third one goes from 5 to 8, and the second
+  capacitor of the output, from 2 to 9 (F105).
 - **Delete the tracks left behind before routing again**, as there may be pads on them now. `warnings` says how many track
   pieces and vias no longer join anything, and of which nets. Loose vias always count, and conservative mode keeps clear of
   all the copper, as before (F104).

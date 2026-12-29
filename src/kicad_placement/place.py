@@ -119,6 +119,7 @@ BACK_MAX = 12              # parts taken back at once to where they were, for on
 LIFTS = 2                  # times a part is lifted for others at most (F74)
 FAR = 10.0                 # cost worth paying for one part fewer far from its pin, among those that make room (F104)
 WORSE = 3.0                # cost a part lifted for another gains, for it to make room for itself in turn (F74)
+MOVES = 60                 # parts put back on their site around a converter, at most, from each start (F105)
 NEAR_STEP = 0.025          # mm: F54, the grid a broken "near" is looked for again on, round the site chosen
 FIRST_CHECKED = 1024       # sites checked at once, the cheapest first, until there are enough (then 4 times as many)
 NEAR_REACH = 0.25          # mm: how far from it
@@ -307,6 +308,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
     for c, (_, ind) in outs.items():                        # bound to its converter too (`_steps_on_exits`)
         pend[c] = replace(pend[c], loop=pend[ind].loop)
     pending = _order(board, pend, placed, assigned, rules, first=list(hot), then=list(outs))
+    in_turn = {ref: k for k, ref in enumerate(pending)}
     tied = set(assigned)                       # by the rules
     waits = _waits(pend, assigned)             # F35: their "decoupling" pin is on a part placed in this run
 
@@ -807,26 +809,26 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                   for p in c.pads if p.net and (q := home_pin(c, p, nets)) is not None]
         return min(at, default=0.0) > DECOUPLING_RADIUS
 
+    def liftable() -> dict[str, Footprint]:
+        return {c.ref: c for c in placed if c.ref in done and c.ref not in laid}
+
+    def look(away=off_its_pin) -> tuple[dict[str, float], int, tuple[int, int]]:
+        """What each part costs, how many are far from their pin, and the decoupling: the pins without a capacitor and
+        the capacitors far from theirs."""
+        mine, bare = liftable(), pins_without_decoupling(replace(board, footprints=placed), rules.get("decoupling_exempt", ()))
+        far = [r for r, c in mine.items() if away(c)]
+        return ({r: cost_of(c) for r, c in mine.items()}, len(far),
+                (len(bare), sum(bool(_decoupling_of(pend[r], nets0, assigned)) for r in far)))
+
     def next_turn() -> None:
         """F104: with tracks all around, the only sites at a pin are those the parts of the finished board had. One that
         goes first takes half of two of them, for little or nothing, and those that fitted there end up far away (a
         private board: 1 nF sent two 1 µF 17 and 19 mm from their pins). Those left out go now first, on the best site or
         on the one they had, and what is in their way after them, if fewer end up far from their pin or it costs less.
         Never at the expense of the decoupling: a resistor took the room of the only 10 µF of a supply pin."""
-        def now() -> dict[str, Footprint]:
-            return {c.ref: c for c in placed if c.ref in done and c.ref not in laid}
-
-        def look() -> tuple[dict[str, float], int, tuple[int, int]]:
-            """What each part costs, how many are far from their pin, and the decoupling: the pins without a capacitor and
-            the capacitors far from theirs."""
-            mine, bare = now(), pins_without_decoupling(replace(board, footprints=placed), rules.get("decoupling_exempt", ()))
-            far = [r for r, c in mine.items() if off_its_pin(c)]
-            return ({r: cost_of(c) for r, c in mine.items()}, len(far),
-                    (len(bare), sum(bool(_decoupling_of(pend[r], nets0, assigned)) for r in far)))
-
         def turn(first: list[str], then: list[str], home: bool) -> bool:
             for x in first + then:
-                lift(now()[x])
+                lift(liftable()[x])
             for x in first + sorted(then, key=rank.get):
                 there = as_it_was(x, placed) if home and x in first else site(x, placed) or as_it_was(x, placed)
                 if there is None:
@@ -836,7 +838,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
 
         cost, far, lacking = look()
         better, was = {}, state()                                # part far from its pin → the site it would have there
-        for ref, c in [(x, c) for x, c in now().items() if off_its_pin(c)]:
+        for ref, c in [(x, c) for x, c in liftable().items() if off_its_pin(c)]:
             lift(c)
             r = site(ref, [x for x in placed if x.ref not in done or x.ref in laid or area(x) > area(c)])
             if r is not None and r[4] < cost[ref] - WORSE and not off_its_pin(r[0]):
@@ -847,11 +849,11 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
             near = [g for g in groups if any(math.dist((c.x, c.y), (better[x].x, better[x].y)) <= DECOUPLING_RADIUS for x in g)]
             groups = [g for g in groups if g not in near] + [sum(near, []) + [ref]]
         for group in groups:
-            first = sorted((x for x in group if off_its_pin(now()[x])), key=rank.get)
+            first = sorted((x for x in group if off_its_pin(liftable()[x])), key=rank.get)
             if not first:
                 continue
             was, most, best = state(), max(area(pend[x]) for x in first), None
-            others = [c for x, c in now().items() if x not in first and area(c) <= most]
+            others = [c for x, c in liftable().items() if x not in first and area(c) <= most]
             around = [c.ref for c in others if any(
                 math.dist((c.x, c.y), (better[x].x, better[x].y)) <= DECOUPLING_RADIUS for x in first)]
             on_it = [c.ref for c in others if any(over(pend[x], [c]) for x in first)]
@@ -868,6 +870,132 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
             if best is not None:
                 back_to(best[1])
                 cost, far, lacking = best[2]
+
+    def own_pins(c: Footprint, nets: dict) -> list[tuple[Pad, Footprint, Pad]]:
+        """The pads of `c` that go at a pin of an IC, decoupling aside, and that pin: the switch node, the bootstrap, the
+        feedback, a gate..."""
+        found = []
+        for p in c.pads:
+            if p.net and not is_ground(p.net):
+                fb = fb_pin(p.net, nets)
+                for q in (home_pin(c, p, nets), fb if fb and fb[0].ref != c.ref else gate_pin(c, p, nets),
+                          switch_pin(c, p, nets)):
+                    if q is not None:
+                        found.append((p, q[0], q[1]))
+        return found
+
+    def off_a_pin(c: Footprint) -> bool:
+        """As `off_its_pin`, with every pin in `own_pins`."""
+        if _decoupling_of(pend[c.ref], nets0, assigned):
+            return off_its_pin(c)
+        nets = replace(board, footprints=placed).nets()
+        return any(math.dist((p.x, p.y), (q.x, q.y)) > DECOUPLING_RADIUS for p, _, q in own_pins(c, nets))
+
+    def retake(ic: str, its: set[str]) -> bool:
+        """F105: in the greedy order, `its` bootstrap and feedback go last, when the inductor and the capacitors have
+        taken the room at the pins of converter `ic`; ahead of them all, they send a capacitor away. Which one can give way
+        depends on the board, so it is searched: the part that loses the most against being alone takes the site it would
+        have, those on it are placed again after it, and it stays if all of them together are better off. So on until none
+        is, from what there is and from the opposite order, those that went last first; the best of the two is kept, if it
+        has no more parts far from their pin and is never at the expense of the decoupling, as in `next_turn`, nor of the
+        input capacitor. Nor does it leave a capacitor with its way to the pin blocked: on a public board, one of the
+        output stayed so, as no other site was left. And the switch node and the input loop of each converter, added up,
+        do not grow: on another one, the input loop went from 2 to 4.2 mm for next to nothing."""
+        def far_off() -> int:
+            return sum(off_a_pin(c) for r, c in liftable().items() if not _decoupling_of(pend[r], nets0, assigned))
+
+        def blocked() -> int:
+            return sum(d["blocked"] for d in decoupling(replace(board, footprints=placed), assigned, raster, only=group))
+
+        def loops() -> dict[tuple, float]:
+            """mm of the switch node and of the input loop of each converter."""
+            return {k: mm for k, mm in _hot(replace(board, footprints=placed)).items() if k[1] != "output_mm"}
+
+        def judge() -> tuple[float, bool, dict[str, float]]:
+            """What it costs against what there was, if it can be kept, and what each part loses against being alone."""
+            costs, _, bad = look()
+            mine = liftable()
+            out = [r for r in group if r not in mine]
+            lost = (sum(max(0, now - then) for now, then in zip((*bad, blocked()), lacking))
+                    + sum(r in mine and r not in away and off_its_pin(mine[r]) for r in hot))
+            more = far_off() - far
+            total = sum(costs[r] - cost[r] for r in costs) + 3 * NO_SITE * len(out) + FAR * more + NO_SITE * lost
+            valid = not (out or lost) and more <= 0 and total < -threshold
+            if valid:
+                mm = loops()
+                valid = all(sum(mm.get(k, math.inf) - then for k, then in closed.items() if k[0] == coil) <= GIVE
+                            for coil in {k[0] for k in closed})
+            return total, valid, {
+                r: costs[r] - x[4] if r in mine else NO_SITE for r, x in alone.items()}
+
+        def those_on(r: str) -> list[str]:
+            """Those on the site `r` would have alone."""
+            mine = [c for x, c in liftable().items() if x in group and x != r]
+            return sorted((c.ref for c in over(alone[r][0], mine)), key=in_turn.get)
+
+        from .together import GIVE, _hot       # (it imports this module)
+        box = next(h for h in placed if h.ref == ic).body(0)
+        beside = {r for r, c in liftable().items() if c.body(0).distance(box) <= DECOUPLING_RADIUS}
+        group = sorted(its | beside, key=in_turn.get)
+        inductors = [r for r in group if pend[r].switch_pads]
+        cost, _, bad = look()
+        lacking, closed = (*bad, blocked()), loops()
+        far, away, was = far_off(), {r for r, c in liftable().items() if r in hot and off_its_pin(c)}, state()
+        for r in group:
+            lift(liftable()[r])
+        bare, alone = state(), {}                                # part → its site without the others, but the inductors
+        for r in inductors + [r for r in group if r not in inductors]:
+            if (x := site(r, placed)) is not None:
+                alone[r] = x
+                if r in inductors:
+                    put(r, x)
+        back_to(bare)
+        pins = [r for r in reversed(group) if r in its and r not in inductors and r not in outs]
+        first = inductors + pins + [r for r in group if r in hot]
+        for r in dict.fromkeys(first + group):
+            if (x := site(r, placed)) is not None:
+                put(r, x)
+        best, kept = -threshold, was
+        for start in (was, state()):
+            back_to(start)
+            (now, valid, worse), here, tried = judge(), start, set()
+            moves, better = 0, True
+            while better:
+                better = False
+                if valid and now < best:
+                    best, kept = now, here
+                badly = sorted((r for r in worse if worse[r] > WORSE), key=lambda r: -round(worse[r], 6))
+                for r in badly:
+                    turn = (r, *those_on(r))
+                    if turn in tried or moves == MOVES:
+                        continue
+                    tried.add(turn)
+                    moves += 1
+                    for x in turn:
+                        if x in liftable():
+                            lift(liftable()[x])
+                    for x in turn:
+                        if (y := site(x, placed)) is not None:
+                            put(x, y)
+                    then = judge()
+                    if then[0] < now - threshold:
+                        (now, valid, worse), here, better = then, state(), True
+                        tried.clear()
+                        break
+                    back_to(here)
+        back_to(kept)
+        return kept is not was
+
+    def converters() -> bool:
+        """F105: `retake` for each converter with a part far from its pin, decoupling aside."""
+        nets, its, changed = replace(board, footprints=placed).nets(), defaultdict(set), False
+        for ref, c in liftable().items():
+            for _, ic, _ in own_pins(c, nets):
+                its[ic.ref].add(ref)
+        for ic in sorted({q[0].ref for c in placed for p in c.pads if (q := switch_pin(c, p, nets)) is not None}):
+            if any(off_a_pin(liftable()[r]) for r in its[ic]):
+                changed |= retake(ic, its[ic])
+        return changed
 
     def on_copper() -> list[Footprint]:
         """Those placed on vias and tracks that count: F104, the routing of what ended up where it was counts again."""
@@ -954,7 +1082,10 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
         no_room = shorts
 
     # 2) improvement: lift each part and re-place it with all the others already placed (fixes the greedy chains)
-    for _ in range(improvements):
+    #    and, once settled, the parts around each converter together (F105) and once more
+    turns, together = improvements, not conservative
+    while turns:
+        turns -= 1
         changed = False
         look_again()
         for ref in list(no_room) if not conservative else ():    # F74: what the others leave now, for those without a site
@@ -1011,6 +1142,11 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
             done[ref] = Placed(ref, round(cand.x, 3), round(cand.y, 3), cand.angle, reason, detail)
             staying.discard(ref)
             changed = True
+        if together and not (turns and changed):
+            look_again()
+            together = False
+            if converters():
+                turns, changed = improvements, True
         obst = _Obstacles(placed, exempt)
         if not changed:
             break

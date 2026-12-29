@@ -1051,6 +1051,23 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    may still be one left out: on the first board it is a 100 nF capacitor, the second of its pin. Only from scratch, and
    on a board with tracks or vias.
 
+   **The parts of a converter, together** (F105). The bootstrap capacitor and the feedback go last, after the inductor
+   and the capacitors, which by then have taken the room at their pins. On a private board they ended up 6 to 15 mm from
+   them. Placing them first is no better: then an input capacitor is the one that goes away. Which part can give way
+   depends on the board, so it is searched (`retake`). Once the improvement has settled, each converter with a part more
+   than 6 mm from its pin, decoupling aside, is taken on its own, with its parts and all those within 6 mm of it. The one
+   that loses the most against being alone takes the site it would have, and those on it are placed again after it. That
+   stays if the cost of all of them together goes down, and so on until no part can improve it, or up to 60 times. It is
+   done twice: from what there was, and from the opposite order, with those that went last first. The better of the two is
+   kept, unless it leaves more parts far from their pin, a pin without its capacitor, more capacitors far from theirs or
+   with the way to it blocked, or the input capacitor away. Nor is it kept if the switch node and the input loop of a
+   converter, added up, grow by more than 0.25 mm: on a public board, they went from 4 to 5.9 for next to nothing. Added
+   up, because on the private one the loop grows by 0.4 and the node shrinks by 0.5. Then the improvement runs once more.
+   Only from scratch.
+   Not everything fits at the pins: on that board, out of 2,073 random arrangements, none had two feedback resistors within
+   5 mm and the two input capacitors within 1.6 mm at the same time, and the second capacitor of the output goes from 2 to
+   9 mm. On 720 small random converters, 11 have fewer parts far from their pin, one has one more, and 703 do not change.
+
    **The tracks left behind** (F104, `copper.Routing`). On a routed board, the vias and tracks of other nets are in the
    way (F25). Around a converter, though, nearly all of them join parts that are being placed again: once these move,
    that copper joins nothing, and whoever routes the board deletes it. Until then it took the best sites. From scratch, a
@@ -1532,4 +1549,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F102 | on five of KiCad's demos, routed and with axial resistors, `place` ended in an error: "The ordinate (last) dimension should be 2 or 3, got 0" | the pad 2 of those resistors is an oval as wide as it is tall, so it has no straight part, and the cross that stands for a pad in the quick filter came out empty; its corners were made before looking at that. Such a pad now goes with its real outline, like a round one |
 | F103 | on a private board placed from scratch, the resistor of a Zener clamp and the diode in series with it went over 80 mm from the Zener (the designer: 7 and 11): their two nets cross the whole board, and nothing said that the three work together | the resistor that feeds a Zener goes to it, and what is in series with it, to the resistor, which until then looks through it to the net behind. The two are now 2.7 and 2.8 mm from the designer's place, without a rule |
 | F104 | on a private board placed from scratch, three capacitors of a converter went 7 to 9 mm from their pins, with room next to them: the tracks and vias there were the old ones of those same parts, which the proposal itself left joining nothing | a track or a via counts only while it joins two things that are still in their place. The three are now at about 1 mm. `warnings` says what to delete before routing again. Those left far from their pin get a second turn, and a capacitor of doubtful owner goes to one of its two ICs |
+| F105 | on a private board placed from scratch, the bootstrap capacitor of a converter went 6 mm from the switch pin and two resistors of its feedback, 7 and 15 mm from theirs: they go last, and the inductor and the capacitors had taken the room | the parts around that converter are placed again together, and the arrangement that suits them best as a whole is kept, never at the expense of the first capacitor of a pin or of the input one. They are now at 3, 2 and 4 mm; the third resistor of the feedback pays for it, from 5 to 8, and the second capacitor of the output, from 2 to 9 |
 | F107 | `measure` told 726 overlaps on a public panel that has none: its parts repeat their references, and since F49 all those of a reference took the place of the last one. `place` and `orient` lost all but one | each part is kept as it is. Those that share a reference do not move, as `apply` does not touch them either, and a warning gives the passives among them |
