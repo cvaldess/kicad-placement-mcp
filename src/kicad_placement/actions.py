@@ -12,8 +12,8 @@ from pathlib import Path
 
 from .kicad_pcb import read_board
 from .questions import ask
-from .silk import Relocation, relocate
-from .verify import Report, by_ref, verify
+from .silk import Relocation, all_outside, clashes, outside, relocate, tidy
+from .verify import Report, by_ref, unplaced, verify
 
 
 def read_rules(path: str | Path | None) -> dict | None:
@@ -128,6 +128,48 @@ def orient(board_path, rules: dict | None = None, only: set[str] | None = None,
     return res, after
 
 
+def _silkscreen(board) -> Report:
+    """What is wrong with the references: as in `measure`, and also those that another part covers."""
+    loose = {h.ref for h in board.footprints if unplaced(board, h)}       # F32
+    return Report(silk=[c for c in clashes(board, bodies=True) if c["ref"] not in loose and c["with"] not in loose],
+                  silk_off=outside(board))
+
+
+def _wrong(rep: Report) -> dict[str, list[str]]:
+    """What is wrong with each reference. A clash between two texts is of both."""
+    out: dict[str, list[str]] = {ref: ["outside the board"] for ref in rep.silk_off}
+    for c in rep.silk:
+        out.setdefault(c["ref"], []).append(_over(c))
+        if c["what"] == "text":
+            out.setdefault(c["with"], []).append(_over({**c, "with": c["ref"]}))
+    return {ref: list(dict.fromkeys(why)) for ref, why in out.items()}
+
+
+def texts(board_path, json_path=None) -> tuple[dict, Report]:
+    """F109: other places for the references that clash, are outside the board or are covered by another part. No part moves."""
+    board = read_board(board_path)
+    found = tidy(board)
+    before, after = _silkscreen(board), _silkscreen(found.board)
+    after.warnings = list(board.warnings)
+    why, rows = _wrong(before), []
+    for i in found.moved:
+        h = board.footprints[i]
+        was, now = (tuple(round(v, 3) for v in b.footprints[i].silk.reference.on_board(h)) for b in (board, found.board))
+        rows.append({"ref": h.ref, "x": now[0], "y": now[1], "angle": now[2], "from": list(was), "why": "; ".join(why[h.ref])})
+    order = {ref: k for k, ref in enumerate(by_ref(r["ref"] for r in rows))}
+    tried = {board.footprints[i].ref for i in (*found.moved, *found.no_room)}
+    twice, hs = board.repeated(), board.by_ref()
+    rest = {ref: "several parts share that reference" if ref in twice else "its part is outside the board"
+            if all_outside(board, hs[ref]) else "that text is locked" for ref in by_ref(set(_wrong(after)) - tried)}
+    count = lambda rep: {"silk_clashes": sum(c["what"] != "body" for c in rep.silk), "silk_off_board": len(rep.silk_off),
+                         "covered": sum(c["what"] == "body" for c in rep.silk)}
+    res = {"texts": sorted(rows, key=lambda r: order[r["ref"]]),
+           "texts_no_room": by_ref(board.footprints[i].ref for i in found.no_room), "not_touched": rest,
+           "summary": _before_after(count(before), count(after))}
+    _write(res, json_path)
+    return res, after
+
+
 def add_rules(board_path, new: list[dict], rules_path) -> dict:
     """F93: adds `new`, a list of {"rule": …, "why": …}, to the rules file, which is made if there is none. All or nothing."""
     from .add_rules import add
@@ -150,14 +192,17 @@ def add_rules(board_path, new: list[dict], rules_path) -> dict:
 
 def apply(board_path, proposal_path, socket: str | None = None, force_routed: bool = False,
           force_mismatched: bool = False, save_as: str | None = None, json_path=None, keep_texts: bool = False):
-    """Takes the proposal (JSON from `place` or `orient`) to the board open in KiCad, in one commit."""
-    from .apply import apply as _apply, connect, read_moves
-    moves = read_moves(json.loads(Path(proposal_path).read_text(encoding="utf-8")))
+    """Takes the proposal (JSON from `place`, `orient` or `texts`) to the board open in KiCad, in one commit."""
+    from .apply import apply as _apply, connect, read_moves, read_texts
+    data = json.loads(Path(proposal_path).read_text(encoding="utf-8"))
+    moves, places = read_moves(data), read_texts(data)
+    if places is not None and keep_texts:
+        raise ValueError("the proposal only moves reference texts: with keep_texts there is nothing to apply")
     board = read_board(board_path)
     kicad = connect(socket)
     kboard = kicad.get_board()
     rep = _apply(board, moves, kboard, force_routed=force_routed, force_mismatched=force_mismatched,
-                 keep_texts=keep_texts, version=kicad.get_version().full_version)
+                 keep_texts=keep_texts, version=kicad.get_version().full_version, texts=places)
     if save_as and rep.commit:
         kboard.save_as(save_as, overwrite=True, include_project=False)
     _write(rep.to_dict(), json_path)
@@ -188,6 +233,8 @@ def _over(c: dict) -> str:
     """What a reference is over, from `silk.clashes`."""
     if c["what"] == "edge":
         return "cut by the edge of the board"
+    if c["what"] == "body":
+        return f"covered by {c['with']}"
     if c["with"] == c["ref"]:
         return "over its own pads"
     return f"over the {'reference' if c['what'] == 'text' else c['what']} of {c['with'] or 'the board'}"

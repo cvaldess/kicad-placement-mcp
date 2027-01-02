@@ -10,7 +10,7 @@ import anyio
 import pytest
 from mcp import Client, StdioServerParameters
 
-from kicad_placement.apply import read_moves
+from kicad_placement.apply import read_moves, read_texts
 from kicad_placement.kicad_pcb import read_board
 from kicad_placement.mcp_server import server
 from boards import BY1515, BY1515_RULES
@@ -33,9 +33,9 @@ def test_tools():
         async with Client(server) as c:
             return (await c.list_tools()).tools
     tools = {t.name: t for t in anyio.run(f)}
-    assert set(tools) == {"measure", "orient", "place", "add_rules", "apply"}
+    assert set(tools) == {"measure", "orient", "place", "texts", "add_rules", "apply"}
     assert tools["apply"].annotations.destructive_hint is True        # the only one that touches anything: KiCad
-    assert all(tools[n].annotations.destructive_hint is False for n in ("measure", "orient", "place", "add_rules"))
+    assert all(tools[n].annotations.destructive_hint is False for n in ("measure", "orient", "place", "texts", "add_rules"))
     assert tools["apply"].input_schema["required"] == ["board", "proposal"]
     assert tools["apply"].input_schema["properties"]["keep_texts"]["default"] is False                  # F97
 
@@ -87,6 +87,20 @@ def test_add_the_rule_of_an_answer(tmp_path):
     assert res.is_error and "does not exist" in res.content[0].text and not (tmp_path / "typo.json").exists()
 
 
+@pytest.mark.skipif(not BY1515.exists(), reason="missing the BY1515 board")
+def test_texts_proposes_and_touches_nothing(tmp_path):
+    """F109: the references that are wrong on a board that is already placed."""
+    for ext in (".kicad_pcb", ".kicad_pro", ".kicad_dru"):
+        shutil.copy(BY1515.with_suffix(ext), tmp_path / f"b{ext}")
+    board = tmp_path / "b.kicad_pcb"
+    r = _data(_call(server, "texts", {"board": str(board)}))
+    assert [t.split()[0] for t in r["texts"]] == ["C16", "U5"] and r["texts_no_room"] == ["R15", "R16"]
+    assert Path(r["proposal"]) == tmp_path / "placement" / "b.texts.json"
+    proposal = json.loads(Path(r["proposal"]).read_text(encoding="utf-8"))
+    assert read_moves(proposal) == [] and [t.ref for t in read_texts(proposal)] == ["C16", "U5"]
+    assert board.read_bytes() == BY1515.read_bytes()
+
+
 def test_clear_errors(tmp_path):
     res = _call(server, "measure", {"board": str(tmp_path / "missing.kicad_pcb")})
     assert res.is_error and "does not exist" in res.content[0].text
@@ -104,4 +118,4 @@ def test_start_over_stdio():
     async def f():
         async with Client(params) as c:
             return [t.name for t in (await c.list_tools()).tools]
-    assert sorted(anyio.run(f)) == ["add_rules", "apply", "measure", "orient", "place"]
+    assert sorted(anyio.run(f)) == ["add_rules", "apply", "measure", "orient", "place", "texts"]

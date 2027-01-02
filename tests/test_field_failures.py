@@ -14,7 +14,7 @@ from shapely import union_all
 from shapely.geometry import LineString, Point, box
 
 from kicad_placement import actions
-from kicad_placement.apply import Move, apply, read_moves
+from kicad_placement.apply import Move, apply, read_moves, read_texts
 from kicad_placement.kicad_pcb import read_board
 from kicad_placement.model import Footprint, Pad, Board, Via
 from kicad_placement.questions import ask, line
@@ -125,6 +125,7 @@ def _kicad_that_applies(board: Board, moved: dict | None = None):
         fp = FootprintInstance()
         fp.reference_field.text.value = h.ref
         fp.position, fp.orientation = Vector2.from_xy(round(h.x * 1e6), round(h.y * 1e6)), Angle.from_degrees(h.angle)
+        fp.locked = h.locked
         for p in h.pads:
             pad = KiPad()
             pad.number, pad.position = p.number, Vector2.from_xy(round(p.x * 1e6), round(p.y * 1e6))
@@ -6364,3 +6365,158 @@ def test_f108_a_mask_drawn_with_a_line_of_no_width(tmp_path, shape, fill):
     b = _f108_read(tmp_path, _f108_drawing(shape, "F.Mask", 0, fill), pads=_F106_QFN)
     assert [x["ref"] for x in verify(b).no_pin1] == ["U1"]
     assert {g.geom_type for g in b.footprints[0].silk.openings["F"].geoms} == {"Polygon"}
+
+
+# ------------------------------------------------------------------ F109
+
+def _f109_board(**r1):
+    """The reference of R1 is on the pads of R2; that of R3, outside the board; that of R4, under U1, between its pads. The
+    one of R5 has nothing wrong. No courtyard is on another."""
+    u1 = replace(_f97_part("U1", 20, 20, text=None), pads=[_pad("1", 16, 20, "A"), _pad("2", 24, 20, "B")], courtyard=box(15, 17, 25, 23))
+    u1 = replace(u1, silk=replace(u1.silk, body=box(-4, -3, 4, 3), openings={"F": box(-4.5, -0.5, -3.5, 0.5).union(box(3.5, -0.5, 4.5, 0.5))}))
+    return _f97_board(_f97_part("R1", 10, 10, **r1), _f97_part("R2", 10, 8.4, text=None), _f97_part("R3", 20, 1.6, text=(0.0, -2.8)),
+                      _f97_part("R4", 20, 24, text=(0.0, -2.0)), u1, _f97_part("R5", 5, 20))
+
+
+def _f109_texts(monkeypatch, board):
+    """What `texts` says of a board that is in no file."""
+    monkeypatch.setattr(actions, "read_board", lambda path: board)
+    return actions.texts("f109.kicad_pcb")
+
+
+def test_f109_the_references_move_and_no_part_does(monkeypatch):
+    """On a board with its tracks, `measure` told these three and nothing moved them: `place` and `orient` only look at
+    what they have moved themselves."""
+    from kicad_placement.silk import clashes, outside, relocate, tidy
+    board = _f109_board()
+    found = tidy(board)
+    assert relocate(board, board).moved == () and (found.moved, found.no_room) == ((0, 2, 3), ())
+    assert clashes(found.board, bodies=True) == [] == outside(found.board)
+    for h, now in zip(board.footprints, found.board.footprints):
+        assert (h.x, h.y, h.angle, h.pads) == (now.x, now.y, now.angle, now.pads)
+        assert (h.silk == now.silk) is (h.ref not in ("R1", "R3", "R4"))
+    assert tidy(found.board).moved == ()                                     # and once there, they stay
+    res, after = _f109_texts(monkeypatch, board)
+    assert [(x["ref"], x["why"]) for x in res["texts"]] == [("R1", "covered by R2; over the pads of R2"), ("R3", "outside the board"),
+                                                            ("R4", "covered by U1")]
+    assert res["texts"][1]["from"] == [20.0, -1.2, 0.0]
+    for x in res["texts"]:
+        assert _f97_text(found.board, x["ref"]) == (x["x"], x["y"], x["angle"])
+    assert res["texts_no_room"] == [] and res["not_touched"] == {} and after.silk == after.silk_off == []
+    assert res["summary"] == {"silk_clashes": {"before": 1, "after": 0}, "silk_off_board": {"before": 1, "after": 0},
+                              "covered": {"before": 2, "after": 0}}
+
+
+def test_f109_that_of_a_locked_part_moves_and_a_locked_one_does_not(monkeypatch):
+    """To lock a part is not to lock its text: on a board with its tracks the connectors are usually locked."""
+    res, _ = _f109_texts(monkeypatch, _f109_board(locked=True))
+    assert [x["ref"] for x in res["texts"]] == ["R1", "R3", "R4"] and res["not_touched"] == {}
+    res, after = _f109_texts(monkeypatch, _f109_board(text_locked=True))
+    assert [x["ref"] for x in res["texts"]] == ["R3", "R4"] and res["not_touched"] == {"R1": "that text is locked"}
+    assert res["summary"]["silk_clashes"] == {"before": 1, "after": 1} and {c["ref"] for c in after.silk} == {"R1"}
+
+
+def test_f109_what_it_cannot_move_is_told(monkeypatch):
+    """Two parts called R1 (F107): `apply` could not tell one from the other. And the parts that are not placed yet (F32)
+    say nothing of the board."""
+    board = _f109_board()
+    twins = replace(board, footprints=[replace(h, ref="R1") if h.ref == "R5" else h for h in board.footprints])
+    res, _ = _f109_texts(monkeypatch, twins)
+    assert [x["ref"] for x in res["texts"]] == ["R3", "R4"] and res["not_touched"] == {"R1": "several parts share that reference"}
+    row = [_f97_part("C1", 40, 10), _f97_part("C2", 40, 8.4, text=None)]
+    res, _ = _f109_texts(monkeypatch, replace(board, footprints=board.footprints + row))
+    assert [x["ref"] for x in res["texts"]] == ["R1", "R3", "R4"] and set(res["not_touched"].values()) <= {"its part is outside the board"}
+
+
+@pytest.mark.parametrize("gap, clash", [(0.1, True), (0.2, False), (0.28, False)])
+def test_f109_the_clearance_between_two_references(gap, clash):
+    """Each was taken with all the clearance around, so two of them were asked for twice what KiCad's DRC asks: on two
+    private boards, 14 clashes that the DRC does not give."""
+    from kicad_placement.silk import outline
+    r1 = _f97_part("R1", 10, 10)
+    x0, _, x1, _ = outline(r1.silk.reference, r1).bounds
+    board = _f97_board(r1, _f97_part("R2", 14, 10, text=(x1 - x0 + gap - 4, -1.4)))
+    assert _f97_told(replace(board, silk_clearance=0.15)) == ({("R1", "R2", "text")} if clash else set())
+
+
+def test_f109_a_reference_does_not_go_on_one_that_stays():
+    """The only hole in the drawing of the board is next to R1, and the text of J100, which does not fit in it, is there. It
+    has no place, so R1 has none either: it was told as moved, and it was on the other one."""
+    from kicad_placement.silk import Silk, tidy
+    hole = box(8.7, 7.6, 11.3, 9.4)
+    wall = Silk(graphics={"F": box(1, 1, 29, 29).difference(hole)})
+    r1, j100 = _f97_part("R1", 10, 10, text=(0.0, 3.0)), _f97_part("J100", 10, 20, text=(0.0, -11.5))
+    alone = tidy(_f97_board(r1, silk=wall))
+    assert alone.moved == (0,) and hole.contains(Point(alone.board.footprints[0].silk.reference.on_board(r1)[:2]))
+    found = tidy(_f97_board(r1, j100, silk=wall))
+    assert (found.moved, found.no_room) == ((), (0, 1))
+
+
+def _f109_applied(monkeypatch, board, kboard, **options):
+    places = read_texts(_f109_texts(monkeypatch, board)[0])
+    return apply(board, [], kboard, texts=places, **options), places
+
+
+def test_f109_apply_moves_only_the_texts_in_one_commit(monkeypatch):
+    board = _f109_board(locked=True)
+    kboard = _kicad_that_applies(board)
+    rep, places = _f109_applied(monkeypatch, board, kboard)
+    assert rep.ok and rep.texts_moved == ["R1", "R3", "R4"] and rep.applied == rep.mismatched == rep.warnings == []
+    assert kboard.commits == ["silkscreen: 3 references"] == [rep.commit]
+    there = {f.reference_field.text.value: f for f in kboard.get_footprints()}
+    for h in board.footprints:
+        assert kboard.where(h.ref) == pytest.approx((h.x, h.y, h.angle)) and there[h.ref].locked is h.locked
+    for m in places:
+        t = there[m.ref].reference_field.text
+        assert (t.position.x / 1e6, t.position.y / 1e6, t.attributes.angle % 360) == pytest.approx((m.x, m.y, m.angle))
+    again, _ = _f109_applied(monkeypatch, board, kboard)                     # the file is still the old one: not saved
+    assert again.ok and again.unchanged == ["R1", "R3", "R4"] and again.texts_moved == [] and len(kboard.commits) == 1
+
+
+@pytest.mark.parametrize("hand, told", [("moved", "R5: its reference, in KiCad (5.000, 21.400) 0°, in the file (5.000, 18.600) 0°"),
+                                        ("hidden", "R5: its reference, not printed in KiCad, on the front in the file")])
+def test_f109_apply_wants_the_other_texts_where_they_were(monkeypatch, hand, told):
+    """The places were looked for among the texts of the file: with others in KiCad, they may no longer be free."""
+    from kipy.geometry import Vector2
+    board = _f109_board()
+    kboard = _kicad_that_applies(board)
+    r5 = next(f for f in kboard.get_footprints() if f.reference_field.text.value == "R5")
+    if hand == "moved":
+        r5.reference_field.text.position = Vector2.from_xy(5_000_000, 21_400_000)
+    else:
+        r5.reference_field.visible = False
+    kboard.update_items([r5])
+    rep, _ = _f109_applied(monkeypatch, board, kboard)
+    assert rep.refused == ["mismatched"] and rep.mismatched == [told] and not kboard.commits
+    rep, _ = _f109_applied(monkeypatch, board, kboard, force_mismatched=True)
+    assert rep.ok and rep.texts_moved == ["R1", "R3", "R4"] and len(kboard.commits) == 1
+
+
+def test_f109_apply_leaves_what_has_changed_in_kicad(monkeypatch):
+    """R1 has been moved by hand since the file was saved, R3 has its text hidden now, and that of R4 is locked: none goes
+    where it was going, even if the board is accepted as it is."""
+    board = _f109_board()
+    kboard = _kicad_that_applies(board, {"R1": (5, 10, 0)})
+    fps = {f.reference_field.text.value: f for f in kboard.get_footprints()}
+    fps["R3"].reference_field.visible, fps["R4"].reference_field.text.locked = False, True
+    kboard.update_items([fps["R3"], fps["R4"]])
+    rep, _ = _f109_applied(monkeypatch, board, kboard, force_mismatched=True)
+    assert rep.texts_moved == [] and rep.locked_refs == ["R4"] and not kboard.commits and not rep.commit
+    assert [w.split(":")[0] for w in rep.warnings] == ["R1", "R3"] and all("its reference is not touched" in w for w in rep.warnings)
+
+
+def test_f109_a_proposal_of_texts_without_its_texts(tmp_path):
+    f = tmp_path / "t.json"
+    f.write_text('{"texts": [{"ref": "R1", "x": 1, "y": 2, "angle": 0}]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="only moves reference texts"):
+        actions.apply("f109.kicad_pcb", f, keep_texts=True)
+
+
+@missing_by
+def test_f109_a_public_board():
+    """BY1515 as its designer left it: two of its references clash and another two are under a part with no room around."""
+    from kicad_placement.silk import clashes
+    res, after = actions.texts(BY)
+    assert [x["ref"] for x in res["texts"]] == ["C16", "U5"] and res["texts_no_room"] == ["R15", "R16"]
+    assert len(clashes(read_board(BY))) == res["summary"]["silk_clashes"]["before"] == 2 and res["summary"]["silk_clashes"]["after"] == 0
+    assert [(c["ref"], c["what"]) for c in after.silk] == [("R15", "body"), ("R16", "body")]

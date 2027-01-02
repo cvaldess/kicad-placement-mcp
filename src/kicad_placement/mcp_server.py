@@ -1,7 +1,7 @@
-"""MCP server (stdio) of the placement tool: measure, orient, place, add_rules and apply.
+"""MCP server (stdio) of the placement tool: measure, orient, place, texts, add_rules and apply.
 
 It wraps `actions` (the same as the CLI). The proposals are saved next to the board, in `placement/`:
-`<board>.measure.json/.png`, `<board>.orient.json/.png`, `<board>.place.json/.png` (each call overwrites the last one).
+`<board>.measure.json/.png`, `<board>.orient.json/.png`, `<board>.place.json/.png`, `<board>.texts.json` (each call overwrites the last one).
 The rules, if not given, are looked for in `placement/<board>.rules.json`.
 The tools return a summary and the paths; the image does not go in the answer (the PNG is read when asked for).
 `add_rules` adds to the rules file. Only `apply` touches the board: the one open in KiCad, in one commit and without
@@ -26,6 +26,7 @@ Component placement tool for KiCad boards (.kicad_pcb). Workflow:
 1. `measure`: metrics and problems of the current placement, and `questions`: what the board does not tell.
 2. `place` (places the 2-pad passives around the anchors) or `orient` (only rotates): they propose, they touch nothing.
    Compare the before/after summary and explain to the user what changes and what is still wrong.
+   `texts` proposes another place for the reference texts that are wrong on the silkscreen, and no part moves.
 3. `apply`: takes the proposal to the board open in KiCad (one commit = one Ctrl+Z; it does not save). Only when the
    user asks for it; KiCad has to be open with the IPC API server enabled and the PCB editor open.
 Proposals and views are written to the placement/ folder next to the board. Do not look at the image (PNG) unless the
@@ -179,6 +180,28 @@ def place(board: str, rules: str | None = None, movable: str | None = None, cons
                 "proposal": str(j), "png": str(png)}
 
 
+@server.tool(annotations=_PROPOSES)
+def texts(board: str) -> dict:
+    """Finds another place, next to their part, for the reference texts that clash on the silkscreen, are outside the board or
+    are covered by another part. No part moves, and the texts with nothing wrong stay. Does not touch the board.
+
+    board: path of the .kicad_pcb. For a board that is already placed: `place` and `orient` look after the texts that clash
+    because of what they move. The reference of a locked part moves too, unless the text itself is locked.
+    Returns the texts to move and what was wrong with each, those with no place next to their part (texts_no_room: the user
+    decides whether to make them smaller or hide them), those that are wrong and not touched, and why (not_touched), the
+    before/after summary ("covered" is not in the DRC, nor in `measure`), the problems left and the path of the JSON: the
+    proposal that `apply` reads.
+    """
+    with _clear_errors():
+        p = _board(board)
+        j, _ = _outputs(p, "texts")
+        res, after = actions.texts(p, j)
+        moved = [f"{t['ref']} ({t['x']:.3f}, {t['y']:.3f}) {t['angle']:g}° ← ({t['from'][0]:.3f}, {t['from'][1]:.3f}) "
+                 f"{t['from'][2]:g}°: {t['why']}" for t in res["texts"]]
+        return {"board": str(p), **res, "texts": moved, "problems": actions.problems(after), "warnings": after.warnings,
+                "proposal": str(j)}
+
+
 @server.tool(annotations=_PROPOSES)      # (it only adds, and twice is the same as once)
 def add_rules(board: str, new: list[dict], rules: str | None = None) -> dict:
     """Adds rules to the rules file of the board, such as those in the answers of `questions`. Does not touch the board.
@@ -203,19 +226,20 @@ def add_rules(board: str, new: list[dict], rules: str | None = None) -> dict:
                                          open_world_hint=False))
 def apply(board: str, proposal: str, force_routed: bool = False, force_mismatched: bool = False,
           keep_texts: bool = False) -> dict:
-    """Takes a proposal from `place` or `orient` to the board open in KiCad, in one commit (one Ctrl+Z undoes it).
+    """Takes a proposal from `place`, `orient` or `texts` to the board open in KiCad, in one commit (one Ctrl+Z undoes it).
 
     It does not save: saving is the user's decision. Only when the user asks for it. Needs KiCad open with the IPC API
     server enabled and the PCB editor open with that board. It refuses if the open board does not match the file
     (`mismatched`) or if a part that changes has tracks connected (`routed`: they would be left unconnected).
-    board: the .kicad_pcb that was measured (the same one KiCad has open). proposal: the JSON returned by `place` or
-    `orient`. force_routed: apply even if parts leave their tracks behind. force_mismatched: apply even if the open
+    board: the .kicad_pcb that was measured (the same one KiCad has open). proposal: the JSON returned by `place`,
+    `orient` or `texts`. force_routed: apply even if parts leave their tracks behind. force_mismatched: apply even if the open
     board is not as the file says; parts moved by hand that the proposal leaves or only rotates go back to where the
     file has them. Each one only if the user accepts that very thing, after seeing the list: accepting the tracks does
     not accept the mismatch. keep_texts: leave every reference text as it is from its part, for a user who places them by
     hand; by default those that clash because of what has moved get another place next to their part.
     Returns the report: applied, refused (which of the two stopped it, if any), locked_refs, read-back check pad by pad.
-    texts_moved, texts_no_room: the references with another place, and those left clashing because there is none.
+    texts_moved, texts_no_room: the references with another place, and those left clashing because there is none. With a
+    proposal of `texts` no part moves: `applied` is empty, and the open board has to match the file in the texts too.
     moved_back: parts of `applied` that had been moved by hand and are back where the file has them; tell the user.
     Parts turned 45° (next to an IC turned 45°) are applied too; their courtyard and Fab rectangles become polygons of
     the same shape.

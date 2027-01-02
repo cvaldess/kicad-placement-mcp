@@ -11,6 +11,11 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ### Added
 
+- **`texts`, a new action that tidies up the reference texts of a board already placed.** It finds another place, next to
+  their part, for those that clash on the silkscreen, are outside the board or are covered by another part. No part moves.
+  Like `place`, it only proposes, and `apply` moves the texts on the board open in KiCad, as one change you can undo. The
+  reference of a part locked in KiCad moves too, unless the text itself is locked. On a private board, moving six texts
+  mends five clashes, three references outside the board and three that were covered (F109).
 - **`measure` tells which references are outside the board**, where nobody prints them (`silk_off_board` in the summary).
   Before, it told only those cut by its edge. On a private board, three were outside (F106).
 - **`measure` tells which parts have no mark of pin 1**, or one too small to be seen (`no_pin1_mark`). It is easy to
@@ -53,6 +58,13 @@ All versions so far are alphas. The same board may be placed differently by a ne
   0.1.0a31 ended in an error with any of them, as it did with a drawing on the silkscreen or the solder mask that
   crosses itself and is not filled. A courtyard that encloses nothing now counts as not drawn, instead of ending in an
   error too (F108).
+
+- **Two reference texts that keep the silkscreen clearance of the board are no longer told as a clash.** `measure` asked for
+  twice that clearance between them, and `apply` moved texts that were fine. Boards with a clearance of 0, as KiCad sets
+  it, were not affected (F109).
+- **`apply` no longer leaves a reference over another one that could not move.** It gave it the place of a text that was to
+  leave and then found nowhere to go. Now it looks for another place, and if there is none the text is listed in
+  `texts_no_room` (F109).
 
 ## [0.1.0a31] - 2026-12-28
 

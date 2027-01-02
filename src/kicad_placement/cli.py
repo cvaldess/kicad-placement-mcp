@@ -37,14 +37,18 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--force", action="store_true", help="place even if a barrier from the .kicad_dru is missing")
     r.add_argument("--json", help="proposed positions as JSON")
     r.add_argument("--png", help="view with the proposed placement")
+    t = sub.add_parser("texts", help="finds another place for the reference texts that clash, are outside the board or are "
+                                     "covered by another part (no part moves; does not touch the board)")
+    t.add_argument("board")
+    t.add_argument("--json", help="the places as JSON")
     n = sub.add_parser("add-rules", help="adds rules to the rules file, such as those in the answers to the questions")
     n.add_argument("board")
     n.add_argument("new", help='JSON with a list of rules, each with its reason: [{"rule": {"decoupling": {"C8": "U3:16"}}, '
                                '"why": "U3 datasheet"}]')
     n.add_argument("--rules", help="rules JSON (default: placement/<board>.rules.json, made if there is none)")
-    p = sub.add_parser("apply", help="takes what place or orient propose to KiCad (IPC API), in one commit")
+    p = sub.add_parser("apply", help="takes what place, orient or texts propose to KiCad (IPC API), in one commit")
     p.add_argument("board", help="the .kicad_pcb that was measured: the same one KiCad has open")
-    p.add_argument("proposal", help="JSON from `place --json` or `orient --json`")
+    p.add_argument("proposal", help="JSON from `place --json`, `orient --json` or `texts --json`")
     p.add_argument("--socket", help="IPC socket (default: KiCad's: KICAD_API_SOCKET or the platform's)")
     p.add_argument("--force-routed", action="store_true",
                    help="apply even if parts that change have tracks connected: they are left behind")
@@ -82,6 +86,18 @@ def _run(a) -> int:
             for x in res[key]:
                 print(f"{label}: {x}")
         print(res["rules"])
+        return 0
+    if a.command == "texts":
+        res, after = actions.texts(a.board, a.json)
+        for t in res["texts"]:
+            print(f"{t['ref']:8s} ({t['x']:8.3f}, {t['y']:8.3f}) {t['angle']:5.0f}°   {t['why']}")
+        print(f"reference texts to move: {len(res['texts'])}")
+        _texts(res)
+        for ref, why in res["not_touched"].items():
+            print(f"not touched: {ref}: {why}")
+        for x in actions.problems(after):
+            print(f"left: {x}")
+        _warnings(after)
         return 0
     rules = actions.read_rules(a.rules)
     if a.command == "place":
@@ -130,23 +146,27 @@ def _texts(res: dict) -> None:
     """F97: the reference texts that `apply` moves, or will move, and those it cannot."""
     for key, label in (("texts_moved", "reference texts moved, so as not to clash"),
                        ("texts_no_room", "no place for their reference text next to them, left clashing")):
-        if res[key]:
+        if res.get(key):
             print(f"{label}: {', '.join(res[key])}")
 
 
 def _applied(rep, proposal) -> None:
     """What `apply` did, one line per part applied or left out, and the outcome (the whole report: --json)."""
-    from .apply import read_moves
-    moves = {m.ref: m for m in read_moves(json.loads(Path(proposal).read_text(encoding="utf-8")))}
-    for ref in rep.applied:
+    from .apply import read_moves, read_texts
+    data = json.loads(Path(proposal).read_text(encoding="utf-8"))
+    texts = read_texts(data)
+    moves = {m.ref: m for m in (read_moves(data) if texts is None else texts)}
+    done = rep.applied if texts is None else rep.texts_moved
+    for ref in done:
         m = moves[ref]
         where = "" if m.x is None else f"({m.x:8.3f}, {m.y:8.3f}) "
         print(f"{ref:8s} {where}{m.angle:5.0f}°")
     for key, label in APPLY_LISTS.items():
         for x in getattr(rep, key):
             print(f"{label}: {x}")
-    _texts(rep.to_dict())
-    end = f"applied {len(rep.applied)}, unchanged {len(rep.unchanged)}"
+    if texts is None:
+        _texts(rep.to_dict())
+    end = f"{'applied' if texts is None else 'reference texts moved'} {len(done)}, unchanged {len(rep.unchanged)}"
     if rep.commit:
         end += f"; commit \"{rep.commit}\", not saved; max deviation {rep.max_deviation_um:g} µm"
     elif rep.refused:

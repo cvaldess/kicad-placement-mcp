@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from kicad_placement.apply import read_moves
+from kicad_placement.apply import read_moves, read_texts
 from kicad_placement.kicad_pcb import read_board
 from kicad_placement.silk import relocate
 from boards import BY1515
@@ -29,6 +29,11 @@ def test_read_moves():
         read_moves({"placed": [{"ref": "C1", "x": 1, "y": 2, "angle": 0}], "rotations": [{"ref": "C1", "angle_after": 0}]})
     with pytest.raises(ValueError):
         read_moves({"summary": {}})
+    assert read_texts({"placed": []}) is None
+    texts = {"texts": [{"ref": "C1", "x": 1, "y": 2, "angle": 90, "why": "x"}]}                                         # F109
+    assert read_moves(texts) == [] and [(x.ref, x.x, x.y, x.angle) for x in read_texts(texts)] == [("C1", 1, 2, 90)]
+    with pytest.raises(ValueError, match="repeated"):
+        read_texts({"texts": texts["texts"] * 2})
 
 
 def test_cli_says_what_it_applied(tmp_path, capsys):
@@ -59,6 +64,11 @@ def test_cli_says_what_it_applied(tmp_path, capsys):
     assert capsys.readouterr().out.splitlines()[1:3] == [
         "reference texts moved, so as not to clash: C8, R2",
         "no place for their reference text next to them, left clashing: R7"]
+    proposal.write_text(json.dumps({"texts": [{"ref": "R2", "x": 1, "y": 2.5, "angle": 90}]}), encoding="utf-8")        # F109
+    _applied(Report(texts_moved=["R2"], unchanged=["C8"], commit="silkscreen: 1 reference"), proposal)
+    assert capsys.readouterr().out.splitlines() == [
+        "R2       (   1.000,    2.500)    90°",
+        "reference texts moved 1, unchanged 1; commit \"silkscreen: 1 reference\", not saved; max deviation 0 µm; ok"]
 
 
 def test_f17_rotating_keeps_the_3d_models(monkeypatch):

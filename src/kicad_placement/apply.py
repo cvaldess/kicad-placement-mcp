@@ -67,6 +67,9 @@ Everything goes in one commit (= one Ctrl+Z in KiCad) and nothing is saved: savi
    a text moved, hidden or locked by hand since the file was saved counts as it is now. Not touched: the hidden and the
    locked ones, and those of a locked or repeated part. Left where they were, and listed (`texts_no_room`), those with no
    place: they are neither hidden nor made smaller. `keep_texts` moves none.
+   A proposal of `texts` (F109) moves no part: each reference goes to the place it gives, also that of a locked part (KiCad
+   takes it, and the part stays as it was). The places were looked for on the file, so the parts and the texts that stay have
+   to be where the file has them (`mismatched`). Even if that is accepted, a part moved since then keeps its text.
    KiCad 11.0.0-rc1 (and 10.99 before 15-12-2026) saves every text of a footprint that comes through the API at the angle
    of its part, whatever it is sent and whatever it answers when asked: `PCB_TEXT::Deserialize` leaves the angle that is
    saved, relative to the part, at 0. It happens to a part sent as it was, too. KiCad 10 does not have that angle, and
@@ -133,11 +136,22 @@ class Report:
 
 
 def read_moves(data: dict) -> list[Move]:
-    """Moves from the JSON of `place --json` ("placed") or of `orient --json` ("rotations")."""
-    if "placed" not in data and "rotations" not in data:
-        raise ValueError("the JSON has neither \"placed\" (place) nor \"rotations\" (orient)")
+    """Moves from the JSON of `place --json` ("placed") or of `orient --json` ("rotations"); none in that of `texts`."""
+    if not {"placed", "rotations", "texts"} & set(data):
+        raise ValueError("the JSON has none of \"placed\" (place), \"rotations\" (orient) and \"texts\" (texts)")
     moves = [Move(c["ref"], float(c["angle"]), float(c["x"]), float(c["y"])) for c in data.get("placed", [])]
     moves += [Move(g["ref"], float(g["angle_after"])) for g in data.get("rotations", [])]
+    return _once(moves)
+
+
+def read_texts(data: dict) -> list[Move] | None:
+    """Where the references go, from the JSON of `texts --json`; None if it is a proposal of moves."""
+    if "texts" not in data:
+        return None
+    return _once([Move(t["ref"], float(t["angle"]), float(t["x"]), float(t["y"])) for t in data["texts"]])
+
+
+def _once(moves: list[Move]) -> list[Move]:
     rep = [r for r, n in Counter(m.ref for m in moves).items() if n > 1]
     if rep:
         raise ValueError(f"repeated references in the JSON: {', '.join(sorted(rep))}")
@@ -312,6 +326,20 @@ def _mismatch(fp, h: Footprint) -> str | None:
     return f"{h.ref}: in KiCad ({x:.3f}, {y:.3f}) {ang:g}°, in the file ({h.x:.3f}, {h.y:.3f}) {h.angle:g}°"
 
 
+def _text_mismatch(f, h: Footprint) -> str | None:
+    """F109: the reference of a part is not where the file has it, or is not printed on the same side."""
+    was = h.silk.reference if h.silk else None
+    sides = [{"F": "on the front", "B": "on the back", None: "not printed"}[s] for s in (_printed(f), was and was.side)]
+    if sides[0] != sides[1]:
+        return f"{h.ref}: its reference, {sides[0]} in KiCad, {sides[1]} in the file"
+    if was is None:
+        return None
+    (x0, y0, a0), (x, y, a) = was.on_board(h), _reference(f, h).on_board(h)
+    if math.dist((x, y), (x0, y0)) <= TOL_MM and _angle_diff(a, a0) <= TOL_DEG:
+        return None
+    return f"{h.ref}: its reference, in KiCad ({x:.3f}, {y:.3f}) {a:g}°, in the file ({x0:.3f}, {y0:.3f}) {a0:g}°"
+
+
 def _stays(m: Move, h: Footprint | None) -> bool:
     """The move leaves the part as the file has it: same position (or only rotated) and same rotation."""
     if h is None:
@@ -335,12 +363,17 @@ def connected_tracks(board: Board, h: Footprint) -> int:
     return n
 
 
+def _printed(f) -> str | None:
+    """The side on which KiCad prints the reference of a part, if it does."""
+    from kipy.board_types import BoardLayer
+    t = f.reference_field
+    return {BoardLayer.BL_F_SilkS: "F", BoardLayer.BL_B_SilkS: "B"}.get(t.layer) if t.visible and t.text.value.strip() else None
+
+
 def _reference(f, h: Footprint) -> Text | None:
     """The reference text of `h` as KiCad has it: it may have been moved or hidden by hand since the file was saved."""
-    from kipy.board_types import BoardLayer
-    t, was = f.reference_field, h.silk.reference if h.silk else None
-    side = {BoardLayer.BL_F_SilkS: "F", BoardLayer.BL_B_SilkS: "B"}.get(t.layer)
-    if was is None or side is None or not t.visible:
+    t, was, side = f.reference_field, h.silk.reference if h.silk else None, _printed(f)
+    if was is None or side is None:
         return None
     return replace(was.moved_to(h, *_mm(t.text.position), t.text.attributes.angle), side=side, locked=t.text.locked)
 
@@ -361,11 +394,11 @@ def _live(board: Board, kicad: dict, duplicated: list[str]) -> Board:
 
 
 def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, force_mismatched: bool = False,
-          message: str | None = None, keep_texts: bool = False, version: str = "") -> Report:
+          message: str | None = None, keep_texts: bool = False, version: str = "", texts: list[Move] | None = None) -> Report:
     """Applies `moves` to the board open in KiCad (`kboard`, from kipy) in one commit. `board`: the model of the file.
     `force_routed`: accept that parts leave their tracks behind. `force_mismatched`: accept that the open board is not
     the one in the file. `keep_texts`: the reference texts stay where they are from their part, even if they clash.
-    `version`: KiCad's, in full."""
+    `version`: KiCad's, in full. `texts`: where each reference goes, with `moves` empty: no part moves (F109)."""
     from kipy.geometry import Vector2
 
     rep = Report()
@@ -379,11 +412,14 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
 
     # 1) the open board has to be the one in the file (except those that get a new position; F31: not the ones that stay)
     replaced = {m.ref for m in moves if m.x is not None and not _stays(m, model.get(m.ref))}
+    going = {t.ref for t in texts or ()}
     for ref in sorted((set(kicad) | set(model)) - replaced):
         f, h = kicad.get(ref), model.get(ref)
         if f is None or h is None:
             rep.mismatched.append(f"{ref}: only in {'the file' if f is None else 'KiCad'}")
         elif (d := _mismatch(f, h)) is not None:
+            rep.mismatched.append(d)
+        elif texts is not None and ref not in going and (d := _text_mismatch(f, h)) is not None:
             rep.mismatched.append(d)
     # 1b) routed board: whatever changes position or rotation leaves its tracks unconnected
     for m in moves:
@@ -399,11 +435,24 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
 
     # 2) move and rotate, in one commit
     changed, expected, graphics, models, shapes, twice = [], {}, {}, {}, {}, {}
-    lost, live = set(), None if keep_texts else _live(board, kicad, rep.duplicated)
+    lost, live = set(), None if keep_texts or texts is not None else _live(board, kicad, rep.duplicated)
+    placed = {}                                              # where each reference that moves goes
 
     def note(ref: str, f) -> None:
         """What the read-back check compares it with."""
         graphics[ref], models[ref], shapes[ref], twice[ref] = _graphics(f), len(f.definition.models), _shape(f), _closed_twice(f)
+
+    def put(h: Footprint) -> None:
+        """Takes the reference of `h` to where the model has it. If its part stays, only the text moves."""
+        f = kicad[h.ref]
+        if h.ref not in expected:
+            note(h.ref, f)
+            changed.append(f)
+            expected[h.ref] = h
+        x, y, angle = placed[h.ref] = h.silk.reference.on_board(h)
+        t = f.reference_field.text
+        t.position = Vector2.from_xy(round(x * 1e6), round(y * 1e6))
+        t.attributes.angle = angle
 
     for m in moves:
         f, h = kicad.get(m.ref), model.get(m.ref)
@@ -437,35 +486,48 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
                                   f"to ({x:.3f}, {y:.3f}) {m.angle:g}°")
         if turned and _off_90(before, m.angle):
             rep.library_mismatch_risk.append(f"{m.ref}: {before % 360:g}° → {m.angle % 360:g}°")
+    rep.applied = sorted(expected)
+    for t in texts or ():                                    # F109: only the references
+        f, h = kicad.get(t.ref), model.get(t.ref)
+        if t.ref in rep.duplicated:
+            continue
+        if f is None or h is None or not (h.silk and h.silk.reference):
+            rep.not_found.append(t.ref)
+            continue
+        was = h.silk.reference
+        new = replace(h, silk=replace(h.silk, reference=was.moved_to(h, t.x, t.y, t.angle)))
+        if _mismatch(f, h) is not None:
+            rep.warnings.append(f"{t.ref}: its reference is not touched, as the part is not where the file has it")
+        elif _printed(f) != was.side:
+            rep.warnings.append(f"{t.ref}: its reference is not touched, as it is hidden in KiCad or on another layer")
+        elif f.reference_field.text.locked:
+            rep.locked_refs.append(t.ref)
+        elif _text_mismatch(f, new) is None:
+            rep.unchanged.append(t.ref)
+        else:
+            put(new)
     if not changed:
         return rep
-    rep.applied = sorted(expected)
 
     # 2b) the references that clash where their parts are now, in the same commit
-    texts = {}
     if live is not None:
         there = [replace(expected[h.ref], silk=h.silk) if h.ref in expected else
                  replace(h, locked=True) if h.ref in lost else h for h in live.footprints]
         found = relocate(replace(live, footprints=there), live)
         rep.texts_moved, rep.texts_no_room = (sorted(found.board.footprints[i].ref for i in of)
                                               for of in (found.moved, found.no_room))
-        for h in (found.board.footprints[i] for i in found.moved):
-            f = kicad[h.ref]
-            if h.ref not in expected:                        # its part stays: only the text moves
-                note(h.ref, f)
-                changed.append(f)
-                expected[h.ref] = h
-            x, y, angle = texts[h.ref] = h.silk.reference.on_board(h)
-            t = f.reference_field.text
-            t.position = Vector2.from_xy(round(x * 1e6), round(y * 1e6))
-            t.attributes.angle = angle
+        for i in found.moved:
+            put(found.board.footprints[i])
+    else:
+        rep.texts_moved = sorted(placed)
     c = kboard.begin_commit()
     try:
         kboard.update_items(changed)
     except Exception:
         kboard.drop_commit(c)
         raise
-    rep.commit = message or f"placement: {len(rep.applied)} parts"
+    rep.commit = message or (f"placement: {len(rep.applied)} parts" if texts is None else
+                             f"silkscreen: {len(placed)} reference{'s' if len(placed) > 1 else ''}")
     kboard.push_commit(c, rep.commit)
     if version == TURNS_TEXTS:
         quarter = [ref for ref in sorted(expected) if (t := kicad[ref].reference_field).visible
@@ -483,11 +545,11 @@ def apply(board: Board, moves: list[Move], kboard, force_routed: bool = False, f
             continue
         if (d := _mismatch(f, h)) is not None:
             rep.failures.append(d)
-        if ref in texts:
+        if ref in placed:
             (x, y), angle = _mm(f.reference_field.text.position), f.reference_field.text.attributes.angle
-            if math.dist((x, y), texts[ref][:2]) > TOL_MM or _angle_diff(angle, texts[ref][2]) > TOL_DEG:
+            if math.dist((x, y), placed[ref][:2]) > TOL_MM or _angle_diff(angle, placed[ref][2]) > TOL_DEG:
                 rep.failures.append(f"{ref}: its reference, in ({x:.3f}, {y:.3f}) {angle:g}°, not in "
-                                    f"({texts[ref][0]:.3f}, {texts[ref][1]:.3f}) {texts[ref][2]:g}°")
+                                    f"({placed[ref][0]:.3f}, {placed[ref][1]:.3f}) {placed[ref][2]:g}°")
         if (g := _graphics(f)) != graphics[ref]:
             rep.failures.append(f"{ref}: graphics per layer {dict(graphics[ref])} → {dict(g)}")
         if (n := len(f.definition.models)) < models[ref]:

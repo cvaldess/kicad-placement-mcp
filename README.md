@@ -11,7 +11,7 @@ changes on your board until you say so. Then the parts move on the board open in
 You decide where the important parts go: connectors, ICs and anything else you place by hand. The tool calls them
 *anchors* and never moves them. You can also write down what the schematic does not say, such as which capacitor
 decouples which pin, or which parts must stay together or apart. These are the *rules* of the board. The tool does
-the tedious, error-prone part, and gives the same result every time for the same board. It has five actions:
+the tedious, error-prone part, and gives the same result every time for the same board. It has six actions:
 
 - `measure` checks a placement. For example: overlapping parts, copper too close to the board edge, a decoupling
   capacitor whose own pad blocks the route to its pin, an IC power pin with no capacitor next to it, a pin left
@@ -20,8 +20,10 @@ the tedious, error-prone part, and gives the same result every time for the same
   anchors. In *conservative* mode it keeps a placement done by hand and fixes only what is wrong.
 - `orient` only rotates them, in 90° steps, so that their pads face the nets they connect to and do not block routes.
   Next to an IC turned 45°, the steps start at 45°, so that the parts line up with its sides.
+- `texts` finds another place for the reference texts (*C8*, *R12*) that cannot be read on a board already placed: over
+  a pad, over another text, outside the board or under another part. No part moves.
 - `add_rules` writes new rules in the file where the board keeps them. It never changes or removes the ones you have.
-- `apply` moves the parts on the board open in KiCad, as one change you can undo.
+- `apply` takes a proposal to the board open in KiCad, as one change you can undo.
 
 The assistant uses these actions through MCP (Model Context Protocol), the standard way to give an AI assistant
 tools. Claude Code, Claude Desktop and other assistants support it. The same actions also work without an assistant,
@@ -181,13 +183,15 @@ what is wrong in my placement without moving the rest"* (conservative mode), *"a
 | `measure` | metrics and problems of the current placement, and questions about what the board does not tell | no |
 | `place` | proposes positions for the two-pad parts that are not anchors, or only for those you list (`movable`). `conservative` keeps the ones that already comply (one may move up to 0.3 mm if a pad next to it cannot be routed) | no |
 | `orient` | proposes rotations only | no |
+| `texts` | proposes another place for the reference texts that clash, are outside the board or are covered by another part. No part moves | no |
 | `add_rules` | adds rules to the board's [rules file](#rules), each with its reason | no |
 | `apply` | takes the last proposal to the board open in KiCad, as one change (one Ctrl+Z), and moves the reference texts that would clash. It does not save | yes |
 
 `measure`, `place` and `orient` write their result next to the board, in a `placement/` folder: `<board>.measure.json`,
-`<board>.place.json`, `<board>.orient.json` and a `.png` picture of each, overwritten each time. The JSON of `place`
-says, for each part, where it was, where it goes, how far it moves and why (*"decoupling of U3:16"*, *"next to the
-control pin Q2:1"*, *"stays: already complies where it is"*…), plus a before/after summary.
+`<board>.place.json`, `<board>.orient.json` and a `.png` picture of each, overwritten each time. `texts` writes only
+`<board>.texts.json`. The JSON of `place` says, for each part, where it was, where it goes, how far it moves and
+why (*"decoupling of U3:16"*, *"next to the control pin Q2:1"*, *"stays: already complies where it is"*…), plus a
+before/after summary.
 
 Some things cannot be read from the board, such as which of two ICs a capacitor belongs to when it is drawn as near one
 as the other, or by which of two connectors a surge comes in. `measure`, `place` and `orient` ask them as `questions`.
@@ -223,10 +227,17 @@ the locked ones, and the clashes there were between parts that have not moved. `
 decide. `--keep-texts` moves none. `measure` counts the clashes (`silk_clashes`), and `place` says how many `apply` will
 leave.
 
+For a board that is already placed there is `texts` (*"tidy up the reference texts of my board"*). It looks at all of
+them, also at those outside the board and those that another part covers once it is soldered, which the DRC does not tell.
+It says what is wrong with each one and where it would go, always next to its part, and the ones with nothing wrong stay.
+Then `apply` moves them if you ask for it. The reference of a part locked in KiCad moves too, unless the text itself is
+locked: locking a part does not lock its text. Here the texts of the open board have to match the file too, so save the
+board before `texts`.
+
 `measure` also tells two things of the silkscreen that are easy to miss on the screen. `silk_off_board` counts the
 references that are outside the board, where nobody prints them. `no_pin1_mark` counts the parts that could be soldered
-the wrong way round, as nothing printed tells where pin 1 is, or its mark is too small to be seen. Nothing mends them
-for you: move the reference, or draw the mark in the footprint.
+the wrong way round, as nothing printed tells where pin 1 is, or its mark is too small to be seen. `texts` brings the
+references back next to their part. The mark you have to draw yourself, in the footprint.
 
 ### Command line
 
@@ -236,6 +247,7 @@ The same actions without an assistant, in a terminal:
 kicad-placement measure board.kicad_pcb --png view.png --json measure.json [--rules rules.json]
 kicad-placement place   board.kicad_pcb --json place.json [--movable C1,C2,R5] [--conservative] [--rules rules.json]
 kicad-placement orient  board.kicad_pcb --json orient.json [--only C8,C10]
+kicad-placement texts   board.kicad_pcb --json texts.json
 kicad-placement add-rules board.kicad_pcb new.json [--rules rules.json]   # to placement/board.rules.json by default
 kicad-placement apply   board.kicad_pcb place.json [--json apply.json] [--keep-texts]   # to the board open in KiCad
 ```

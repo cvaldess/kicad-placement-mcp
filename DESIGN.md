@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F108 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F109 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
@@ -173,7 +173,8 @@ usually goes wrong: the orientation of the passives and the decoupling.
   more that miss the text by less than 0.12 mm. A text is measured by the ink of its characters, as a box. The box KiCad
   gives leaves 0.3 mm above and below that are not there, and with it two chips 0.8 mm apart have no room for a text that
   fits. The parts not placed yet (F32) do not count. In `place` and `orient`, the summary gives them as `apply` will leave
-  them.
+  them. Between two of these texts the gap has to be the silkscreen clearance of the board, as with the rest; until F109
+  each of the two asked for it, and together they asked for twice as much.
 - References outside the board, or in a hole of it (F106, `silk.outside`, `silk_off_board`; not in the score): the whole
   box of the text is off it, and the part is not. They are not printed, and KiCad's DRC tells only those near the edge.
 - Parts with no mark of pin 1 (F106, `pin1.unmarked`, `no_pin1_mark`; not in the score). Only those that also fit on
@@ -1260,7 +1261,8 @@ goes on refusing.
 
 ## Apply
 
-`apply` takes the JSON of `place` (`placed`) or `orient` (`rotations`) to the open board, in one commit, without saving:
+`apply` takes the JSON of `place` (`placed`), `orient` (`rotations`) or `texts` (`texts`, see below) to the open board, in
+one commit, without saving:
 
 1. **Before**: the open board must match the measured file footprint by footprint (1 µm, 0.01°); otherwise nothing is
    applied. Parts that get a new position do not count (a proposal can be applied on top of another); parts only
@@ -1279,6 +1281,8 @@ goes on refusing.
    - The place is up to 2 mm from the part, level or upright: the nearest one, and not nearer to another part than to its
      own if it can be helped. The texts with fewest places choose first, and one left without any may move one or two
      others aside.
+   - A text may take the place of another that is to leave. If that one then has to stay, the first looks again, and with no
+     other place it stays too (F109: it was left over the other, and nobody said so).
    - The texts are taken as KiCad has them now, not as in the file. The hidden, the locked and those of locked parts are
      not touched, nor are the clashes there were between parts that stay.
    - With no place, it stays where it goes with its part and is listed (`texts_no_room`). Hiding it or making it smaller is
@@ -1293,11 +1297,37 @@ matches pad by pad; applying an `orient` proposal twice is refused, because the 
 a `place` proposal applied twice changes nothing the second time; every reference text is saved where it was sent) and in
 the KiCad 10 GUI (the 47-part placement of BY1515 in one commit, undone by one Ctrl+Z).
 
+### The reference texts on their own (`texts`, F109)
+
+The step 4 leaves alone the clashes between parts that stay, as they are the user's. `texts` (`silk.tidy`) is for them: on
+a board already placed, it looks for another place for the references that clash, are outside the board (F106) or are
+covered by the body of another part. It is a separate action, and not an option of `place` or `apply`, so that nobody gets
+texts moved without having asked for it, and the user sees them before.
+
+- The search is that of step 4, with every part where it is. The texts with nothing wrong stay, unless one has to move aside
+  to make room. Doing it again on the result moves nothing.
+- **The reference of a locked part moves**, by the designer's decision: locking the part is not locking its text. If the text
+  itself is locked, it stays. KiCad takes that change through the API, and the part stays locked where it was, also in the
+  saved file (checked on 11.0.0-rc1).
+- Not touched, and told in `not_touched` with the reason: the locked texts, those of the parts that share a reference (F107)
+  and those of the parts all outside the board, which are not placed yet.
+- `covered` counts the references under the body of another part. `measure` does not tell them, as the DRC does not.
+- **Applying it**: the places were looked for on the file, so the open board has to match it in the texts that stay too, not
+  only in the parts. With `force_mismatched` it goes on, and the text of a part moved since then is not touched, nor one that
+  is now hidden. No part is in `applied`: the texts are in `texts_moved`. With `keep_texts` it is an error, as nothing would
+  be left to do.
+- On 64 boards it moves 311 texts: the clashes go from 450 to 17, the references outside the board from 10 to 0 and the
+  covered ones from 84 to 7. Twelve have no place. It takes 0.1 to 5 s, and about 30 on two boards of over 1000 parts.
+- Ten of them were applied through the API (11.0.0-rc1, no window, on copies), saved and read back: each text is where it
+  was sent, no part moved, and applying it again changes nothing. What KiCad's DRC still tells is of the texts that version
+  turns (see "IPC API, what was learned"), of those with no place and of one over the drawing of its own part.
+
 ## MCP server
 
-- Official `mcp` SDK 2.x (`MCPServer`, stdio). Tools `measure`, `orient`, `place` (they propose), `add_rules` (it only
-  adds to the rules file) and `apply` (marked destructive). The first three return a summary, one line per problem (always
-  naming the parts: F1), warnings, questions and paths; the image is not returned.
+- Official `mcp` SDK 2.x (`MCPServer`, stdio). Tools `measure`, `orient`, `place`, `texts` (they propose), `add_rules` (it
+  only adds to the rules file) and `apply` (marked destructive). The first four return a summary, one line per problem
+  (always naming the parts: F1), warnings and paths, and the first three also questions and an image, which is not returned,
+  only its path.
 - Outputs next to the board, in `placement/<board>.<action>.{json,png}`; rules in `placement/<board>.rules.json`.
 - The server's instructions carry the rules format ([rules.py](src/kicad_placement/rules.py), `FORMAT`): an assistant
   that only has the MCP server has no README (F29).
@@ -1401,7 +1431,8 @@ times including reading the board.)
 - On the silkscreen (F97), a reference over the drawings of its own footprint is not told, though the DRC does. It travels
   with the part, so no placement makes it or mends it, and measured as a box some would be told that do not touch. A text
   in a font other than KiCad's is measured as if it were in that one, and pictures are not seen. `place` does not count
-  the room a text needs: what has no place is listed.
+  the room a text needs: what has no place is listed. `texts` is the same: it does not look at a reference that only clashes
+  with its own part.
 - The mark of pin 1 (F106) is not looked for under the body of the part, which would hide it once soldered, nor is it
   checked that it is next to pad 1 and not to another corner. A dot of 0.25 mm next to a line that the turned drawing
   also has measures less than it is, and may be told as too small. A reference that is hidden or on a layer that is not
@@ -1578,3 +1609,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F106 | the silkscreen of a private board had three references outside the board and six parts with no mark of pin 1 that could be seen, two of them dots of 0.14 and 0.2 mm, and `measure` told none. On the screen they are easy to miss, as KiCad shows the numbers of the pads | `measure` tells both. The mark of pin 1 is whatever is no longer there when the drawing is turned with the part, and it has to measure 0.23 mm. The lines about the silkscreen are no longer cut from the list of problems |
 | F107 | `measure` told 726 overlaps on a public panel that has none: its parts repeat their references, and since F49 all those of a reference took the place of the last one. `place` and `orient` lost all but one | each part is kept as it is. Those that share a reference do not move, as `apply` does not touch them either, and a warning gives the passives among them |
 | F108 | no board with one of the 43 horizontal through-hole LED of KiCad's library was read: their leads are drawn as rectangles of no width, and shapely ended in an error with them since F97. So it did with any outline without a fill that crosses itself, and `place` with a courtyard of no area. None of the 64 test boards has any, and it was seen when every footprint of the library was measured for F106 | what has no fill is read as the line it is, and what has no area, as KiCad prints it. Every footprint of KiCad 10 and 11 is now read and measured, and the 64 boards give the same as before |
+| F109 | on a board already placed, `measure` told the references that clash or are outside the board (F106), and they had to be moved by hand: `apply` moves only those that the parts it moves would make clash. Measuring it on 64 boards showed two faults of F97: twice the clearance between two texts, and a text left over another that had to stay | a new action, `texts`, proposes another place for them with the parts still, and `apply` takes it to KiCad. The gap between two texts is the clearance of the board, and a text that loses its place looks for another or is listed |

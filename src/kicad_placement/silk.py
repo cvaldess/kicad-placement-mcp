@@ -4,14 +4,15 @@ A reference text travels with its part. Placed closer together, the parts take t
 the texts of their neighbours: on the two public boards, placed from scratch, KiCad's DRC gives 64 and 73 such clashes.
 `clashes` tells them as the DRC does (`silk_over_copper`, `silk_overlap`, `silk_edge_clearance`), and `relocate` looks for a place next
 to its part for each text that clashes because of the move. `apply` takes those places to KiCad in the commit of the parts.
+`tidy` (F109) does it on a board that is already placed: the parts stay, and only the texts move.
 
 - What a text covers is its ink, not the box KiCad gives (`get_text_extents`), which leaves 0.3 mm above and below that are
   not there: with it, two chips 0.8 mm apart have no room for a text that fits. GLYPHS holds, for each character of KiCad's
   stroke font, its advance and its ink; the 160 references of the two public boards agree with what KiCad draws to 1 µm. A
   text in another font is measured as if it were in this one.
 - Only the texts that clash with something that has moved are touched, or those of the parts that have moved. A clash that was
-  there between parts that stay is the user's. A text that a neighbour covers with its body is looked at too: the DRC does
-  not see it, and nobody can read it once the board is assembled.
+  there between parts that stay is the user's, who has `tidy` for it. A text that a neighbour covers with its body is looked
+  at too: the DRC does not see it, and nobody can read it once the board is assembled.
 - A text over the drawings of its own part is not told, though the DRC does: it travels with the part, so no placement makes it
   or mends it, and the box says so of some whose ink does not get there (TP13 and Q1 of BY1515). New places do avoid them.
 - Nearest first, level or upright, not nearer to another part than to its own if it can be helped. The texts with fewest
@@ -224,7 +225,9 @@ class _Side:
             for k, g in shapely.STRtree(self.geoms).query(boxes, predicate="intersects").T:
                 if self.what[g] == PADS or self.whose[g] != ids[k]:              # its own drawings: see above
                     out.add((int(ids[k]), self.what[g], int(self.whose[g])))
-        for a, b in shapely.STRtree(boxes).query(boxes, predicate="intersects").T:
+        half = shapely.buffer(np.array(list(self.boxes.values()), dtype=object), self.board.silk_clearance / 2 - TOUCH,
+                              join_style="mitre")                               # of the two, each half the clearance (F109)
+        for a, b in shapely.STRtree(half).query(half, predicate="intersects").T:
             if a < b:
                 out.add((int(ids[a]), TEXT, int(ids[b])))
         if self.board.outline is not None:
@@ -239,25 +242,33 @@ class _Side:
         return out
 
 
-def clashes(board: Board) -> list[dict]:
-    """The references that KiCad's DRC finds over a pad, over other silkscreen or cut by the edge of the board."""
+def clashes(board: Board, bodies: bool = False) -> list[dict]:
+    """The references that KiCad's DRC finds over a pad, over other silkscreen or cut by the edge of the board. With
+    `bodies`, also those that another part covers."""
     name = lambda i: "" if i == BOARD else board.footprints[i].ref
     return sorted(({"ref": name(i), "with": name(j), "what": what} for side in "FB"
-                   for i, what, j in _Side(board, side).clashes()), key=lambda c: (c["ref"], c["with"], c["what"]))
+                   for i, what, j in _Side(board, side).clashes(bodies)), key=lambda c: (c["ref"], c["with"], c["what"]))
 
 
 def outside(board: Board) -> list[str]:
     """F106: the references that are all outside the board, or in a hole of it: nobody prints them, and the DRC does not tell
     those far from the edge. Only of parts that are on the board: one not placed yet takes its text along."""
+    return sorted({board.footprints[i].ref for i in _outside(board)})
+
+
+def _outside(board: Board) -> set[int]:
     if board.outline is None:
-        return []
-    out = set()
-    for h in board.footprints:
-        if h.pads and h.silk is not None and h.silk.reference is not None:
-            part = h.courtyard if h.courtyard is not None else shapely.union_all([p.polygon() for p in h.pads])
-            if not board.outline.intersects(outline(h.silk.reference, h)) and board.outline.intersects(part):
-                out.add(h.ref)
-    return sorted(out)
+        return set()
+    return {i for i, h in enumerate(board.footprints) if h.pads and h.silk is not None and h.silk.reference is not None
+            and not board.outline.intersects(outline(h.silk.reference, h)) and not all_outside(board, h)}
+
+
+def all_outside(board: Board, h: Footprint) -> bool:
+    """All of the part is outside the board: it is not placed yet."""
+    if board.outline is None or not h.pads:
+        return False
+    return not board.outline.intersects(h.courtyard if h.courtyard is not None
+                                        else shapely.union_all([p.polygon() for p in h.pads]))
 
 
 # ------------------------------------------------------------------ where they fit
@@ -280,6 +291,33 @@ def relocate(board: Board, before: Board) -> Relocation:
         new, stuck = _Places(_Side(board, side), _Side(before, side), changed).solve()
         texts.update(new)
         left += stuck
+    return _relocation(board, texts, left)
+
+
+def tidy(board: Board) -> Relocation:
+    """F109: the same for the references that clash, are outside the board or are covered by another part, with every part
+    where it is. Those that have nothing wrong stay. The reference of a locked part moves, unless the text itself is
+    locked. Not touched either: those of the parts that share a reference, as `apply` could not tell them apart (F107), and
+    those of the parts that are outside the board."""
+    twice, off = board.repeated(), {i for i, h in enumerate(board.footprints) if all_outside(board, h)}
+    may = replace(board, footprints=[replace(h, locked=h.ref in twice or i in off) for i, h in enumerate(board.footprints)])
+    lost = _outside(board)
+    texts: dict[int, Text] = {}
+    left: list[int] = []
+    for side in "FB":
+        now = _Side(may, side)
+        wrong = lost & set(now.boxes)
+        for i, what, j in now.clashes(bodies=True):
+            if not off & {i, j}:
+                wrong |= {i, j} if what == TEXT else {i}
+        if wrong:
+            new, stuck = _Places(now, now, wrong).solve()
+            texts.update(new)
+            left += stuck
+    return _relocation(board, texts, left)
+
+
+def _relocation(board: Board, texts: dict[int, Text], left: list[int]) -> Relocation:
     fps = [h if i not in texts else replace(h, silk=replace(h.silk, reference=texts[i])) for i, h in enumerate(board.footprints)]
     return Relocation(replace(board, footprints=fps) if texts else board, tuple(sorted(texts)), tuple(sorted(left)))
 
@@ -507,6 +545,13 @@ class _Places:
                 if self.places(i).cost[self.pick[i]] > DOUBT:
                     self._make_way(i)
             self.left -= {i for i in sorted(self.left) if self._choose(i) or self._make_way(i)}
+        # F109: one placed where another then had to stay clashes as before, or worse: it has no place either
+        while over := [i for i in sorted(self.pick) if not _free(self.box[i][None], self._around(i), self.margin)[0]]:
+            i = over[0]
+            del self.pick[i]
+            if not self._choose(i) and not self._make_way(i):
+                self.left.add(i)
+                self.box[i] = self.here[i]
         out = {i: self._moved(i, self.places(i).boxes[k], turned > 0) for i, k in self.pick.items()
                if (turned := self.places(i).turned[k]) >= 0}
         return out, sorted(self.left)
