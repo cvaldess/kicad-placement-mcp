@@ -1104,7 +1104,10 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    not move if its pair, measured like that, loses (`undoes`). Only from scratch. A part that goes at a pin, as a
    divider at the one that reads it, is not held by its neighbour and makes no pair; nor do two on a net whose
    capacitors go at a pin: lifted with the inductor of its converter and placed before it, an output capacitor had no
-   pin to go to, and went to the other side of the converter.
+   pin to go to, and went to the other side of the converter. The resistor of an RC goes at its capacitor (F82), and it
+   does not see it while it is lifted: when it is the first one, its cost with the capacitor in place counts too, if it
+   is more. Without this, the two came out cheaper 12 mm apart; and with the capacitor always first, another RC stayed
+   10 mm away.
    On 30 small random boards with chains of one to three parts in series and others to ground, the nets in series are
    shorter on 17, 12 of them by more than 1 mm, and longer on two, by 0.25 mm at most. On 120 with only one in series and
    one to ground, 99 do not change. Three get 1.6 to 2.2 mm longer, as they no longer cross other tracks or step on the

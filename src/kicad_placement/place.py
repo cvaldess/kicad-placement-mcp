@@ -1015,7 +1015,8 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
     def one_by_one(pair: tuple[str, str], at: dict[str, Footprint] | None = None) -> tuple[float, tuple | None]:
         """F111: the least the two of `pair` cost, placed one after the other in either order, and what there is then:
         where `at` says or, without it, each at its best site. The first one, without the other, does see how far what
-        they join is."""
+        they join is. One that goes at the other (F82: the resistor of an RC, at its capacitor) counts what it costs with it
+        too, if more: without it, the two came out cheaper 12 mm apart."""
         was, best = state(), (math.inf, None)
         now, pins = {x: liftable()[x] for x in pair}, {x: assigned.get(x) for x in pair}
         for order in (pair, pair[::-1]):
@@ -1026,18 +1027,21 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                     if pin is not None:
                         assigned[x] = pin
                         served.add(tuple(pin.split(":", 1)))
-            total = 0.0
+            costs = []
             for x in order:
                 if at is not None:
                     placed.append(at[x])
                     raster.put(at[x])
-                    total += cost_of(at[x])
+                    costs.append(cost_of(at[x]))
                 elif (r := site(x, placed)) is not None:
                     put(x, r)
-                    total += r[4]
+                    costs.append(r[4])
                 else:
-                    total = math.inf
+                    costs = [math.inf]
                     break
+            if len(costs) == 2 and any(ref == order[1] for _, ref, _, _ in now[order[0]].homes):
+                costs[0] = max(costs[0], cost_of(placed[-2]))
+            total = sum(costs)
             if total < best[0] - 1e-6:
                 best = total, state()
             back_to(was)

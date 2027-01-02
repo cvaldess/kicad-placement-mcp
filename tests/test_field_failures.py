@@ -938,8 +938,8 @@ def test_f33_each_regulator_input_gets_its_capacitor():
     # RC filter of U6:8) at its pin, its filtered pad 1.6 mm from it (the designer: 3.4; 6.0 before). F75: 41.8, R19
     # at the gate of Q2. F77: 42.0, the two dividers at the pins that read them, their nodes 1.1 and 1.5 mm long. F82:
     # 42.7, the resistors of the three RC filters at their capacitors, 0.6 to 0.8 mm (one was at 14). F101: 42.5. F111:
-    # 41.6, R34 2.7 mm from where the designer has it (11 before)
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 41.6)
+    # 42.0, R34, R36 and C18 2 to 3 mm from where the designer has them (10.5 to 11 before)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 42.0)
     hs = new.by_ref()
     assert max(hs[r].pads[1].polygon().distance(hs[c].pads[0].polygon())
                for r, c in (("R27", "C16"), ("R32", "C17"), ("R36", "C18"))) < 1.0
@@ -1024,7 +1024,7 @@ def test_f34_a_near_to_something_that_is_not_an_ic_rules():
     assert not {"C1", "C2"} & (set(asg) | {d["ref"] for d in rep.decoupling})
     s = rep.summary()
     # the score: F44, F56, F75, F77, F82, F101, F111
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.6)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.0)
 
 
 # ------------------------------------------------------------------ F35
@@ -1049,7 +1049,7 @@ def test_f35_a_decoupling_rule_to_a_passive_waits_for_it():
     assert (reason["C1"], reason["C2"]) == ("decoupling of R37:2", "decoupling of R37:2")
     s = rep.summary()
     # the score: F44, F56, F75, F77, F82, F101, F111
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 41.6)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], len(no_room), s["score"]) == (0, 0, 0, 42.0)
 
 
 def test_f35_its_pin_without_a_site():
