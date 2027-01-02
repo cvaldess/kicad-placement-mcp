@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F107 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F108 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
@@ -132,6 +132,10 @@ usually goes wrong: the orientation of the passives and the decoupling.
 - **Silkscreen** (F97, `silk.py`), in the footprint's own coordinates: the reference if it can be seen, the other texts, the
   drawings, the openings of the solder mask (the pads with their margin) and the body, from the Fab layer. The board has
   its own texts and drawings too.
+- **Drawings with no area, or that cross themselves** (F108), as KiCad prints them: a rectangle of no width is a line, a
+  circle of radius 0 is a dot, and a line of width 0 has 0.1 mm. What is filled, with no area and a line of width 0, is
+  not printed. Without a fill, an outline is read as a line and not as a ring, as shapely cannot mend a ring that crosses
+  itself. A courtyard with no area is as if it were not drawn (F89), and one that crosses itself has the area of its parts.
 
 ## Metrics (`measure`)
 
@@ -1573,3 +1577,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F105 | on a private board placed from scratch, the bootstrap capacitor of a converter went 6 mm from the switch pin and two resistors of its feedback, 7 and 15 mm from theirs: they go last, and the inductor and the capacitors had taken the room | the parts around that converter are placed again together, and the arrangement that suits them best as a whole is kept, never at the expense of the first capacitor of a pin or of the input one. They are now at 3, 2 and 4 mm; the third resistor of the feedback pays for it, from 5 to 8, and the second capacitor of the output, from 2 to 9 |
 | F106 | the silkscreen of a private board had three references outside the board and six parts with no mark of pin 1 that could be seen, two of them dots of 0.14 and 0.2 mm, and `measure` told none. On the screen they are easy to miss, as KiCad shows the numbers of the pads | `measure` tells both. The mark of pin 1 is whatever is no longer there when the drawing is turned with the part, and it has to measure 0.23 mm. The lines about the silkscreen are no longer cut from the list of problems |
 | F107 | `measure` told 726 overlaps on a public panel that has none: its parts repeat their references, and since F49 all those of a reference took the place of the last one. `place` and `orient` lost all but one | each part is kept as it is. Those that share a reference do not move, as `apply` does not touch them either, and a warning gives the passives among them |
+| F108 | no board with one of the 43 horizontal through-hole LED of KiCad's library was read: their leads are drawn as rectangles of no width, and shapely ended in an error with them since F97. So it did with any outline without a fill that crosses itself, and `place` with a courtyard of no area. None of the 64 test boards has any, and it was seen when every footprint of the library was measured for F106 | what has no fill is read as the line it is, and what has no area, as KiCad prints it. Every footprint of KiCad 10 and 11 is now read and measured, and the 64 boards give the same as before |

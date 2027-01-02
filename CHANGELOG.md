@@ -49,6 +49,10 @@ All versions so far are alphas. The same board may be placed differently by a ne
   `measure` put all of them where the last one is: a public panel had 726 overlaps that were not there. Now `place` and
   `orient` leave them where they are, as `apply` cannot tell them apart. A warning gives the ones that would have moved:
   annotate the schematic and update the board (F107).
+- **A board with a horizontal through-hole LED of KiCad's library is read again** (the 43 `LED_THT:LED_*_Horizontal_*`).
+  0.1.0a31 ended in an error with any of them, as it did with a drawing on the silkscreen or the solder mask that
+  crosses itself and is not filled. A courtyard that encloses nothing now counts as not drawn, instead of ending in an
+  error too (F108).
 
 ## [0.1.0a31] - 2026-12-28
 

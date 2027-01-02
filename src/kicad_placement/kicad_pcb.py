@@ -181,6 +181,8 @@ def _footprint(n: sx.Node, mask: float = 0.0) -> Footprint:
     pads = [q for p in sx.children(n, "pad") if _has_copper(q := _pad(p, x, y, ang))]
     lines = _footprint_graphics(n, CRTYD)
     court = _close(lines)
+    if court is not None and court.area <= 0:        # F108: drawn, but it encloses nothing
+        court = None
     if _scale(n) != (1.0, 1.0) and (pads or court is not None):
         raise ValueError(f"{props.get('Reference', '?')}: footprint with scale {_scale(n)} (KiCad 11): cannot be measured")
     missing = court is None
@@ -272,8 +274,8 @@ def _graphic_geometry(g: sx.Node, layers: str | set[str], t=lambda x, y: (x, y))
         return [LineString([t(*q) for q in pts])]
     if kind == "circle":
         (cx, cy), (ex, ey) = p("center"), p("end")
-        c = t(cx, cy)
-        return [Point(c).buffer(math.hypot(ex - cx, ey - cy), quad_segs=16)]
+        c, r = t(cx, cy), math.hypot(ex - cx, ey - cy)
+        return [Point(c).buffer(r, quad_segs=16) if r > 0 else LineString([c, c])]      # KiCad prints a dot (F108)
     if kind == "poly":
         pts_n = sx.child(g, "pts")
         q = []
@@ -345,16 +347,28 @@ def _silk(n: sx.Node, prefix: str, ang: float = 0.0, props: dict | None = None, 
     return Silk(reference, tuple(texts), graphics, openings, body if body.area > 0 else None)
 
 
+NO_WIDTH = 0.1          # mm: what KiCad prints a line of width 0 with
+
+
 def _drawn(g: sx.Node) -> list[BaseGeometry]:
     """A drawing as it is printed: with the width of its line, and empty inside if it is not filled. The outline of a
-    logo may cross itself, and shapely does not join it as it is."""
+    logo may cross itself, and shapely does not join it as it is. Without a fill, it is read as a line, which may cross
+    itself, and not as a ring: `make_valid` ends in an error with those, even with a rectangle of no width (F108)."""
     stroke = sx.child(g, "stroke")
     width = float(sx.value(stroke if stroke is not None else g, "width", 0) or 0)
     fill = sx.value(g, "fill")
     filled = fill in ("yes", "solid") or fill is None and g[0].endswith("_poly")
-    out = [e if filled or e.geom_type != "Polygon" else e.exterior for e in _graphic_geometry(g, sx.value(g, "layer"))]
-    out = [e if e.is_valid else make_valid(e) for e in out]
-    return [e.buffer(width / 2, quad_segs=4) if width > 0 else e for e in out]
+    out = []
+    for e in _graphic_geometry(g, sx.value(g, "layer")):
+        line = not filled or e.geom_type != "Polygon"
+        if line and e.geom_type == "Polygon":
+            e = LineString(e.exterior.coords)
+        if not e.is_valid:
+            e = make_valid(e)
+        if line or width > 0 or not e.geom_type.endswith("Polygon"):       # the last: without what has no area
+            e = e.buffer((width or NO_WIDTH * line) / 2, quad_segs=4)
+        out.append(e)
+    return out
 
 
 def _text(n: sx.Node, value: str, ang: float, props: dict, of_footprint: bool) -> Text | None:
@@ -383,11 +397,16 @@ def _text(n: sx.Node, value: str, ang: float, props: dict, of_footprint: bool) -
                 frame=max(stroke, height / 9) if "knockout" in layer else 0.0)
 
 
+def _areas(geoms: list[BaseGeometry]) -> list[BaseGeometry]:
+    """The polygons among `geoms`, as shapely can join them (F108): one that crosses itself, in its parts, and without
+    those that have no area."""
+    polys = [g if g.is_valid else make_valid(g).buffer(0) for g in geoms if g.geom_type == "Polygon"]
+    return [g for g in polys if not g.is_empty]
+
+
 def _close(geoms: list[BaseGeometry]) -> BaseGeometry | None:
     """Joins polygons and closes outlines made of lines and arcs."""
-    if not geoms:
-        return None
-    polys = [g for g in geoms if g.geom_type == "Polygon"]
+    polys = _areas(geoms)
     lines = [g for g in geoms if g.geom_type == "LineString"]
     if lines:
         closed = list(polygonize(unary_union(lines)))
@@ -418,9 +437,7 @@ def _join_ends(lines: list[LineString], tol: float = JOIN_MM) -> list[LineString
 
 
 def _outline(borders: list[BaseGeometry]) -> BaseGeometry | None:
-    if not borders:
-        return None
-    polys = [g for g in borders if g.geom_type == "Polygon"]
+    polys = _areas(borders)
     lines = [g for g in borders if g.geom_type == "LineString"]
     if lines:
         polys += list(polygonize(unary_union(_join_ends(lines))))

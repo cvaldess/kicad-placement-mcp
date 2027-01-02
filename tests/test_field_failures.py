@@ -6291,3 +6291,76 @@ def test_f106_what_is_told_of_the_silkscreen_is_not_cut():
     assert [x.split(":")[1].strip() for x in told[38:]] == ["1 reference clashes", "2 references outside the board, not printed",
                                                            "1 part with no mark of pin 1, or too small to be seen"]
     assert "SW2, SW10" in told[39] and problems(rep, 100)[:50] == problems(replace(rep, silk=[], silk_off=[], no_pin1=[]), 100)
+
+
+_F108_EDGE = '(gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))'
+_F108_FLAT = {"no width": ("rect", "(start 0 1) (end 0 2)"), "no height": ("rect", "(start -0.5 1) (end 0.5 1)"),
+              "in a line": ("poly", "(pts (xy 0 1) (xy 0 2) (xy 0 1.5))")}
+_F108_DOT = {"rectangle": ("rect", "(start 0 1) (end 0 1)"), "circle": ("circle", "(center 0 1) (end 0 1)"),
+             "line": ("line", "(start 0 1) (end 0 1)"), "polygon": ("poly", "(pts (xy 0 1) (xy 0 1) (xy 0 1))")}
+
+
+def _f108_drawing(shape, layer, width=0.12, fill="no", of="fp"):
+    kind, points = shape
+    return f'({of}_{kind} {points} (stroke (width {width}) (type solid)) (fill {fill}) (layer "{layer}"))'
+
+
+def _f108_read(tmp_path, drawings="", board="", edge=_F108_EDGE, pads=(("1", -0.5, 0), ("2", 0.5, 0))):
+    """A board read from its file, with a part at (10, 10) that has those `drawings`."""
+    f = tmp_path / "f108.kicad_pcb"
+    f.write_text(f'(kicad_pcb {edge} {board} (footprint "Mine:X" (layer "F.Cu") (at 10 10) (property "Reference" "U1" (at 0 -3) '
+                 '(layer "F.SilkS")) ' + "".join(f'(pad "{n}" smd rect (at {x} {y}) (size 0.4 0.4) (layers "F.Cu" "F.Mask") '
+                                                 f'(net "N{n}"))' for n, x, y in pads) + f" {drawings}))", encoding="utf-8")
+    return read_board(f)
+
+
+@pytest.mark.parametrize("name", _F108_FLAT)
+def test_f108_a_drawing_with_no_area_is_the_line_that_is_printed(tmp_path, name):
+    """The leads of the 43 LED_THT:LED_*_Horizontal_* of KiCad are rectangles of no width, and no board with one was read."""
+    silk = lambda fill, width: _f108_read(tmp_path, _f108_drawing(_F108_FLAT[name], "F.SilkS", width, fill)).footprints[0].silk.graphics
+    (ax, ay), (bx, by) = ((-0.5, 1), (0.5, 1)) if name == "no height" else ((0, 1), (0, 2))
+    line = LineString([(ax, ay), (bx, by)])
+    for fill in ("no", "yes"):
+        assert silk(fill, 0.12)["F"].symmetric_difference(line.buffer(0.06)).area < 1e-3
+    assert silk("no", 0)["F"].symmetric_difference(line.buffer(0.05)).area < 1e-3      # KiCad prints it, with 0.1 mm
+    assert silk("yes", 0) == {}                                                        # and nothing of this one
+
+
+@pytest.mark.parametrize("name", _F108_DOT)
+def test_f108_a_drawing_on_one_point_is_a_dot(tmp_path, name):
+    got = _f108_read(tmp_path, _f108_drawing(_F108_DOT[name], "F.SilkS")).footprints[0].silk.graphics["F"]
+    assert got.symmetric_difference(Point(0, 1).buffer(0.06)).area < 1e-3
+
+
+def test_f108_an_outline_that_crosses_itself(tmp_path):
+    """A figure of eight that is not filled ended in the same error as the LED: it is drawn with its line, empty inside."""
+    eight = ("poly", "(pts (xy -1 1) (xy 1 2) (xy 1 1) (xy -1 2))")
+    got = lambda **k: _f108_read(tmp_path, _f108_drawing(eight, "F.SilkS", **k)).footprints[0].silk.graphics["F"]
+    line = LineString([(-1, 1), (1, 2), (1, 1), (-1, 2), (-1, 1)])
+    assert got().symmetric_difference(line.buffer(0.06)).area < 1e-3 and not got().covers(Point(0.8, 1.5))
+    assert got(width=0, fill="yes").area == pytest.approx(1.0)
+    # as a courtyard and as the edge of the board: its two halves
+    h = _f108_read(tmp_path, _f108_drawing(eight, "F.CrtYd", 0.05)).footprints[0]
+    assert h.courtyard.area == pytest.approx(1.0) and not h.no_courtyard
+    edge = ("poly", "(pts (xy 0 0) (xy 20 20) (xy 20 0) (xy 0 20))")
+    assert _f108_read(tmp_path, edge=_f108_drawing(edge, "Edge.Cuts", of="gr")).outline.area == pytest.approx(200)
+
+
+@pytest.mark.parametrize("shape", [*_F108_FLAT.values(), *_F108_DOT.values()])
+def test_f108_a_courtyard_or_a_hole_with_no_area_is_as_if_not_drawn(tmp_path, shape):
+    from kicad_placement.place import place
+    bare, b = _f108_read(tmp_path), _f108_read(tmp_path, _f108_drawing(shape, "F.CrtYd", 0.05), _f108_drawing(shape, "Edge.Cuts", 0.1, of="gr"))
+    assert b.footprints[0].no_courtyard and b.footprints[0].courtyard.equals(bare.footprints[0].courtyard)
+    assert b.outline.equals(box(0, 0, 20, 20)) and verify(b).summary() == verify(bare).summary()
+    place(b, {})
+    assert _f108_read(tmp_path, edge=_f108_drawing(shape, "Edge.Cuts", 0.1, of="gr")).outline is None
+
+
+@pytest.mark.parametrize("shape, fill", [(_F108_FLAT["no width"], "no"), (_F108_DOT["line"], "no"),
+                                         (("poly", "(pts (xy -1 1) (xy 1 1) (xy 1 2) (xy 1 3) (xy 1 2) (xy -1 2))"), "yes")])
+def test_f108_a_mask_drawn_with_a_line_of_no_width(tmp_path, shape, fill):
+    """What had no area was left in the mask, and with no silkscreen in the part, looking for its mark of pin 1 (F106) ended
+    in an error."""
+    b = _f108_read(tmp_path, _f108_drawing(shape, "F.Mask", 0, fill), pads=_F106_QFN)
+    assert [x["ref"] for x in verify(b).no_pin1] == ["U1"]
+    assert {g.geom_type for g in b.footprints[0].silk.openings["F"].geoms} == {"Polygon"}
