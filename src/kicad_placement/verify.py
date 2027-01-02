@@ -247,17 +247,21 @@ def tie_shapes(a: Footprint, b: Footprint) -> list[tuple]:
 
 def overlap_area(a: Footprint, ga, b: Footprint, gb) -> float:
     """mm² where `ga` (of `a`) and `gb` (of `b`) overlap, not counting contact between pads of the same net (F11: KiCad
-    does not count it either; two switches whose GND pads touch have a clean DRC). A net tie, only by its copper
-    (F76, `tie_shapes`)."""
+    does not count it either; two switches whose GND pads touch have a clean DRC). One on top of the other does count
+    (F110): the two parts cannot both be soldered. A net tie, only by its copper (F76, `tie_shapes`)."""
     inter = ga.intersection(gb)
     if inter.area < 1e-9:
         return 0.0
     if a.net_tie or b.net_tie:
         return sum(x.intersection(y).area for x, y in tie_shapes(a, b))
-    same = [pa.polygon().buffer(0.1, join_style="mitre").intersection(pb.polygon().buffer(0.1, join_style="mitre"))
-            for pa in a.pads if pa.net and pa.copper for pb in b.pads
+    same = [(pa.polygon(), pb.polygon()) for pa in a.pads if pa.net and pa.copper for pb in b.pads
             if pb.net == pa.net and pb.copper and pa.polygon().distance(pb.polygon()) < 0.2]
-    return inter.difference(unary_union(same)).area if same else inter.area
+    if not same:
+        return inter.area
+    contact = unary_union([x.buffer(0.1, join_style="mitre").intersection(y.buffer(0.1, join_style="mitre"))
+                           for x, y in same])
+    on_top = unary_union([x.intersection(y) for x, y in same])
+    return inter.difference(contact).area + inter.intersection(on_top).area
 
 
 def overlaps(board: Board, min_mm2: float = 0.001, exempt: set[str] = frozenset(),

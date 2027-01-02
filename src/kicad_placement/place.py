@@ -349,7 +349,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
             distant = dpin is not None and dpin > DECOUPLING_RADIUS
             hard = (f"decoupling of {d['ic']}:{d['pin']} blocked" if d and d["blocked"] else None) \
                 or (f"decoupling of {d['ic']}:{d['pin']} at {dpin:.1f} mm (max {DECOUPLING_RADIUS:g})" if distant else None) \
-                or _failure(board, h, obst, interior, restr)
+                or _failure(board, h, obst, interior, restr, h)
             short = bool(hard) and _on_copper(h, restr)
             if short and not distant and not (d and d["blocked"]) and _rules_failure(board, h, restr) is None:
                 # F26: rather than re-placing it (and another one taking its gap), the minimum that gets it off foreign copper
@@ -682,7 +682,8 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
         return r
 
     def over(c: Footprint, some: list[Footprint]) -> list[Footprint]:
-        return [x for x in some if not _fits_exactly(c, _Obstacles([x], exempt))]
+        was = c if c is pend.get(c.ref) else None
+        return [x for x in some if not _fits_exactly(c, _Obstacles([x], exempt), was)]
 
     def state() -> tuple:
         return list(placed), dict(done), dict(assigned), set(served)
@@ -714,7 +715,8 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
         """Where `ref` was, if it complies there, as one more site."""
         h, current = pend[ref], replace(board, footprints=among)
         ob, restr = _Obstacles(among, exempt), constraints(ref, h, among)
-        if ref in waits and waits[ref] not in {x.ref for x in among} or _failure(current, h, ob, interior, restr) is not None:
+        if ref in waits and waits[ref] not in {x.ref for x in among} or \
+                _failure(current, h, ob, interior, restr, h) is not None:
             return None
         nets = current.nets()
         net = _decoupling_of(h, nets0, assigned)
@@ -1312,7 +1314,7 @@ def _turn_in_place(board: Board, result: Board, done: dict, rotate: set, assigne
             raster.lift(h)
             for turn in (90.0, 180.0, 270.0):
                 c = h.move_to(h.x, h.y, (h.angle + turn) % 360.0)
-                if not _valid(rest, c, ob, interior, restr_of(ref, c, others)):
+                if not _valid(rest, c, ob, interior, restr_of(ref, c, others), h):
                     continue
                 raster.put(c)
                 n = blocked(others + [c], around)
@@ -1524,7 +1526,7 @@ def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: li
         todo.discard(h.ref)
 
     def fits(h: Footprint, first: str, d, at) -> Footprint | None:
-        c = _pose(h, first, d, at)
+        c = _pose(pend[h.ref], first, d, at)                    # (not `h`, as the board has it: F110)
         ok = c is not None and _valid(replace(board, footprints=placed), c, obst, interior,
                                       constraints(h.ref, c, placed))
         return c if ok else None
@@ -1577,7 +1579,7 @@ def _lay_chains(board: Board, chains, pend: dict, pending: list[str], placed: li
     def aside(h: Footprint, first: str, d, start, own: Footprint) -> list[tuple[float, float]]:
         """F96: the steps to a side of `start`, from where `h` clears the courtyard of `own`; the shortest first."""
         for along, _ in straight:
-            c = _pose(h, first, d, (start[0] + d[0] * along, start[1] + d[1] * along))
+            c = _pose(pend[h.ref], first, d, (start[0] + d[0] * along, start[1] + d[1] * along))
             if c is None or own.courtyard is None or not c.courtyard.intersects(own.courtyard):
                 break
         return sorted(((along + k * CHAIN_STEP, sg * j * CHAIN_STEP)
@@ -1725,7 +1727,7 @@ def _replicate(board: Board, result: Board, done: dict, pend: dict, rotate: set,
                 continue
             others = rest + list(taken.values()) + list(back.values())
             if not _valid(replace(board, footprints=others), h, _Obstacles(others, exempt), interior,
-                          restr_of(k, h, others)):
+                          restr_of(k, h, others), h):
                 break
             back[k] = h
         else:
@@ -3176,19 +3178,27 @@ def _steps_on_exits(c: Footprint, obst: _Obstacles) -> int:
                if obst.exits[i][0] not in mine and obst.exits[i][2] != own)
 
 
-def _clashes_with(c: Footprint, obst: _Obstacles) -> str | None:
-    """Reference of the first thing it overlaps (None if it fits)."""
+def _clashes_with(c: Footprint, obst: _Obstacles, was: Footprint | None = None) -> str | None:
+    """Reference of the first thing it overlaps (None if it fits). Contact between pads of the same net only counts as
+    fitting (F11) with what `was`, the part where it is now, already touches: a new site is not chosen in contact (F110:
+    the matching networks of a private board went with eight pairs of parts pad against pad, three of them one on top
+    of the other)."""
     occ = dict(c.occupancy())
     for o, cr, ref, h in zip(obst.bodies, obst.sides, obst.refs, obst.footprints):
         for side in cr & occ.keys():
-            if o.intersects(occ[side]) and occ[side].intersection(o).area >= 1e-3 \
-                    and overlap_area(c, occ[side], h, o) >= 1e-3:     # contact between pads of its net does not count
+            if _meet(o, occ[side]) and (overlap_area(c, occ[side], h, o) >= 1e-3 or not (
+                    c.net_tie or h.net_tie or was is not None and (was is c or any(
+                        s in cr and _meet(o, g) for s, g in was.occupancy())))):
                 return ref
     return None
 
 
-def _fits_exactly(c: Footprint, obst: _Obstacles) -> bool:
-    return _clashes_with(c, obst) is None
+def _meet(a, b) -> bool:
+    return a.intersects(b) and a.intersection(b).area >= 1e-3
+
+
+def _fits_exactly(c: Footprint, obst: _Obstacles, was: Footprint | None = None) -> bool:
+    return _clashes_with(c, obst, was) is None
 
 
 def _rules_failure(board: Board, c: Footprint, restr) -> str | None:
@@ -3276,18 +3286,19 @@ def _minimal_nudge(board: Board, h: Footprint, obst: _Obstacles, interior, restr
     cs = [h.move_to(float(x), float(y), h.angle) for x, y in zip(X, Y)]
     pen = np.round([_exact_constraint_penalty(board, c, restr) for c in cs], 3)
     for i in np.lexsort((dy, dx, np.hypot(dx, dy), pen)):          # (and always in the same order)
-        if _failure(board, cs[i], obst, interior, restr) is None:
+        if _failure(board, cs[i], obst, interior, restr, h) is None:
             return cs[i]
     return None
 
 
-def _failure(board: Board, c: Footprint, obst: _Obstacles, interior, restr) -> str | None:
-    """Exact check: why the site is not valid (None if it is): rules, vias, overlap, edge."""
+def _failure(board: Board, c: Footprint, obst: _Obstacles, interior, restr, was: Footprint | None = None) -> str | None:
+    """Exact check: why the site is not valid (None if it is): rules, vias, overlap, edge. `was`: the part where it is
+    now, if it stays there or close by (`_clashes_with`)."""
     if (f := _rules_failure(board, c, restr)) is not None:
         return f
     if _on_copper(c, restr):
         return "a pad on a via or track of another net (or on a via of its own)"
-    if (other := _clashes_with(c, obst)) is not None:
+    if (other := _clashes_with(c, obst, was)) is not None:
         return f"overlaps {other}"
     return _edge_failure(board, c, interior)
 
@@ -3305,8 +3316,8 @@ def _edge_failure(board: Board, c: Footprint, interior) -> str | None:
     return None
 
 
-def _valid(board: Board, c: Footprint, obst: _Obstacles, interior, restr) -> bool:
-    return _failure(board, c, obst, interior, restr) is None
+def _valid(board: Board, c: Footprint, obst: _Obstacles, interior, restr, was: Footprint | None = None) -> bool:
+    return _failure(board, c, obst, interior, restr, was) is None
 
 
 def _near_note(board: Board, c: Footprint, rules: dict) -> str:

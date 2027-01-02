@@ -1057,7 +1057,7 @@ class _Group:
             h, others = self.was[v], [x for x in self.footprints if x.ref not in self.group]
             moves = [h.move_to(round(h.x + x, 6), round(h.y + y, 6), h.angle) for x, y in steps]
             at[v] = [m for m in moves if P._valid(replace(self.board, footprints=others), m, self.obst, self.interior,
-                                                  self.restr_of(v, m, others))]
+                                                  self.restr_of(v, m, others), h)]
         ways = [(m,) for v in at for m in at[v]] + [w for u, v in itertools.combinations(at, 2)
                                                     for w in itertools.product(at[u], at[v])]
         ways = [(round(sum(math.dist((m.x, m.y), (self.was[m.ref].x, self.was[m.ref].y)) for m in w), 6), w) for w in ways]
@@ -1070,7 +1070,7 @@ class _Group:
             obst = self.obst.plus([self.was[v] for v in self.group if v not in by])
             for m in w:
                 if not P._valid(replace(self.board, footprints=[h for h in fps if h.ref not in by]), m, obst, self.interior,
-                                self.restr_of(m.ref, m, fps)):
+                                self.restr_of(m.ref, m, fps), self.was[m.ref]):
                     break
                 obst = obst.plus([m])
             else:

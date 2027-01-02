@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F109 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F110 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
@@ -140,7 +140,9 @@ usually goes wrong: the orientation of the passives and the decoupling.
 ## Metrics (`measure`)
 
 - Overlaps of courtyard ∪ pads. A through-hole part on the other side takes only its pads (like KiCad's DRC, which
-  compares courtyards side by side: F2). Pads of the same net of two parts touching is not an overlap (F11).
+  compares courtyards side by side: F2). Pads of the same net of two parts touching is not an overlap (F11), and KiCad's
+  DRC says nothing either when one is on top of the other. That does count (F110): the two parts cannot both be
+  soldered. `place` leaves parts that touch where they are, but does not choose such a site (`_clashes_with`, `was`).
 - A part without a courtyard (F89, `model.assumed_courtyard`) gets an outline from its pads: their box, turned with the
   part, and a margin. Around a chip it is 0.1 mm, because reference layouts put chips 0.2 to 0.3 mm from each other.
   Around the rest it is 0.25, as in KiCad's footprints. A part with pads on its four sides (a QFP, a QFN) loses the
@@ -761,7 +763,8 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    if that does not tell, the one's with more pins. Before the greedy pass, with the IC and the end fixed, the network is
    laid as its line, as
    the makers' reference layouts do: the series parts one after another, straight out of the pin along the IC's axes,
-   in the schematic's order, each one 0.25 mm or more past the last; parts in parallel alongside; each shunt with its
+   in the schematic's order, each one 0.25 mm or more past the last, with the room of any new site between them (F89,
+   F110); parts in parallel alongside; each shunt with its
    hot pad at its node, leaving the line as a T, alternating sides. When the end is no longer ahead the line turns
    towards it, and when the way is blocked it turns along the other axis. The first part steps up to 0.6 mm to a side
    before that (F96: a radio's pins are 0.5 mm apart, and two inductors do not fit side by side straight out of two of
@@ -819,16 +822,16 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    that just touch, side by side, overlapped by 1e-14 mm in floating point at some coordinates); and 6 when a
    through-hole part is measured, as in the exact check, by its body on its own side and only by its pads on the other
    (it was measured by its whole body on both: connectors and displays over parts on the back). The 6 left are contacts
-   that only the exact check forgives (pads of the same net, 0.0009 mm²). Against the edge, a barrier or a keepout area,
-   a part turned off the 90° steps is measured with its box along its own axes, and against an `outside` zone with its
-   convex hull: with its box, it lost the site between an IC turned 45° and a diagonal just beyond it (an antenna
-   keepout, a chamfer). A `zone` is a rectangle, where the box is exact at any angle. A tie in cost goes to the
-   candidate generated first (a stable sort, on the cost rounded to 1e-9), so the result is the same on every machine:
-   before 0.1.0a7, ties fell in an order that depended on the CPU, as numpy sorts with AVX-512 where there is one, and
-   the same run scored 41.0, 41.5 or 41.8. Nor does the result depend on where, or with what rotation, the parts lay
-   before placing (F36). A part's pose is computed from its local coordinates rounded to 1 nm, KiCad's unit, so it
-   depends only on where it goes. The local routes use a global grid, whose cells do not move with the extent of the
-   board.
+   that only the exact check forgives, where the part is now (pads of the same net, 0.0009 mm²). Against the edge, a
+   barrier or a keepout area, a part turned off the 90° steps is measured with its box along its own axes, and against
+   an `outside` zone with its convex hull: with its box, it lost the site between an IC turned 45° and a diagonal just
+   beyond it (an antenna keepout, a chamfer). A `zone` is a rectangle, where the box is exact at any angle. A tie in
+   cost goes to the candidate generated first (a stable sort, on the cost rounded to 1e-9), so the result is the same
+   on every machine: before 0.1.0a7, ties fell in an order that depended on the CPU, as numpy sorts with AVX-512 where
+   there is one, and the same run scored 41.0, 41.5 or 41.8. Nor does the result depend on where, or with what
+   rotation, the parts lay before placing (F36). A part's pose is computed from its local coordinates rounded to 1 nm,
+   KiCad's unit, so it depends only on where it goes. The local routes use a global grid, whose cells do not move with
+   the extent of the board.
 5. **Improvement**: each part is lifted and placed again with all the others in place (fixes chains the greedy pass
    leaves wrong). Then an orientation pass, and blocked decoupling is measured again and re-placed (F21). Two
    capacitors of the same pin, one blocking the other with no other site, are placed again the other way round (F33).
@@ -1610,3 +1613,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F107 | `measure` told 726 overlaps on a public panel that has none: its parts repeat their references, and since F49 all those of a reference took the place of the last one. `place` and `orient` lost all but one | each part is kept as it is. Those that share a reference do not move, as `apply` does not touch them either, and a warning gives the passives among them |
 | F108 | no board with one of the 43 horizontal through-hole LED of KiCad's library was read: their leads are drawn as rectangles of no width, and shapely ended in an error with them since F97. So it did with any outline without a fill that crosses itself, and `place` with a courtyard of no area. None of the 64 test boards has any, and it was seen when every footprint of the library was measured for F106 | what has no fill is read as the line it is, and what has no area, as KiCad prints it. Every footprint of KiCad 10 and 11 is now read and measured, and the 64 boards give the same as before |
 | F109 | on a board already placed, `measure` told the references that clash or are outside the board (F106), and they had to be moved by hand: `apply` moves only those that the parts it moves would make clash. Measuring it on 64 boards showed two faults of F97: twice the clearance between two texts, and a text left over another that had to stay | a new action, `texts`, proposes another place for them with the parts still, and `apply` takes it to KiCad. The gap between two texts is the clearance of the board, and a text that loses its place looks for another or is listed |
+| F110 | on a private board, `place` from scratch left eight pairs of 0201 and 0402 parts of its matching networks pad against pad, three of them one on top of the other, and neither `place` nor `measure` said so (nor does KiCad's DRC: they are of the same net). Contact between pads of the same net is forgiven by taking 0.1 mm around them off the overlap (F11), and that is all the outline a chip without a courtyard has (F89). The room for a new site would have told them apart, but the lines of M9 took the parts as the board has them, without it | the lines are laid with the room of any new site; contact is only forgiven with what the part already touches where it is, so no new site is chosen that way; and pads on top of each other count as an overlap. The eight pairs are gone, and the 26 parts of the networks are still in their lines, 27.7 mm in all from where the designer put them (29.8 before). On the 64 boards `measure` finds no new pair |

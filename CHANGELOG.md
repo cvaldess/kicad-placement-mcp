@@ -9,6 +9,15 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ## [Unreleased]
 
+### Fixed
+
+- **`place` no longer puts two parts with their pads of the same net touching, or one on top of the other.** It happened
+  in RF matching networks of small parts without a courtyard: on a private board, eight pairs of 0201 and 0402 parts were
+  pad against pad, and three of them could not be soldered. Now there are none, and the same parts make up each network.
+  Parts that already touch on the board are left where they are (F110).
+- **`measure` tells when a pad is on top of one of another part, also if they are of the same net.** KiCad's DRC says
+  nothing about it. Pads that only touch still do not count (F110).
+
 ## [0.1.0a32] - 2027-01-02
 
 ### Added

@@ -6520,3 +6520,76 @@ def test_f109_a_public_board():
     assert [x["ref"] for x in res["texts"]] == ["C16", "U5"] and res["texts_no_room"] == ["R15", "R16"]
     assert len(clashes(read_board(BY))) == res["summary"]["silk_clashes"]["before"] == 2 and res["summary"]["silk_clashes"]["after"] == 0
     assert [(c["ref"], c["what"]) for c in after.silk] == [("R15", "body"), ("R16", "body")]
+
+
+# ------------------------------------------------------------------ F110
+
+def _f110_chip(ref, x, y, nets):
+    """An 0201 of a reference design: no courtyard, and its pads are plain rectangles, 0.78 mm from end to end."""
+    from kicad_placement.model import assumed_courtyard
+    h = _f89_bare(ref, x, y, [(-0.265, 0, 0.25, 0.34), (0.265, 0, 0.25, 0.34)], nets=nets)
+    h = replace(h, pads=[replace(p, shape="rect") for p in h.pads])
+    return replace(h, courtyard=assumed_courtyard(h))
+
+
+def _f110_gap(a, b) -> float:
+    return min(p.polygon().distance(q.polygon()) for p in a.pads for q in b.pads)
+
+
+@pytest.mark.parametrize("apart, mm2", [(1.1, 0), (0.78, 0), (0.73, 0.02 * 0.34), (0.53, 0.25 * 0.34 * 0.9)])
+def test_f110_a_pad_on_top_of_another_of_its_net_is_an_overlap(apart, mm2):
+    """In a line, each with a pad on N1. Touching is no overlap (F11); one on top of the other is: both parts cannot be
+    soldered there. The outline assumed for a chip (F89) is as wide as the contact forgiven, and both came out as 0."""
+    a = _f110_chip("L1", 10, 10, ("N0", "N1"))
+    b = _f110_chip("C1", 10 + apart, 10, ("N1", "N2"))
+    found = overlaps(Board("f110", "0", [a, b], box(0, 0, 20, 20)))
+    assert bool(found) is bool(mm2)
+    if mm2:
+        assert found[0]["mm2"] >= round(mm2, 3) and found[0]["assumed"] == ["L1", "C1"]
+
+
+def _f110_ladder():
+    """A matching network whose 0201 have no courtyard, as those of a reference design."""
+    pads = [_pad("1", 11.4, 10, "N0", w=0.8, h=0.25), _pad("2", 10, 11.4, "GND", w=0.3, h=0.8),
+            _pad("3", 8.6, 10, "X", w=0.8, h=0.3)]
+    parts = [("L1", "2n7", "N0", "N1"), ("C1", "1p", "N1", "GND"), ("L2", "3n3", "N1", "N2"),
+             ("C2", "1p5", "N2", "GND"), ("C3", "22p", "N2", "N3"), ("C4", "1p", "N3", "GND")]
+    return [Footprint("U1", "IC", "QFN", 10, 10, 0.0, "F", pads, box(8, 8, 12, 12)),
+            Footprint("J1", "U.FL", "", 25, 10, 0.0, "F", [_pad("1", 24, 10, "N3"), _pad("2", 26, 10, "GND")],
+                      box(23.2, 9, 26.8, 11)),
+            *(replace(_f110_chip(r, 4 + 3 * k, 17, (a, b)), value=v) for k, (r, v, a, b) in enumerate(parts))]
+
+
+def test_f110_a_matching_network_leaves_room_between_its_parts():
+    """On a private board with the footprints of a reference design, eight pairs of parts of the matching networks
+    went pad against pad, three of them one on top of the other: the lines took the parts as the board had them, with no
+    room for a new site (F89), and the exact check forgives contact between pads of the same net (F11)."""
+    from kicad_placement.place import place
+    done, placed, no_room = place(Board("f110", "0", _f110_ladder(), box(0, 0, 30, 20)), improvements=1)
+    assert not no_room and sum(p.reason.startswith("RF chain") for p in placed) == 6
+    hs = [h for h in done.footprints if h.size == 2 and h.ref[0] in "LC"]
+    assert min(_f110_gap(a, b) for i, a in enumerate(hs) for b in hs[:i]) >= 0.3 - 1e-6
+    assert overlaps(done) == []
+
+
+def test_f110_contact_is_kept_where_it_is_and_not_chosen():
+    """Two parts that touch by their net where they are fit there (F11), and may turn or step aside; a new site in
+    contact does not. With a courtyard drawn as tight as the pads too."""
+    from kicad_placement.place import _Obstacles, _clashes_with
+    for tight in (False, True):
+        a, b = (_f110_chip(r, x, 10, n) for r, x, n in (("L1", 10, ("N0", "N1")), ("C1", 10.78, ("N1", "N2"))))
+        if tight:
+            a, b = (replace(h, no_courtyard=False, courtyard=box(h.x - 0.39, 9.83, h.x + 0.39, 10.17)) for h in (a, b))
+        on = _Obstacles([a], set())
+        aside, off, over = (b.move_to(x, 10, 0) for x in (10.79, 11.2, 10.7))
+        assert _clashes_with(b, on, b) is _clashes_with(aside, on, b) is _clashes_with(off, on) is None
+        assert _clashes_with(b, on) == _clashes_with(aside, on, off) == _clashes_with(over, on, b) == "L1"
+
+
+def test_f110_conservative_leaves_contact_and_moves_what_is_on_top():
+    from kicad_placement.place import place
+    for apart, stays in ((0.78, True), (0.6, False)):
+        hs = [*_f110_ladder()[:2], _f110_chip("R1", 15, 15, ("A", "B")), _f110_chip("R2", 15 + apart, 15, ("B", "C"))]
+        done, placed, no_room = place(Board("f110", "0", hs, box(0, 0, 30, 20)), conservative=True)
+        r1, r2 = (done.by_ref()[r] for r in ("R1", "R2"))
+        assert not no_room and overlaps(done) == [] and ((r1.x, r2.x) == (15, 15 + apart)) is stays
