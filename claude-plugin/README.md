@@ -13,18 +13,20 @@ computer where your boards and KiCad are. The tool itself, its documentation and
 
 ## What it adds
 
-Five actions that Claude can use:
+Six actions that Claude can use:
 
 - `measure` checks a placement: overlapping parts, copper too close to the board edge, decoupling capacitors far from
   their pin or blocking its route, and the rules you wrote for the board.
 - `place` places the two-pad parts around the parts you placed by hand, which it never moves.
 - `orient` only rotates the two-pad parts, so that their pads face the nets they connect to.
+- `texts` finds another place for the reference texts (*C8*, *R12*) that cannot be read on a board already placed. No part
+  moves.
 - `add_rules` adds rules to the file where the board keeps them, such as which pin a capacitor decouples. It never
   changes or removes the ones you have.
-- `apply` moves the parts on the board open in KiCad, as one change you can undo. It does not save the board.
+- `apply` takes a proposal to the board open in KiCad, as one change you can undo. It does not save the board.
 
-`measure`, `orient`, `place` and `add_rules` only read your board. `apply` tells Claude that it changes your board, so Claude asks
-you before running it.
+`apply` is the only one that changes your board, and it tells Claude so: Claude asks you before running it. The others
+only read it.
 
 ## What you need
 
