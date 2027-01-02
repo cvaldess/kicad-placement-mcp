@@ -9,6 +9,8 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ## [Unreleased]
 
+## [0.1.0a32] - 2027-01-02
+
 ### Added
 
 - **`texts`, a new action that tidies up the reference texts of a board already placed.** It finds another place, next to
@@ -58,7 +60,6 @@ All versions so far are alphas. The same board may be placed differently by a ne
   0.1.0a31 ended in an error with any of them, as it did with a drawing on the silkscreen or the solder mask that
   crosses itself and is not filled. A courtyard that encloses nothing now counts as not drawn, instead of ending in an
   error too (F108).
-
 - **Two reference texts that keep the silkscreen clearance of the board are no longer told as a clash.** `measure` asked for
   twice that clearance between them, and `apply` moved texts that were fine. Boards with a clearance of 0, as KiCad sets
   it, were not affected (F109).
@@ -440,7 +441,8 @@ Documentation only.
 First public alpha: `measure`, `place`, `orient` and `apply`, as an MCP server for AI assistants and as a command-line
 tool (F1 to F27).
 
-[Unreleased]: https://github.com/cvaldess/kicad-placement-mcp/compare/v0.1.0a31...HEAD
+[Unreleased]: https://github.com/cvaldess/kicad-placement-mcp/compare/v0.1.0a32...HEAD
+[0.1.0a32]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a32
 [0.1.0a31]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a31
 [0.1.0a30]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a30
 [0.1.0a29]: https://github.com/cvaldess/kicad-placement-mcp/releases/tag/v0.1.0a29
