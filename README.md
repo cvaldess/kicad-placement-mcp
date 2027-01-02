@@ -391,7 +391,7 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F110 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F111 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
 - 1061 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,

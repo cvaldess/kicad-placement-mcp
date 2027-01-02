@@ -937,8 +937,9 @@ def test_f33_each_regulator_input_gets_its_capacitor():
     # F44: 41.3 before, with 4 tracks crossing leaving the regulators and U7; now 1. F56: 41.6 → 41.7, R5 (10 Ω, the
     # RC filter of U6:8) at its pin, its filtered pad 1.6 mm from it (the designer: 3.4; 6.0 before). F75: 41.8, R19
     # at the gate of Q2. F77: 42.0, the two dividers at the pins that read them, their nodes 1.1 and 1.5 mm long. F82:
-    # 42.7, the resistors of the three RC filters at their capacitors, 0.6 to 0.8 mm (one was at 14). F101: 42.5
-    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 42.5)
+    # 42.7, the resistors of the three RC filters at their capacitors, 0.6 to 0.8 mm (one was at 14). F101: 42.5. F111:
+    # 42.0, R34 2.7 mm from where the designer has it (11 before)
+    assert (s["pins_without_decoupling"], s["decoupling_blocked"], s["score"]) == (0, 0, 42.0)
     hs = new.by_ref()
     assert max(hs[r].pads[1].polygon().distance(hs[c].pads[0].polygon())
                for r, c in (("R27", "C16"), ("R32", "C17"), ("R36", "C18"))) < 1.0
@@ -963,8 +964,12 @@ def test_f33_two_capacitors_of_one_pin():
     # F44: 59.0 before, with 3 tracks crossing leaving U2 and U5; now none. F64: 59.9 before, with the filter resistors
     #      of each thermocouple 2.4 and 2.5 mm apart; now they are side by side. F75: 59.8 before.
     #      F101: 59.2 before. F104: 59.1 before, with LED1 and its resistor R5 at the other end of the +5V of R5: from
-    #      there it is as near to it, and R5 is placed before LED1, which is the only one that ties it to a place
-    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 64.1
+    #      there it is as near to it, and R5 is placed before LED1, which is the only one that ties it to a place.
+    #      F111: 64.1 before; lifted together they go back, 41 and 36 mm, to the net that drives LED1
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 59.2
+    designer = read_board(BY).by_ref()
+    assert all(math.dist((c[r]["x"], c[r]["y"]), (designer[r].x, designer[r].y)) < 5 for r in ("R5", "LED1"))
+
 
 @missing_by
 def test_f33_two_capacitors_of_one_pin_the_other_way_round(monkeypatch):
@@ -988,8 +993,8 @@ def test_f33_two_capacitors_of_one_pin_the_other_way_round(monkeypatch):
     assert (c["C5"]["x"], c["C5"]["y"], c["C5"]["angle"]) == (71.5, 71.0, 180.0)
     assert c["C4"]["reason"] == ("decoupling of U2:8 (placed again before C5, of the same pin, so that neither "
                                  "blocks the other)")
-    # the score: F44, F64, F75, F101, F104
-    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 63.7
+    # the score: F44, F64, F75, F101, F104, F111
+    assert res["summary"]["decoupling_blocked"]["after"] == 0 and res["summary"]["score"]["after"] == 58.5
 
 
 # ------------------------------------------------------------------ F34
@@ -6593,3 +6598,56 @@ def test_f110_conservative_leaves_contact_and_moves_what_is_on_top():
         done, placed, no_room = place(Board("f110", "0", hs, box(0, 0, 30, 20)), conservative=True)
         r1, r2 = (done.by_ref()[r] for r in ("R1", "R2"))
         assert not no_room and overlaps(done) == [] and ((r1.x, r2.x) == (15, 15 + apart)) is stays
+
+
+# ------------------------------------------------------------------ F111
+
+def _f111_board(size, u2, pins, *passives) -> Board:
+    """Two SO-8, U1 at the left and U2 at `u2`, with a net each (`pins`: (chip, pin) → net), and 0603 `passives`."""
+    def chip(ref, x, y):
+        nets = {4: "GND", 8: "VCC", **{n: net for (u, n), net in pins.items() if u == ref}}
+        return Footprint(ref, "", "SOIC-8", x, y, 0.0, "F", [
+            _pin(str(n), nets.get(n, f"{ref}_{n}"), x + (-2.7 if n <= 4 else 2.7), y + ((n - 2.5) if n <= 4 else (6.5 - n)) * 1.27,
+                 "power_in" if n in (4, 8) else "bidirectional", 1.5, 0.6) for n in range(1, 9)],
+            box(x - 3.7, y - 2.7, x + 3.7, y + 2.7))
+    parts = [*passives, ("C2", ("VCC", "GND"))]
+    return Board("f111", "0", [chip("U1", 6, size[1] / 2), chip("U2", *u2),
+                               *(_two(ref, "100n" if ref[0] == "C" else "47", 4 * k, nets, (0.8, 0.95), 1.6, y=size[1] + 10)
+                                 for k, (ref, nets) in enumerate(parts, 1))], box(0, 0, *size))
+
+
+def _f111_mm(board: Board) -> float:
+    """What the nets in series, A, B and C, take in a straight line from pad to pad."""
+    total = 0.0
+    for net in "ABC":
+        reached, *left = [(p.x, p.y) for _, p in board.nets().get(net, [])] or [None]
+        reached = [reached]
+        while left:
+            mm, nearest = min((math.dist(a, b), b) for a in reached for b in left)
+            total += mm
+            left.remove(nearest)
+            reached.append(nearest)
+    return total
+
+
+_F111 = {"two in series": ((20, 16), (14.4, 8), {("U1", 6): "A", ("U2", 7): "C"}, ("R1", ("A", "B")), ("R2", ("B", "C"))),
+         "an attenuator": ((24, 12), (18, 7), {("U1", 3): "A", ("U2", 7): "B"}, ("R1", ("A", "B")), ("R2", ("A", "GND")))}
+
+
+@pytest.mark.parametrize("it, mm", [("two in series", 12), ("an attenuator", 17.5)])
+def test_f111_two_in_series_do_not_hold_each_other_far_from_what_they_join(it, mm):
+    """On a private board, the two resistors at the input of an amplifier stayed 5 mm from their site, which was free: each
+    took the other for the end of its net. On these small boards, 13.3 and 18.5 mm of nets go down to 11.4 and 17. The
+    second one, only if the improvement that comes after does not take the resistor back to the other."""
+    from kicad_placement.place import place
+    done, _, no_room = place(_f111_board(*_F111[it]), {})
+    assert no_room == [] and verify(done).overlaps == []
+    assert _f111_mm(done) < mm
+
+
+def test_f111_not_in_the_conservative_mode():
+    from kicad_placement.place import place
+    greedy = place(_f111_board(*_F111["two in series"]), {}, improvements=0)[0]
+    kept = place(greedy, {}, conservative=True)[0]
+    assert _f111_mm(greedy) > 12                                              # it has what to do
+    assert [(h.ref, h.x, h.y, h.angle) for h in kept.footprints] == [(h.ref, h.x, h.y, h.angle) for h in greedy.footprints]

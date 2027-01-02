@@ -999,6 +999,72 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                 changed |= retake(ic, its[ic])
         return changed
 
+    def series() -> list[tuple[str, str]]:
+        """The parts that hold each other: on a signal net, one is the nearest the other has to go to."""
+        nets, free, found = replace(board, footprints=placed).nets(), liftable(), set()
+        for ref, c in free.items():
+            for p in c.pads:
+                if not p.net or is_ground(p.net) or _is_power_net(p.net, nets):
+                    continue
+                others = [(math.dist((q.x, q.y), (c.x, c.y)), x.ref) for x, q in nets[p.net] if x.ref != ref]
+                if others and (mate := min(others)[1]) in free:
+                    found.add(tuple(sorted((ref, mate), key=in_turn.get)))
+        return sorted(found, key=lambda x: (in_turn[x[0]], in_turn[x[1]]))
+
+    def one_by_one(pair: tuple[str, str], at: dict[str, Footprint] | None = None) -> tuple[float, tuple | None]:
+        """F111: the least the two of `pair` cost, placed one after the other in either order, and what there is then:
+        where `at` says or, without it, each at its best site. The first one, without the other, does see how far what
+        they join is."""
+        was, best = state(), (math.inf, None)
+        now, pins = {x: liftable()[x] for x in pair}, {x: assigned.get(x) for x in pair}
+        for order in (pair, pair[::-1]):
+            for x in pair:
+                lift(now[x])
+            if at is not None:                                       # with the pins they had
+                for x, pin in pins.items():
+                    if pin is not None:
+                        assigned[x] = pin
+                        served.add(tuple(pin.split(":", 1)))
+            total = 0.0
+            for x in order:
+                if at is not None:
+                    placed.append(at[x])
+                    raster.put(at[x])
+                    total += cost_of(at[x])
+                elif (r := site(x, placed)) is not None:
+                    put(x, r)
+                    total += r[4]
+                else:
+                    total = math.inf
+                    break
+            if total < best[0] - 1e-6:
+                best = total, state()
+            back_to(was)
+        return best
+
+    def in_pairs() -> bool:
+        """F111: each part counts the way to the nearest pad of its nets. Of two in series, that is the other one: together
+        they stay far from what they join, with their site free, as neither sees it nor gains by moving alone (a private
+        board: the attenuator at the input of an amplifier, 4 and 5.8 mm from its ends). Both are lifted and placed again,
+        one after the other."""
+        changed = False
+        for pair in series():
+            cost, there = one_by_one(pair)
+            if one_by_one(pair, {x: liftable()[x] for x in pair})[0] - cost >= threshold:
+                back_to(there)
+                changed = True
+        return changed
+
+    def undoes(h: Footprint, cand: Footprint) -> bool:
+        """F111: whether `h` gains at `cand` only as it goes along with the other of its pair, away from what they join."""
+        mine = liftable()
+        for pair in series():
+            if h.ref in pair:
+                at = {x: mine[x] for x in pair}
+                if one_by_one(pair, {**at, h.ref: cand})[0] > one_by_one(pair, at)[0] + 1e-6:
+                    return True
+        return False
+
     def on_copper() -> list[Footprint]:
         """Those placed on vias and tracks that count: F104, the routing of what ended up where it was counts again."""
         def at(h: Footprint) -> tuple:
@@ -1084,7 +1150,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
         no_room = shorts
 
     # 2) improvement: lift each part and re-place it with all the others already placed (fixes the greedy chains)
-    #    and, once settled, the parts around each converter together (F105) and once more
+    #    and, once settled, two in series (F111) and the parts around each converter (F105) together, and once more
     turns, together = improvements, not conservative
     while turns:
         turns -= 1
@@ -1130,6 +1196,11 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
                     or (ref in staying and _breaks_more(current, h, r[0], restr)):
                 raster.put(h)
                 continue
+            if not (together or conservative):       # the pairs have been looked at: nothing goes back to where they were
+                raster.put(h)
+                if undoes(h, r[0]):
+                    continue
+                raster.lift(h)
             cand, reason, detail, _, _ = r
             if ref in complied and ref in staying:
                 why[ref] = f"complied, but gains {gain:.1f} mm of cost"
@@ -1147,7 +1218,7 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
         if together and not (turns and changed):
             look_again()
             together = False
-            if converters():
+            if in_pairs() | converters():
                 turns, changed = improvements, True
         obst = _Obstacles(placed, exempt)
         if not changed:

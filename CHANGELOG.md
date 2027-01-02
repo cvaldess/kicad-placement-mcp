@@ -17,6 +17,12 @@ All versions so far are alphas. The same board may be placed differently by a ne
   Parts that already touch on the board are left where they are (F110).
 - **`measure` tells when a pad is on top of one of another part, also if they are of the same net.** KiCad's DRC says
   nothing about it. Pads that only touch still do not count (F110).
+- **`place` no longer leaves two parts in series far from what they join when their site is free.** Each took the other
+  for the end of its connection, so they stayed together wherever they had been put first. On a private board, the two
+  resistors at the input of an amplifier were 5 mm from where its designer has them; now they are 0.2 mm away, and their
+  nets go from 12.4 to 3.9 mm. On one of the public boards, an LED and its resistor were 36 and 41 mm away; now they are
+  4 and 1 mm away. Only when placing from scratch, and where it moves a pair it takes longer: that public board, 30
+  seconds instead of 17 (F111).
 
 ## [0.1.0a32] - 2027-01-02
 

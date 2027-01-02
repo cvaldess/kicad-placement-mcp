@@ -1,6 +1,6 @@
 # Design of kicad-placement-mcp
 
-How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F110 (and
+How the tool works, why it works that way, and what real boards taught it. Field failures are numbered F1–F111 (and
 improvements M1–M9) in the order they were found; each one is pinned by a test in
 [tests/test_field_failures.py](tests/test_field_failures.py) (M5–M7 and M9 in [tests/test_rf.py](tests/test_rf.py), M8
 in [tests/test_sheets.py](tests/test_sheets.py), F81 in [tests/test_shortcuts.py](tests/test_shortcuts.py), F94 in
@@ -1093,6 +1093,24 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
    5 mm and the two input capacitors within 1.6 mm at the same time, and the second capacitor of the output goes from 2 to
    9 mm. On 720 small random converters, 11 have fewer parts far from their pin, one has one more, and 703 do not change.
 
+   **Two in series, together** (F111). A part counts the way from each of its pads to the nearest one of that net. For
+   two in series, the nearest one is the other, which may be far from the rest. None of them sees it, and none gains by
+   moving alone: on a private board, a resistor in series and another to ground stayed 4 and 5.8 mm from the two ends they
+   join, with their site free. Once the improvement has settled, and before the converters, each pair of parts that are
+   placed by their cost, where one is the nearest the other has to go to on a signal net, is lifted and placed again, one
+   after the other, in the two orders (`in_pairs`). The first one, without the other, does see how far the ends are. So
+   where they were is measured in the same way (`one_by_one`), and they move if they gain as much as any part has to. The
+   improvement that comes after would undo some of it, for the same reason: from then on, a part does not move if its pair,
+   measured like that, loses (`undoes`). Only from scratch.
+   On 30 small random boards with chains of one to three parts in series and others to ground, the nets in series are
+   shorter on 17, 12 of them by more than 1 mm, and longer on two, by 0.25 mm at most. On 120 with only one in series and
+   one to ground, 99 do not change. Three get 1.6 to 2.2 mm longer, as they no longer cross other tracks or step on the
+   exit of a pin. Lifting whole chains gives little more than pairs: on 29 of the 30 boards, 1.9 mm at best. Nor does doing
+   it twice: some 3 mm in all, for 20 % more time. On BY1515_NUCLEO, R5 and LED1, which F104 had left at the other end of
+   the +5V of R5, 41 and 36 mm away, go back to the net that drives the LED, and in PRUEBA_INA R34 ends up 2.3 mm from
+   where the designer has it (11.9 before). It costs the search of the pairs and, if any moves, two more passes of
+   the improvement: 16.5 to 30 s on BY1515_NUCLEO.
+
    **The tracks left behind** (F104, `copper.Routing`). On a routed board, the vias and tracks of other nets are in the
    way (F25). Around a converter, though, nearly all of them join parts that are being placed again: once these move,
    that copper joins nothing, and whoever routes the board deletes it. Until then it took the best sites. From scratch, a
@@ -1614,3 +1632,4 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F108 | no board with one of the 43 horizontal through-hole LED of KiCad's library was read: their leads are drawn as rectangles of no width, and shapely ended in an error with them since F97. So it did with any outline without a fill that crosses itself, and `place` with a courtyard of no area. None of the 64 test boards has any, and it was seen when every footprint of the library was measured for F106 | what has no fill is read as the line it is, and what has no area, as KiCad prints it. Every footprint of KiCad 10 and 11 is now read and measured, and the 64 boards give the same as before |
 | F109 | on a board already placed, `measure` told the references that clash or are outside the board (F106), and they had to be moved by hand: `apply` moves only those that the parts it moves would make clash. Measuring it on 64 boards showed two faults of F97: twice the clearance between two texts, and a text left over another that had to stay | a new action, `texts`, proposes another place for them with the parts still, and `apply` takes it to KiCad. The gap between two texts is the clearance of the board, and a text that loses its place looks for another or is listed |
 | F110 | on a private board, `place` from scratch left eight pairs of 0201 and 0402 parts of its matching networks pad against pad, three of them one on top of the other, and neither `place` nor `measure` said so (nor does KiCad's DRC: they are of the same net). Contact between pads of the same net is forgiven by taking 0.1 mm around them off the overlap (F11), and that is all the outline a chip without a courtyard has (F89). The room for a new site would have told them apart, but the lines of M9 took the parts as the board has them, without it | the lines are laid with the room of any new site; contact is only forgiven with what the part already touches where it is, so no new site is chosen that way; and pads on top of each other count as an overlap. The eight pairs are gone, and the 26 parts of the networks are still in their lines, 27.7 mm in all from where the designer put them (29.8 before). On the 64 boards `measure` finds no new pair |
+| F111 | on a private board, `place` from scratch left the two resistors at the input of an amplifier, one in series and one to ground, 5 mm from where the designer has them, with that site free. Each part counts the way to the nearest pad of its net, which for these two was the other one, and the improvement lifts the parts one at a time: neither gained by moving alone | once the improvement has settled, two parts that hold each other are lifted and placed again one after the other, and measured in the same way where they were. After that, no part moves if its pair loses. They are now 0.2 mm from the designer's, and their two nets go from 12.4 to 3.9 mm |
