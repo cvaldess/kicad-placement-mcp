@@ -9,8 +9,18 @@ All versions so far are alphas. The same board may be placed differently by a ne
 
 ## [Unreleased]
 
+### Added
+
+- **`measure` tells which references are outside the board**, where nobody prints them (`silk_off_board` in the summary).
+  Before, it told only those cut by its edge. On a private board, three were outside (F106).
+- **`measure` tells which parts have no mark of pin 1**, or one too small to be seen (`no_pin1_mark`). It is easy to
+  miss in KiCad, where the screen shows the numbers of the pads: the mark may be on a layer that is not printed, or be a
+  dot of 0.2 mm. Only the parts that also fit on their pads turned the other way round are looked at (F106).
+
 ### Changed
 
+- The lines about the silkscreen are always in the list of problems. On a board with more than 40 problems they were left
+  out, as they go last (F106).
 - **The resistor that feeds a Zener goes next to it**, and what is in series with it goes next to the resistor, without
   a rule. On a private board where those nets cross the whole board, the two went over 80 mm away from the Zener. Now they
   are 4 and 8 mm away. The Zener is recognised by its value, footprint, part number or description (F103).

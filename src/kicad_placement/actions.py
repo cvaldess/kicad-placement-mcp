@@ -193,6 +193,10 @@ def _over(c: dict) -> str:
     return f"over the {'reference' if c['what'] == 'text' else c['what']} of {c['with'] or 'the board'}"
 
 
+def _some(names: list[str], maximum: int = 12) -> str:
+    return ", ".join(names[:maximum]) + (", …" if len(names) > maximum else "")
+
+
 def problems(rep: Report, maximum: int = 40) -> list[str]:
     """What the placement breaks, one line per problem (the detail is in the JSON)."""
     out = [f"overlap {s['a']}–{s['b']} {s['mm2']} mm²" + (f" ({' and '.join(s['assumed'])} without a courtyard: outline "
@@ -232,10 +236,18 @@ def problems(rep: Report, maximum: int = 40) -> list[str]:
                 pq = r.get("why", {})
                 line += f" ({', '.join(f'{x} {pq[x]}' if x in pq else x for x in r['inside'])})"
             out.append(line)
-    if rep.silk:                                                # F97: one line, the detail is in the JSON
+    printed = []                                                # one line each, always told: the detail is in the JSON
+    if rep.silk:                                                # F97
         found = list(dict.fromkeys(f"{c['ref']} {_over(c)}" for c in rep.silk))
-        out.append(f"silkscreen: {len(found)} reference{'s clash' if len(found) > 1 else ' clashes'}: "
-                   + "; ".join(found[:8]) + ("; …" if len(found) > 8 else ""))
-    if len(out) > maximum:
-        out = out[:maximum] + [f"… and {len(out) - maximum} more (see the JSON)"]
-    return out
+        printed.append(f"silkscreen: {len(found)} reference{'s clash' if len(found) > 1 else ' clashes'}: "
+                       + "; ".join(found[:8]) + ("; …" if len(found) > 8 else ""))
+    if off := by_ref(rep.silk_off):                             # F106
+        printed.append(f"silkscreen: {len(off)} reference{'s' if len(off) > 1 else ''} outside the board, not printed: "
+                       + _some(off))
+    if rep.no_pin1:                                             # F106
+        mm = {x["ref"]: f" ({x['mm']} mm)" if x["mm"] else "" for x in rep.no_pin1}
+        printed.append(f"silkscreen: {len(mm)} part{'s' if len(mm) > 1 else ''} with no mark of pin 1, or too small to be "
+                       "seen: " + _some([ref + mm[ref] for ref in by_ref(mm)]))
+    if len(out) > (room := maximum - len(printed)):
+        out = out[:room] + [f"… and {len(out) - room} more (see the JSON)"]
+    return out + printed

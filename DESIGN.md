@@ -170,6 +170,23 @@ usually goes wrong: the orientation of the passives and the decoupling.
   gives leaves 0.3 mm above and below that are not there, and with it two chips 0.8 mm apart have no room for a text that
   fits. The parts not placed yet (F32) do not count. In `place` and `orient`, the summary gives them as `apply` will leave
   them.
+- References outside the board, or in a hole of it (F106, `silk.outside`, `silk_off_board`; not in the score): the whole
+  box of the text is off it, and the part is not. They are not printed, and KiCad's DRC tells only those near the edge.
+- Parts with no mark of pin 1 (F106, `pin1.unmarked`, `no_pin1_mark`; not in the score). Only those that also fit on
+  their pads turned 90, 180 or 270°: nine in ten of the pads fall on another one. The mark is what of the printed
+  drawing is no longer there when it is turned with the part, whatever its shape: a dot, a triangle, a corner left open,
+  a longer line. So no list of shapes is needed, and none of the IC footprints of KiCad's library (`Package_*`) is told
+  by mistake.
+  - It has to measure 0.23 mm. A dot of 0.25 can be told apart and one of 0.2 cannot, by the designer's judgement, and a
+    circle read as straight pieces measures a little less than it is. Pieces closer than that count as one.
+  - What the solder mask leaves open and the lines thinner than 0.1 mm are not printed, so they do not count.
+  - The number or the name of a pad written next to it is a mark too, and so is a first pad of another shape in a
+    through-hole part. So is what is drawn on the board itself, if the whole of it is within 1 mm of the pads.
+  - Connectors, switches, jumpers, filters, resistor arrays and passives are left out, as they go in one way or either
+    will do.
+  - On 64 boards, with 7649 parts, 10 references are outside and 40 parts have no mark. Measuring takes 2% longer.
+- The silkscreen has one line of each kind in the list of problems, and the limit of 40 never cuts them (F106). They go
+  last, and on a board half done, the one that needs them the most, they were the ones left out.
 - Tracks that cross as they leave an IC (F44, `fanout_crossings`; not in the score). A track goes from a pin to each
   part of at most 4 pads on its net within 6 mm (not to the capacitor another pin owns). The side of a pin is where
   the long axis of its pad points; a square pad (the corner pins of a QFN are custom pads, read as their square
@@ -1381,6 +1398,10 @@ times including reading the board.)
   with the part, so no placement makes it or mends it, and measured as a box some would be told that do not touch. A text
   in a font other than KiCad's is measured as if it were in that one, and pictures are not seen. `place` does not count
   the room a text needs: what has no place is listed.
+- The mark of pin 1 (F106) is not looked for under the body of the part, which would hide it once soldered, nor is it
+  checked that it is next to pad 1 and not to another corner. A dot of 0.25 mm next to a line that the turned drawing
+  also has measures less than it is, and may be told as too small. A reference that is hidden or on a layer that is not
+  printed is not told: it is taken as meant.
 - The switch node (F47) is measured by its gap only, and a converter's loops (F49) by the gap from each capacitor's
   ground pad to the converter's ground pad: no loop area, one layer, and the ground through the pour.
 - The output of a converter (F86) is known by its inductor only when the converter has a ground pin on its rim (F49).
@@ -1550,4 +1571,5 @@ antenna keepouts drawn by the tool, ground via fences, track widths and impedanc
 | F103 | on a private board placed from scratch, the resistor of a Zener clamp and the diode in series with it went over 80 mm from the Zener (the designer: 7 and 11): their two nets cross the whole board, and nothing said that the three work together | the resistor that feeds a Zener goes to it, and what is in series with it, to the resistor, which until then looks through it to the net behind. The two are now 2.7 and 2.8 mm from the designer's place, without a rule |
 | F104 | on a private board placed from scratch, three capacitors of a converter went 7 to 9 mm from their pins, with room next to them: the tracks and vias there were the old ones of those same parts, which the proposal itself left joining nothing | a track or a via counts only while it joins two things that are still in their place. The three are now at about 1 mm. `warnings` says what to delete before routing again. Those left far from their pin get a second turn, and a capacitor of doubtful owner goes to one of its two ICs |
 | F105 | on a private board placed from scratch, the bootstrap capacitor of a converter went 6 mm from the switch pin and two resistors of its feedback, 7 and 15 mm from theirs: they go last, and the inductor and the capacitors had taken the room | the parts around that converter are placed again together, and the arrangement that suits them best as a whole is kept, never at the expense of the first capacitor of a pin or of the input one. They are now at 3, 2 and 4 mm; the third resistor of the feedback pays for it, from 5 to 8, and the second capacitor of the output, from 2 to 9 |
+| F106 | the silkscreen of a private board had three references outside the board and six parts with no mark of pin 1 that could be seen, two of them dots of 0.14 and 0.2 mm, and `measure` told none. On the screen they are easy to miss, as KiCad shows the numbers of the pads | `measure` tells both. The mark of pin 1 is whatever is no longer there when the drawing is turned with the part, and it has to measure 0.23 mm. The lines about the silkscreen are no longer cut from the list of problems |
 | F107 | `measure` told 726 overlaps on a public panel that has none: its parts repeat their references, and since F49 all those of a reference took the place of the last one. `place` and `orient` lost all but one | each part is kept as it is. Those that share a reference do not move, as `apply` does not touch them either, and a warning gives the passives among them |

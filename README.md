@@ -223,6 +223,11 @@ the locked ones, and the clashes there were between parts that have not moved. `
 decide. `--keep-texts` moves none. `measure` counts the clashes (`silk_clashes`), and `place` says how many `apply` will
 leave.
 
+`measure` also tells two things of the silkscreen that are easy to miss on the screen. `silk_off_board` counts the
+references that are outside the board, where nobody prints them. `no_pin1_mark` counts the parts that could be soldered
+the wrong way round, as nothing printed tells where pin 1 is, or its mark is too small to be seen. Nothing mends them
+for you: move the reference, or draw the mark in the footprint.
+
 ### Command line
 
 The same actions without an assistant, in a terminal:
@@ -333,9 +338,11 @@ conservative mode, it keeps clear of all of them.
   single one for a cable (USB, HDMI, a jack…). If not, tie it with a `near`.
 - A footprint without a courtyard gets an outline assumed from its pads, so an overlap with it may not be real, or one
   may be missed. `measure` says how many there are. To be sure, draw the courtyard in the footprint.
-- On the silkscreen, only the reference texts are looked at, and `place` does not leave parts further apart to make room
-  for them. The DRC may still flag a drawing of a footprint over the pad of another part, or a reference over a line of its
-  own footprint.
+- On the silkscreen, only the reference texts and the mark of pin 1 are looked at, and `place` does not leave parts
+  further apart to make room for the texts. The DRC may still flag a drawing of a footprint over the pad of another
+  part, or a reference over a line of its own footprint.
+- Whether the mark of pin 1 ends up under the body of the part, or next to the wrong pad, is not seen. Connectors,
+  switches, jumpers and passives are not looked at.
 - **KiCad 11.0.0-rc1 turns the reference texts**: those of the parts that go through its API are saved at the angle of
   their part, whatever `apply` sends, and may clash again. It is a fault of that version, already mended for the final
   11.0.0. `apply` warns and lists them. KiCad 10 is not affected.
@@ -372,12 +379,12 @@ never relax a tolerance to make a test pass. I review every change before it goe
 
 The placement criteria come from using the tool on my own boards. Each time it got something wrong (a part where I
 would not put it, a check that missed a problem, an `apply` that lost the 3D models), the case became a numbered field
-failure, F1 to F103 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
+failure, F1 to F107 in [DESIGN.md](https://github.com/cvaldess/kicad-placement-mcp/blob/master/DESIGN.md#field-failures), and the fix came with a test: on one of the public boards,
 on the private board where it appeared, or on a small board built inside the test that reproduces it.
 
-- 893 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
+- 1029 tests in [tests/](https://github.com/cvaldess/kicad-placement-mcp/tree/master/tests). GitHub runs them on every change, on Linux and Windows, with Python 3.12,
   3.13 and 3.14.
-- 65 more on private boards, which I run on my machine and cannot publish.
+- 68 more on private boards, which I run on my machine and cannot publish.
 - `apply` is tested against a real KiCad. [tests/test_apply.py](https://github.com/cvaldess/kicad-placement-mcp/blob/master/tests/test_apply.py) starts KiCad 10.99 (the KiCad 11
   nightly) without a window, inside Docker. It moves and rotates parts through KiCad's API, saves the board and reads
   it back pad by pad. GitHub runs them apart, every Monday and on demand, with that week's nightly (the image takes

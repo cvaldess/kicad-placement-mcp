@@ -107,8 +107,8 @@ def _refs(text: str | None) -> set[str] | None:
 
 @server.tool(annotations=_PROPOSES)
 def measure(board: str, rules: str | None = None) -> dict:
-    """Measures the placement of a board: overlaps, edge, decoupling, the rules' constraints, route lengths and the
-    reference texts that clash on the silkscreen.
+    """Measures the placement of a board: overlaps, edge, decoupling, the rules' constraints, route lengths and
+    the silkscreen: the reference texts that clash or are outside the board, and the parts with no mark of pin 1.
 
     board: path of the .kicad_pcb. rules: path of the rules JSON (default: placement/<board>.rules.json if it exists;
     its format is in the server instructions, and a wrong key is an error that names it).

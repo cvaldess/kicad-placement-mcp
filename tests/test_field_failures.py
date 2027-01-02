@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from shapely import union_all
 from shapely.geometry import LineString, Point, box
 
 from kicad_placement import actions
@@ -6181,3 +6182,112 @@ def test_f107_parts_that_share_a_reference():
     for done, changes in (orient(b, {}), place(b, {})[:2]):
         assert [(h.x, h.y, h.angle) for h in done.footprints if h.ref == "R9"] == [(20, 24, 0), (20, 26, 0)]
         assert "R9" not in {c.ref for c in changes}
+
+
+def test_f106_references_outside_the_board():
+    """A private board went to be ordered with three names on no silkscreen: KiCad's DRC only tells those that the edge cuts."""
+    from kicad_placement.actions import problems
+    there = _f97_part("R1", 10, 10)
+    out, cut = _f97_part("R2", 10, 1.6, text=(0.0, -2.8)), _f97_part("R3", 20, 1.4)
+    away, hidden = _f97_part("R4", 45, 10), _f97_part("R5", 15, 1.6, text=None)          # R4 is not placed yet: F32
+    logo = replace(_f97_part("G1", 25, 1.6, text=(0.0, -2.8)), pads=[])
+    r = verify(_f97_board(there, out, cut, away, hidden, logo))
+    assert r.silk_off == ["R2"] and r.summary()["silk_off_board"] == 1 and {c["ref"] for c in r.silk} == {"R3"}
+    assert "silkscreen: 1 reference outside the board, not printed: R2" in problems(r)
+    hole = replace(_f97_board(there), outline=box(0, 0, 30, 30).difference(box(7, 6, 13, 9.24)))
+    assert verify(hole).silk_off == ["R1"]                                   # its text, in a hole of the board
+    assert verify(replace(_f97_board(out), outline=None)).silk_off == []
+
+
+_F106_QFN = [(str(k + 1), *xy) for k, xy in enumerate([(-1.5, -0.5), (-1.5, 0.5), (-0.5, 1.5), (0.5, 1.5), (1.5, 0.5), (1.5, -0.5),
+                                                      (0.5, -1.5), (-0.5, -1.5)])]
+_F106_SOT = [("1", -1.1, -0.95), ("2", -1.1, 0), ("3", -1.1, 0.95), ("4", 1.1, 0.95), ("5", 1.1, -0.95)]
+
+
+def _f106_part(ref="U1", mark=None, pads=_F106_QFN, angle=0.0, side="F", texts=(), library="Mine:QFN-8", **first):
+    """A part whose pads and outline are the same turned 90°, unless `mark` is drawn. `first`: of its pad 1."""
+    from kicad_placement.silk import Silk
+    drawn = box(-2, -2, 2, 2).exterior.buffer(0.06)
+    h = Footprint(ref, "", library, 0.0, 0.0, 0.0, side, [_pad(n, x, y, f"N{n}", w=0.4, h=0.4) for n, x, y in pads], box(-2, -2, 2, 2))
+    h.pads[0] = replace(h.pads[0], **first)
+    silk = Silk(texts=tuple(texts), graphics={side: drawn if mark is None else drawn.union(mark)},
+                openings={side: union_all([p.polygon() for p in h.pads])})
+    return replace(h, silk=silk).move_to(10, 10, angle)
+
+
+def _f106_told(*parts, silk=None):
+    from kicad_placement.pin1 import unmarked
+    return {x["ref"]: x["mm"] for x in unmarked(_f97_board(*parts, silk=silk))}
+
+
+def _dot(size, x=-2.5, y=-0.5):
+    return Point(x, y).buffer(size / 2)
+
+
+@pytest.mark.parametrize("angle, side", [(0, "F"), (90, "F"), (37.5, "F"), (180, "B")])
+def test_f106_a_mark_of_pin_1_that_can_be_seen(angle, side):
+    """The user's own measure: a dot of 0.14 or 0.2 mm cannot be told apart, one of 0.25 can."""
+    told = lambda mark: _f106_told(_f106_part(mark=mark, angle=angle, side=side))
+    assert told(None) == {"U1": None}
+    assert told(_dot(0.14)) == {"U1": pytest.approx(0.14, abs=0.011)} and told(_dot(0.2)) == {"U1": pytest.approx(0.2, abs=0.011)}
+    assert told(_dot(0.25)) == told(_dot(0.5)) == {}
+    assert told(_dot(0.5, -1.5)) == {"U1": None}                             # over the pad: the mask leaves none of it
+    assert told(box(-3, -0.54, -2.5, -0.46)) == {"U1": None}                 # a line of 0.08 mm is not printed
+    assert told(box(-3, -0.56, -2.06, -0.44)) == {}
+
+
+def test_f106_what_is_a_mark_and_what_needs_none():
+    from kicad_placement.silk import Silk, Text
+    one = Text("1", -2.5, -0.5, 0.0, "F", 0.5, 0.5, 0.1)
+    assert _f106_told(_f106_part(texts=[one])) == {} and _f106_told(_f106_part(texts=[replace(one, value="REV")])) == {"U1": None}
+    assert _f106_told(_f106_part(shape="circle", kind="thru_hole")) == {} != _f106_told(_f106_part(shape="circle"))
+    open_corner = _f106_part()
+    open_corner.silk.graphics["F"] = open_corner.silk.graphics["F"].difference(box(-2.1, -2.1, -1.4, -1.4))
+    assert _f106_told(open_corner) == {}
+    # a T: what it has at each side of its stem is small, but they are seen together
+    t = union_all([box(-0.08, -0.3, 0.08, 0.3), box(-0.225, 0.15, 0.225, 0.3)])
+    assert _f106_told(_f106_part(mark=t)) == {}
+    # drawn on the board, next to the part: all of it, and on its side
+    assert _f106_told(_f106_part(), silk=Silk(graphics={"F": _dot(0.4, 7.9, 9.5)})) == {}
+    for silk in (Silk(graphics={"B": _dot(0.4, 7.9, 9.5)}), Silk(graphics={"F": _dot(0.4, 5, 9.5)}),
+                 Silk(graphics={"F": box(0, 7, 20, 7.9)})):
+        assert _f106_told(_f106_part(), silk=silk) == {"U1": None}
+    # it goes in one way only, or either way will do
+    assert _f106_told(_f106_part(pads=_F106_SOT)) == {}
+    for ref in ("J1", "RN1", "SW2", "FL1", "JP3", "L4"):
+        assert _f106_told(_f106_part(ref)) == {}
+    for ref in ("X1", "Y2", "D3", "Q4", "IC5", "T6", "LED7"):
+        assert _f106_told(_f106_part(ref)) == {ref: None}
+    assert _f106_told(_f97_part("D1", 10, 10)) == {}                         # of two pads: the cathode is another matter
+
+
+def test_f106_a_mark_on_a_layer_that_is_not_printed(tmp_path):
+    """Read from the file: the marks of two chips of a private board were on User.3, and nobody saw it until the end."""
+    from kicad_placement.actions import measure, problems
+    pads = "".join(f'(pad "{n}" smd rect (at {x} {y}) (size 0.4 0.4) (layers "F.Cu" "F.Mask"))' for n, x, y in _F106_QFN)
+    dot = lambda layer, r: (f'(fp_circle (center -2.5 -0.5) (end {-2.5 + r} -0.5) (stroke (width 0) (type solid)) (fill yes) '
+                            f'(layer "{layer}"))')
+    part = lambda ref, x, marks: (f'(footprint "Mine:QFN-8" (layer "F.Cu") (at {x} 10) (property "Reference" "{ref}" (at 0 -3) '
+                                  f'(layer "F.SilkS")) {pads} {marks})')
+    f = tmp_path / "f106.kicad_pcb"
+    f.write_text('(kicad_pcb (gr_rect (start 0 0) (end 40 20) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))'
+                 + part("U1", 10, dot("User.3", 0.3)) + part("U2", 20, dot("F.SilkS", 0.07)) + part("U10", 30, dot("F.SilkS", 0.15))
+                 + ")", encoding="utf-8")
+    r = measure(f)
+    assert r.no_pin1 == [{"ref": "U1", "mm": None}, {"ref": "U2", "mm": pytest.approx(0.14, abs=0.011)}]
+    assert r.summary()["no_pin1_mark"] == 2
+    assert [x for x in problems(r) if "silkscreen" in x] \
+        == [f"silkscreen: 2 parts with no mark of pin 1, or too small to be seen: U1, U2 ({r.no_pin1[1]['mm']} mm)"]
+
+
+def test_f106_what_is_told_of_the_silkscreen_is_not_cut():
+    """With over 200 problems, most of them overlaps, the limit of 40 lines left out the three of the silkscreen."""
+    from kicad_placement.actions import problems
+    from kicad_placement.verify import Report
+    rep = Report(overlaps=[{"a": f"C{k}", "b": "U1", "mm2": 1.0, "assumed": []} for k in range(50)], silk_off=["SW10", "SW2"],
+                 silk=[{"ref": "R1", "with": "R2", "what": "text"}], no_pin1=[{"ref": "U2", "mm": None}])
+    told = problems(rep)
+    assert len(told) == 41 and told[36].startswith("overlap C36") and told[37] == "… and 13 more (see the JSON)"
+    assert [x.split(":")[1].strip() for x in told[38:]] == ["1 reference clashes", "2 references outside the board, not printed",
+                                                           "1 part with no mark of pin 1, or too small to be seen"]
+    assert "SW2, SW10" in told[39] and problems(rep, 100)[:50] == problems(replace(rep, silk=[], silk_off=[], no_pin1=[]), 100)

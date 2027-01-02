@@ -246,6 +246,20 @@ def clashes(board: Board) -> list[dict]:
                    for i, what, j in _Side(board, side).clashes()), key=lambda c: (c["ref"], c["with"], c["what"]))
 
 
+def outside(board: Board) -> list[str]:
+    """F106: the references that are all outside the board, or in a hole of it: nobody prints them, and the DRC does not tell
+    those far from the edge. Only of parts that are on the board: one not placed yet takes its text along."""
+    if board.outline is None:
+        return []
+    out = set()
+    for h in board.footprints:
+        if h.pads and h.silk is not None and h.silk.reference is not None:
+            part = h.courtyard if h.courtyard is not None else shapely.union_all([p.polygon() for p in h.pads])
+            if not board.outline.intersects(outline(h.silk.reference, h)) and board.outline.intersects(part):
+                out.add(h.ref)
+    return sorted(out)
+
+
 # ------------------------------------------------------------------ where they fit
 
 @dataclass(frozen=True)
