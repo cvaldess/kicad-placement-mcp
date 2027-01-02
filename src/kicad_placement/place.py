@@ -1000,14 +1000,15 @@ def _place(board: Board, rules: dict, movable: set[str], improvements: int = 2, 
         return changed
 
     def series() -> list[tuple[str, str]]:
-        """The parts that hold each other: on a signal net, one is the nearest the other has to go to."""
-        nets, free, found = replace(board, footprints=placed).nets(), liftable(), set()
+        """The parts that hold each other: on a signal net, one is the nearest the other has to go to. Not one that goes
+        at a pin (`_targets`: a feedback, a divider and who reads it), nor on a net whose capacitors do, as the output of
+        a converter: without its inductor they have no pin to go to."""
+        current, free, found = replace(board, footprints=placed), liftable(), set()
+        nets, whose = current.nets(), {id(p): ref for ref, c in free.items() for p in c.pads}
         for ref, c in free.items():
-            for p in c.pads:
-                if not p.net or is_ground(p.net) or _is_power_net(p.net, nets):
-                    continue
-                others = [(math.dist((q.x, q.y), (c.x, c.y)), x.ref) for x, q in nets[p.net] if x.ref != ref]
-                if others and (mate := min(others)[1]) in free:
+            for t in _targets(current, c, nets, assigned.get(ref))[0]:
+                mate, net = whose.get(id(t.dest)), t.dest.net
+                if mate is not None and t.ic is None and not (decoupling_net(net, nets) or converter_output(net, nets)):
                     found.add(tuple(sorted((ref, mate), key=in_turn.get)))
         return sorted(found, key=lambda x: (in_turn[x[0]], in_turn[x[1]]))
 

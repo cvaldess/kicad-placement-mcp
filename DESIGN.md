@@ -1095,13 +1095,16 @@ wait where they are, inside or outside, and the report says for what ("U6 is not
 
    **Two in series, together** (F111). A part counts the way from each of its pads to the nearest one of that net. For
    two in series, the nearest one is the other, which may be far from the rest. None of them sees it, and none gains by
-   moving alone: on a private board, a resistor in series and another to ground stayed 4 and 5.8 mm from the two ends they
-   join, with their site free. Once the improvement has settled, and before the converters, each pair of parts that are
-   placed by their cost, where one is the nearest the other has to go to on a signal net, is lifted and placed again, one
-   after the other, in the two orders (`in_pairs`). The first one, without the other, does see how far the ends are. So
-   where they were is measured in the same way (`one_by_one`), and they move if they gain as much as any part has to. The
-   improvement that comes after would undo some of it, for the same reason: from then on, a part does not move if its pair,
-   measured like that, loses (`undoes`). Only from scratch.
+   moving alone: on a private board, a resistor in series and another to ground stayed 4 and 5.8 mm from the two ends
+   they join, with their site free. Once the improvement has settled, and before the converters, each pair of parts that
+   are placed by their cost, where one is the nearest the other has to go to on a signal net, is lifted and placed
+   again, one after the other, in the two orders (`in_pairs`). The first one, without the other, does see how far the
+   ends are. So where they were is measured in the same way (`one_by_one`), and they move if they gain as much as any
+   part has to. The improvement that comes after would undo some of it, for the same reason: from then on, a part does
+   not move if its pair, measured like that, loses (`undoes`). Only from scratch. A part that goes at a pin, as a
+   divider at the one that reads it, is not held by its neighbour and makes no pair; nor do two on a net whose
+   capacitors go at a pin: lifted with the inductor of its converter and placed before it, an output capacitor had no
+   pin to go to, and went to the other side of the converter.
    On 30 small random boards with chains of one to three parts in series and others to ground, the nets in series are
    shorter on 17, 12 of them by more than 1 mm, and longer on two, by 0.25 mm at most. On 120 with only one in series and
    one to ground, 99 do not change. Three get 1.6 to 2.2 mm longer, as they no longer cross other tracks or step on the
